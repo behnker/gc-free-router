@@ -1,13 +1,11 @@
-// src/dashboard.mjs — Live browser dashboard for http://127.0.0.1:4010/
-// Displays Subscriptions (Gemini/AGY, Claude Max, ChatGPT/Codex), OpenRouter Credits & Paid Budget Cap,
-// Gas City .gc/usage.jsonl value covered, and 11-Provider Free-Token Waterfall + live 1s reset countdowns.
+// src/dashboard.mjs — Live Browser Cockpit for gc-free-router v2.0 (http://127.0.0.1:4010/)
 export function renderDashboardHtml() {
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>gc-free-router • Subscriptions, Spend &amp; Free-Token Cockpit</title>
+  <title>gc-free-router v2.0 • Gas City Model, Spend &amp; Policy Cockpit</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -25,34 +23,35 @@ export function renderDashboardHtml() {
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 24px;
+      padding: 22px;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
       line-height: 1.45;
     }
-    .wrap { max-width: 1220px; margin: 0 auto; }
+    .wrap { max-width: 1260px; margin: 0 auto; }
     header {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding-bottom: 18px;
+      padding-bottom: 16px;
       border-bottom: 1px solid var(--border);
-      margin-bottom: 20px;
+      margin-bottom: 16px;
     }
-    h1 { font-size: 1.32rem; margin: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    h2 { font-size: 1.02rem; margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    h1 { font-size: 1.3rem; margin: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h2 { font-size: 1.0rem; margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .badge {
-      font-size: 0.74rem;
+      font-size: 0.73rem;
       font-weight: 700;
-      padding: 4px 10px;
+      padding: 3px 9px;
       border-radius: 999px;
       background: rgba(34, 197, 94, 0.15);
       color: var(--green);
       border: 1px solid rgba(34, 197, 94, 0.35);
       white-space: nowrap;
+      display: inline-block;
     }
     .badge.warn {
       background: rgba(245, 158, 11, 0.15);
@@ -74,51 +73,88 @@ export function renderDashboardHtml() {
       color: var(--purple);
       border-color: rgba(167, 139, 250, 0.35);
     }
-    button.btn {
-      background: #1a2538;
+    button.btn, select.inp, input.inp {
+      background: #172234;
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 6px 12px;
+      padding: 6px 11px;
       font-size: 0.8rem;
-      font-weight: 600;
-      cursor: pointer;
     }
+    button.btn { font-weight: 600; cursor: pointer; }
     button.btn:hover { border-color: var(--blue); color: var(--blue); }
+    button.btn.primary { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.45); color: var(--blue); }
+    .inflight-bar {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+    }
+    .inflight-bar.active {
+      border-color: rgba(34, 197, 94, 0.55);
+      box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.2);
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+      margin-right: 7px;
+    }
+    .dot.live {
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
       gap: 14px;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
     .grid-3 {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
       gap: 14px;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
     }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
+      padding: 15px;
     }
     .sub-box {
       background: var(--panel2);
       border: 1px solid var(--border);
       border-radius: 9px;
       padding: 10px 12px;
-      margin-top: 9px;
+      margin-top: 8px;
     }
     .row-between {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
     }
-    .card-label { font-size: 0.77rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .card-val { font-size: 1.42rem; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
-    .card-sub { font-size: 0.81rem; color: var(--muted); margin-top: 6px; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .card-label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card-val { font-size: 1.4rem; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
+    .card-sub { font-size: 0.8rem; color: var(--muted); margin-top: 5px; }
     .bar {
       height: 8px;
       background: #1d273a;
@@ -127,38 +163,28 @@ export function renderDashboardHtml() {
       margin-top: 8px;
     }
     .bar-fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--green)); width: 0%; transition: width 0.3s; }
-    .bar-fill.low { background: linear-gradient(90deg, var(--amber), var(--red)); }
-    .bar-fill.exhausted { background: linear-gradient(90deg, var(--amber), var(--red)); }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.86rem;
-    }
-    th, td {
-      text-align: left;
-      padding: 10px 11px;
-      border-bottom: 1px solid var(--border);
-      vertical-align: middle;
-    }
-    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
+    .bar-fill.low, .bar-fill.exhausted { background: linear-gradient(90deg, var(--amber), var(--red)); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; }
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       background: #0d1320;
       padding: 2px 6px;
       border-radius: 6px;
       border: 1px solid var(--border);
-      font-size: 0.8rem;
+      font-size: 0.79rem;
       color: var(--blue);
     }
     .reset-main { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
-    .reset-sub { font-size: 0.75rem; color: var(--muted); }
+    .reset-sub { font-size: 0.74rem; color: var(--muted); }
     pre {
       background: #0d1320;
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px;
+      padding: 11px;
       overflow-x: auto;
-      font-size: 0.81rem;
+      font-size: 0.79rem;
       margin: 8px 0 0;
     }
     a { color: var(--blue); text-decoration: none; }
@@ -170,16 +196,29 @@ export function renderDashboardHtml() {
     <header>
       <div>
         <h1>
-          gc-free-router v1.2
+          gc-free-router v2.0
           <span class="badge" id="policy-badge">ONLINE • FREE RINGS $0.00 LOCKED</span>
         </h1>
-        <div class="card-sub">OpenAI Proxy: <code>http://127.0.0.1:4010/v1</code> • Subscriptions + OpenRouter Spend + 11-Vendor Free Waterfall</div>
+        <div class="card-sub">Gas City Optimum Model Mix: Free Daily Allowances + Paid APIs + Flat-Rate Subscriptions • Full Data-Training Transparency</div>
       </div>
-      <div style="display:flex;align-items:center;gap:10px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <div id="utc-pill" class="badge info">Loading...</div>
-        <button class="btn" id="refresh-btn" onclick="refresh(true)">Refresh Quotas</button>
+        <button class="btn" id="sync-models-btn" onclick="syncUpstreamModels()">Sync Provider Models</button>
+        <button class="btn primary" id="refresh-btn" onclick="refresh(true)">Refresh Quotas</button>
       </div>
     </header>
+
+    <!-- Live In-Flight Active Calls Bar -->
+    <div class="inflight-bar" id="inflight-panel">
+      <div class="row-between">
+        <div>
+          <span class="dot" id="inflight-dot"></span>
+          <strong id="inflight-title">Live In-Flight Model Calls: 0 active</strong>
+        </div>
+        <span class="reset-sub" id="discovery-sub">Auto-tagged by Project (Rig), Job (Bead ID) &amp; Agent Role</span>
+      </div>
+      <div id="inflight-list"></div>
+    </div>
 
     <!-- Top KPI Row -->
     <div class="grid">
@@ -210,34 +249,83 @@ export function renderDashboardHtml() {
     <!-- Subscriptions & OpenRouter Cockpit -->
     <div class="grid-3">
       <div class="card">
-        <h2>
-          <span>Gemini / Antigravity Subscription</span>
-          <span class="badge info" id="agy-badge">agy</span>
-        </h2>
+        <h2><span>Gemini / Antigravity Subscription</span><span class="badge info" id="agy-badge">agy</span></h2>
         <div id="agy-body" class="card-sub">Polling <code>agy usage --json</code>...</div>
       </div>
-
       <div class="card">
-        <h2>
-          <span>Claude &amp; ChatGPT Subscriptions</span>
-          <span class="badge purple">CLI Plans</span>
-        </h2>
+        <h2><span>Claude &amp; ChatGPT Subscriptions</span><span class="badge purple">CLI Plans</span></h2>
         <div id="cli-subs-body" class="card-sub">Polling <code>claude</code> &amp; <code>codex</code>...</div>
       </div>
-
       <div class="card">
-        <h2>
-          <span>OpenRouter &amp; Paid Token Credits</span>
-          <span class="badge warn" id="or-badge">Checking</span>
-        </h2>
+        <h2><span>OpenRouter &amp; Paid Token Credits</span><span class="badge warn" id="or-badge">Checking</span></h2>
         <div id="or-body" class="card-sub">Checking OpenRouter key &amp; credit balance...</div>
       </div>
     </div>
 
-    <!-- Free-Token Waterfall Table -->
-    <div class="card" style="margin-bottom: 20px;">
+    <!-- Role & Task Recommender + Per-Project Policy Manager -->
+    <div class="grid-2">
+      <div class="card">
+        <h2>
+          <span>Role &amp; Task Model Recommender (Free vs Subscription vs Paid API)</span>
+          <span class="badge info">Suitability Engine</span>
+        </h2>
+        <div class="controls">
+          <select class="inp" id="rec-role" onchange="loadRecommendation()">
+            <option value="polecat">Role: Polecat (Feature/Bug Worker)</option>
+            <option value="mayor">Role: Mayor (Global Coordinator)</option>
+            <option value="refinery">Role: Refinery (PR Review &amp; Merge)</option>
+            <option value="witness">Role: Witness (Rig Health Patrol)</option>
+            <option value="deacon">Role: Deacon (Town Watchdog)</option>
+            <option value="dog">Role: Dog (Utility/Cleanup Runner)</option>
+          </select>
+          <select class="inp" id="rec-task" onchange="loadRecommendation()">
+            <option value="">Task: Role Default</option>
+            <option value="feature-coding">Task: Feature Coding</option>
+            <option value="deep-architecture">Task: Deep Architecture</option>
+            <option value="code-review">Task: Code Review &amp; Security</option>
+            <option value="long-context-research">Task: Long-Context Repo Scan</option>
+            <option value="fast-patrol">Task: Fast Patrol / Triage</option>
+          </select>
+          <label style="font-size:0.79rem;color:var(--muted);display:flex;align-items:center;gap:5px;">
+            <input type="checkbox" id="rec-notrain" onchange="loadRecommendation()" />
+            Zero-Train Only
+          </label>
+        </div>
+        <div id="rec-output" class="card-sub">Computing live suitability scores...</div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Per-Project Exclusive Tier &amp; Data-Training Policies</span>
+          <span class="badge purple">Project Guardrails</span>
+        </h2>
+        <div class="controls">
+          <input class="inp" id="pol-project" placeholder="Project / Rig (e.g. Gas_City_Tutor)" style="min-width:175px;" />
+          <select class="inp" id="pol-mode">
+            <option value="optimum-mix">Mode: Optimum Mix (Free + Budgeted)</option>
+            <option value="free-only">Mode: Free Allowance Only ($0)</option>
+            <option value="subscription-only">Mode: Subscription Only (agy/claude/codex)</option>
+            <option value="paid-api-only">Mode: Paid Commercial API Only</option>
+          </select>
+          <select class="inp" id="pol-sub">
+            <option value="agy">Sub: agy (Gemini)</option>
+            <option value="claude">Sub: claude (Max)</option>
+            <option value="codex">Sub: codex (ChatGPT)</option>
+          </select>
+          <label style="font-size:0.79rem;color:var(--muted);display:flex;align-items:center;gap:5px;">
+            <input type="checkbox" id="pol-notrain" />
+            Block Data-Training
+          </label>
+          <button class="btn primary" onclick="saveProjectPolicy()">Save Policy</button>
+        </div>
+        <div id="policies-output" class="card-sub">No custom project overrides yet (all projects using Optimum Mix).</div>
+      </div>
+    </div>
+
+    <!-- 11-Provider Free-Token Waterfall Table -->
+    <div class="card" style="margin-bottom: 18px;">
       <h2>
-        <span>Free-Token Waterfall Providers &amp; Live Quota Reset Timers</span>
+        <span>11-Provider Free-Token Waterfall, Active Models &amp; Data-Training Transparency</span>
         <span class="card-sub" id="req-summary-inline" style="margin:0;"></span>
       </h2>
       <div style="overflow-x:auto;">
@@ -258,28 +346,41 @@ export function renderDashboardHtml() {
       </div>
     </div>
 
-    <div class="grid">
-      <div class="card">
-        <h2>Virtual Capability Rings</h2>
-        <div class="card-sub">Use these model IDs in <code>city.toml</code>, <code>kilo-gc</code>, or any OpenAI client:</div>
-        <pre>gc-free-coding   # $0 Ring A: Polecats &amp; Refinery review
-gc-free-patrol   # $0 Ring B: Witness, Deacon &amp; Dogs
-gc-free-private  # $0 Privacy Ring: private-safe only
-gc-paid-budget   # Opt-in OpenRouter ring (requires set-budget)</pre>
-      </div>
-      <div class="card">
-        <h2>Manage Keys &amp; Paid Budget Cap (Terminal)</h2>
-        <div class="card-sub">Keys live in <code>~/.config/kilo/.env</code> (<code>chmod 600</code>) and hot-reload automatically:</div>
-        <pre>gc freerouter add-key openrouter   # Track credits + :free + paid
-gc freerouter set-budget 2.00      # Cap paid spend at $2.00/day
-gc freerouter set-budget 0         # Lock strict $0.00-only mode
-gc freerouter add-key groq         # Add free Groq LPU tier</pre>
-      </div>
-    </div>
+    <!-- Per-Project & Per-Job Audit Rollups + Filterable History -->
+    <div class="card" style="margin-bottom: 18px;">
+      <h2>
+        <span>Audit History by Project, Job (Bead ID) &amp; Model</span>
+        <span class="badge info" id="audit-count-badge">0 logged calls</span>
+      </h2>
+      <div id="audit-projects-wrap" style="margin-bottom: 14px;"></div>
 
-    <div class="card">
-      <h2>Recent Router Events</h2>
-      <pre id="events-pre">No requests routed yet today.</pre>
+      <div class="controls">
+        <input class="inp" id="aud-filter-project" placeholder="Filter by Project (e.g. Gas_City_Tutor)" oninput="loadAuditLog()" />
+        <input class="inp" id="aud-filter-job" placeholder="Filter by Job / Bead (e.g. gct-429)" oninput="loadAuditLog()" />
+        <input class="inp" id="aud-filter-model" placeholder="Filter by Provider/Model" oninput="loadAuditLog()" />
+        <button class="btn" onclick="clearAuditFilters()">Clear Filters</button>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (Local)</th>
+              <th>Project / Rig</th>
+              <th>Job / Bead</th>
+              <th>Agent Role</th>
+              <th>Provider / Model Used</th>
+              <th>Tier</th>
+              <th>Trains?</th>
+              <th>Latency</th>
+              <th>Tokens</th>
+              <th>Cost</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr><td colspan="10" style="color:var(--muted);">No audited model calls yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 
@@ -325,6 +426,45 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
       }
     }
 
+    function renderInflight(inflight, nowMs) {
+      const panel = document.getElementById("inflight-panel");
+      const dot = document.getElementById("inflight-dot");
+      const title = document.getElementById("inflight-title");
+      const listEl = document.getElementById("inflight-list");
+      const items = Array.isArray(inflight) ? inflight : [];
+
+      if (items.length === 0) {
+        panel.classList.remove("active");
+        dot.classList.remove("live");
+        title.textContent = "Live In-Flight Model Calls: 0 active right now";
+        listEl.innerHTML = "";
+        return;
+      }
+
+      panel.classList.add("active");
+      dot.classList.add("live");
+      title.textContent = "Live In-Flight Model Calls: " + items.length + " streaming/running right now";
+      listEl.innerHTML = items.map((it) => {
+        const elapsedSec = ((nowMs - it.startedAtMs) / 1000).toFixed(1);
+        const mod = it.providerId && it.modelId ? (it.providerId + "/" + it.modelId) : it.requestedModel;
+        const trainBadge = it.trainsOnData
+          ? '<span class="badge warn">Trains: YES</span>'
+          : '<span class="badge info">Trains: NO</span>';
+        return '<div class="sub-box row-between">' +
+          '<div>' +
+            '<span class="badge purple">' + esc(it.project) + '</span> ' +
+            '<code>' + esc(it.job) + '</code> • ' +
+            '<span class="reset-sub">' + esc(it.agent) + '</span> → ' +
+            '<strong><code>' + esc(mod) + '</code></strong>' +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:8px;">' +
+            trainBadge +
+            '<span class="badge">' + esc(elapsedSec) + 's</span>' +
+          '</div>' +
+        '</div>';
+      }).join("");
+    }
+
     function renderSubscriptions(accounts, paidBudget, nowMs) {
       if (!accounts) return;
       const subs = accounts.subscriptions || [];
@@ -332,11 +472,10 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
       const claude = subs.find((s) => s.provider === "claude");
       const codex = subs.find((s) => s.provider === "codex");
 
-      // 1. Antigravity / Gemini Card
       const agyBadge = document.getElementById("agy-badge");
       const agyBody = document.getElementById("agy-body");
       if (agy && agy.loggedIn) {
-        agyBadge.textContent = "LIVE QUOTA";
+        agyBadge.textContent = "LIVE • ZERO-TRAIN";
         agyBadge.className = "badge";
         const boxes = [];
         for (const g of agy.groups || []) {
@@ -353,7 +492,7 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
                   '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left</span>' +
                 '</div>' +
                 '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
-                '<div class="reset-sub" style="margin-top:6px;">' +
+                '<div class="reset-sub" style="margin-top:5px;">' +
                   (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : esc(b.description)) +
                 '</div>' +
               '</div>'
@@ -367,7 +506,6 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
         agyBody.innerHTML = "Run <code>agy login</code> to view live Gemini &amp; AGY quota bars.";
       }
 
-      // 2. Claude & Codex Card
       const cliBody = document.getElementById("cli-subs-body");
       let cliHtml = "";
       if (claude) {
@@ -380,23 +518,17 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
             '<div class="row-between">' +
               '<strong>Claude Code</strong>' +
               '<span class="badge ' + (claude.loggedIn ? "" : "warn") + '">' +
-                esc(claude.loggedIn ? "ACTIVE • " + plan : "LOGGED OUT") +
+                esc(claude.loggedIn ? "ACTIVE • " + plan + " • NO-TRAIN" : "LOGGED OUT") +
               '</span>' +
             '</div>' +
-            '<div class="reset-sub" style="margin-top:6px;">' +
-              '<strong>5h window:</strong> ' + fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' in/out + ' + fmtNum(b.cacheRead5h) + ' cache)<br/>' +
-              '<strong>7d window:</strong> ' + fmtNum(b.turns7d) + ' turns (' + fmtNum((b.tokensIn7d || 0) + (b.tokensOut7d || 0)) + ' in/out + ' + fmtNum(b.cacheRead7d) + ' cache)<br/>' +
-              '<em>Tip: run <code>/usage</code> inside interactive <code>claude</code> for exact % bar.</em>' +
+            '<div class="reset-sub" style="margin-top:5px;">' +
+              '<strong>5h:</strong> ' + fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' tok) • ' +
+              '<strong>7d:</strong> ' + fmtNum(b.turns7d) + ' turns (' + fmtNum((b.tokensIn7d || 0) + (b.tokensOut7d || 0)) + ' tok)' +
             '</div>' +
           '</div>';
       }
       if (codex) {
         const cb = codex.localBurn || {};
-        let winLine = "";
-        if (codex.primaryWindow && codex.primaryWindow.used_percent != null) {
-          const left = Math.max(0, 100 - Number(codex.primaryWindow.used_percent)).toFixed(0);
-          winLine = 'Live window: <strong>' + esc(left) + '% remaining</strong><br/>';
-        }
         cliHtml +=
           '<div class="sub-box">' +
             '<div class="row-between">' +
@@ -405,17 +537,13 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
                 esc(codex.loggedIn ? (codex.authMode || "LOGGED IN") : "LOGGED OUT") +
               '</span>' +
             '</div>' +
-            '<div class="reset-sub" style="margin-top:6px;">' +
-              winLine +
-              '<strong>5h activity:</strong> ' + fmtNum(cb.sessions5h) + ' sessions (' + fmtNum(cb.tokens5h) + ' tok) • ' +
-              '<strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sessions (' + fmtNum(cb.tokens7d) + ' tok)<br/>' +
-              '<em>Tip: run <code>/status</code> inside interactive <code>codex</code> for exact % bar.</em>' +
+            '<div class="reset-sub" style="margin-top:5px;">' +
+              '<strong>5h:</strong> ' + fmtNum(cb.sessions5h) + ' sess • <strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sess' +
             '</div>' +
           '</div>';
       }
       cliBody.innerHTML = cliHtml || "No local subscription CLIs detected.";
 
-      // 3. OpenRouter & Paid Credits Card
       const or = accounts.openrouter || {};
       const orBadge = document.getElementById("or-badge");
       const orBody = document.getElementById("or-body");
@@ -427,66 +555,210 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
         let orHtml = "";
         if (acct) {
           orHtml +=
-            '<div class="sub-box">' +
-              '<div class="row-between">' +
-                '<strong>Account Credit Balance</strong>' +
-                '<span class="badge">$' + esc(acct.remainingUsd.toFixed(4)) + ' left</span>' +
-              '</div>' +
-              '<div class="reset-sub" style="margin-top:5px;">' +
-                'Purchased: $' + esc(acct.totalCreditsUsd.toFixed(2)) + ' • Used: $' + esc(acct.totalUsageUsd.toFixed(4)) +
-              '</div>' +
-            '</div>';
+            '<div class="sub-box"><div class="row-between"><strong>Account Balance</strong><span class="badge">$' +
+            esc(acct.remainingUsd.toFixed(4)) + ' left</span></div>' +
+            '<div class="reset-sub">Purchased: $' + esc(acct.totalCreditsUsd.toFixed(2)) + ' • Used: $' + esc(acct.totalUsageUsd.toFixed(4)) + '</div></div>';
         }
         if (ks) {
           orHtml +=
-            '<div class="sub-box">' +
-              '<div class="row-between">' +
-                '<strong>Key Spend (' + esc(ks.label || "active key") + ')</strong>' +
-                '<span class="badge info">' +
-                  (ks.limitRemainingUsd != null ? ('$' + Number(ks.limitRemainingUsd).toFixed(4) + ' key cap left') : 'No key cap') +
-                '</span>' +
-              '</div>' +
-              '<div class="reset-sub" style="margin-top:5px;">' +
-                'Today: <strong>$' + esc(ks.usageDailyUsd.toFixed(4)) + '</strong> • ' +
-                '7d: $' + esc(ks.usageWeeklyUsd.toFixed(4)) + ' • ' +
-                'Month: $' + esc(ks.usageMonthlyUsd.toFixed(4)) +
-              '</div>' +
-            '</div>';
+            '<div class="sub-box"><div class="row-between"><strong>Key Spend</strong><span class="badge info">Today $' +
+            esc(ks.usageDailyUsd.toFixed(4)) + '</span></div>' +
+            '<div class="reset-sub">7d: $' + esc(ks.usageWeeklyUsd.toFixed(4)) + ' • Month: $' + esc(ks.usageMonthlyUsd.toFixed(4)) + '</div></div>';
         }
-        orHtml +=
-          '<div class="sub-box">' +
-            '<div class="row-between">' +
-              '<strong>Router Paid Daily Cap</strong>' +
-              '<span class="badge ' + (paidBudget.enabled ? "info" : "") + '">' +
-                (paidBudget.enabled ? ('$' + paidBudget.dailyCapUsd.toFixed(2) + '/day cap') : 'LOCKED ($0 ONLY)') +
-              '</span>' +
-            '</div>' +
-            '<div class="reset-sub" style="margin-top:5px;">' +
-              'Change anytime via <code>gc freerouter set-budget &lt;usd&gt;</code>' +
-            '</div>' +
-          '</div>';
-        orBody.innerHTML = orHtml;
+        orBody.innerHTML = orHtml || "OpenRouter key active.";
       } else {
         orBadge.textContent = "NO KEY YET";
         orBadge.className = "badge warn";
         orBody.innerHTML =
           '<div class="sub-box">' +
-            '<strong>Track OpenRouter Balance &amp; Spend</strong>' +
-            '<div class="reset-sub" style="margin-top:6px;">' +
-              '1. Run <code>gc freerouter add-key openrouter</code> to unlock live credit balance, daily/monthly USD tracking, and <code>:free</code> OpenRouter models.<br/>' +
-              '2. Paid models stay <strong>blocked ($0.00)</strong> unless you explicitly set a daily cap: <code>gc freerouter set-budget 2.00</code>.' +
-            '</div>' +
+            '<strong>OpenRouter Credits &amp; Paid Cap</strong>' +
+            '<div class="reset-sub" style="margin-top:5px;">Run <code>freerouter add-key openrouter</code> and optional <code>freerouter set-budget 2.00</code>.</div>' +
           '</div>';
       }
 
-      // 4. Gas City usage.jsonl KPI card
       const gcl = accounts.gasCityLedger;
       if (gcl && gcl.available) {
-        document.getElementById("gc-ledger-val").textContent =
-          "$" + Number(gcl.totalEstListValueUsd || 0).toFixed(2);
+        document.getElementById("gc-ledger-val").textContent = "$" + Number(gcl.totalEstListValueUsd || 0).toFixed(2);
         document.getElementById("gc-ledger-sub").textContent =
-          "$" + Number(gcl.estListValueUsd24h || 0).toFixed(2) + " last 24h • " +
-          fmtNum(gcl.totalInvocations) + " agent model runs";
+          "$" + Number(gcl.estListValueUsd24h || 0).toFixed(2) + " last 24h • " + fmtNum(gcl.totalInvocations) + " agent runs";
+      }
+    }
+
+    function renderPolicies(policies) {
+      const el = document.getElementById("policies-output");
+      if (!Array.isArray(policies) || policies.length === 0) {
+        el.innerHTML = '<div class="sub-box">All projects currently use <strong>Optimum Mix</strong> ($0 free allowance + budgeted paid overflow). Add a project rule above to lock a repo exclusively to <code>free-only</code>, <code>subscription-only</code>, or <code>paid-api-only</code>.</div>';
+        return;
+      }
+      el.innerHTML = policies.map((p) => {
+        const modeBadge = p.mode === "free-only"
+          ? '<span class="badge">FREE ONLY ($0)</span>'
+          : p.mode === "subscription-only"
+            ? '<span class="badge purple">SUBSCRIPTION ONLY (' + esc(p.preferredSubscription || "agy") + ')</span>'
+            : p.mode === "paid-api-only"
+              ? '<span class="badge info">PAID API ONLY</span>'
+              : '<span class="badge info">OPTIMUM MIX</span>';
+        const trainBadge = p.requireNoDataTraining
+          ? '<span class="badge info">ZERO-TRAIN LOCKED</span>'
+          : '<span class="badge warn">OSS / FREE OK</span>';
+        return '<div class="sub-box row-between">' +
+          '<div><strong>' + esc(p.project) + '</strong> ' + modeBadge + ' ' + trainBadge + '</div>' +
+          '<button class="btn" onclick="deleteProjectPolicy(\\'' + esc(p.project) + '\\')">Remove</button>' +
+        '</div>';
+      }).join("");
+    }
+
+    async function saveProjectPolicy() {
+      const project = document.getElementById("pol-project").value.trim();
+      if (!project) return alert("Enter a Project / Rig name (e.g. Gas_City_Tutor)");
+      const mode = document.getElementById("pol-mode").value;
+      const preferredSubscription = document.getElementById("pol-sub").value;
+      const requireNoDataTraining = document.getElementById("pol-notrain").checked;
+      await fetch("/v1/policies", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project, mode, preferredSubscription, requireNoDataTraining }),
+      });
+      document.getElementById("pol-project").value = "";
+      await refresh(false);
+      await loadRecommendation();
+    }
+
+    async function deleteProjectPolicy(project) {
+      await fetch("/v1/policies?project=" + encodeURIComponent(project), { method: "DELETE" });
+      await refresh(false);
+      await loadRecommendation();
+    }
+
+    async function loadRecommendation() {
+      const role = document.getElementById("rec-role").value;
+      const task = document.getElementById("rec-task").value;
+      const noTrain = document.getElementById("rec-notrain").checked ? "1" : "0";
+      const out = document.getElementById("rec-output");
+      try {
+        const r = await fetch("/v1/recommend?role=" + encodeURIComponent(role) + "&task=" + encodeURIComponent(task) + "&noTrain=" + noTrain);
+        const d = await r.json();
+        const c = d.comparison || {};
+        const f = c.bestFreeReadyNow || c.bestFreeOverall;
+        const s = c.bestSubscriptionReadyNow;
+        const p = c.bestPaidApi;
+
+        let html = '<div class="sub-box" style="border-color:rgba(34,197,94,0.4);">' +
+          '<div class="row-between"><strong>Optimum Mix Verdict</strong><span class="badge">' + esc(d.recommendedChoice ? d.recommendedChoice.tier.toUpperCase() : "RECOMMENDED") + '</span></div>' +
+          '<div style="color:var(--text);margin-top:4px;">' + esc(d.rationale) + '</div>' +
+        '</div>';
+
+        if (f) {
+          html += '<div class="sub-box"><div class="row-between">' +
+            '<span><strong>Best Free:</strong> <code>' + esc(f.id) + '</code></span>' +
+            '<span><span class="badge">' + esc(f.suitabilityScore) + '/100</span> ' +
+            '<span class="badge ' + (f.trainsOnData ? "warn" : "info") + '">' + (f.trainsOnData ? "Trains: YES" : "Trains: NO") + '</span></span>' +
+          '</div><div class="reset-sub">' + esc(f.readyNow ? "READY NOW • $0.00" : "Add key / waiting reset • $0.00") + '</div></div>';
+        }
+        if (s) {
+          html += '<div class="sub-box"><div class="row-between">' +
+            '<span><strong>Best Subscription:</strong> <code>' + esc(s.id) + '</code></span>' +
+            '<span><span class="badge purple">' + esc(s.suitabilityScore) + '/100</span> <span class="badge info">Trains: NO</span></span>' +
+          '</div><div class="reset-sub">' + esc(s.quotaStatus) + ' • city.toml provider: <code>' + esc(s.cityProvider) + '</code></div></div>';
+        }
+        if (p) {
+          html += '<div class="sub-box"><div class="row-between">' +
+            '<span><strong>Best Paid API:</strong> <code>' + esc(p.id) + '</code></span>' +
+            '<span><span class="badge info">' + esc(p.suitabilityScore) + '/100</span> <span class="badge info">Trains: NO</span></span>' +
+          '</div><div class="reset-sub">' + esc(p.costSummary) + '</div></div>';
+        }
+        out.innerHTML = html;
+      } catch (e) {
+        out.textContent = "Failed to compute recommendation.";
+      }
+    }
+
+    async function syncUpstreamModels() {
+      const btn = document.getElementById("sync-models-btn");
+      btn.textContent = "Syncing /models...";
+      try {
+        await fetch("/v1/models/sync", { method: "POST" });
+        await refresh(false);
+      } finally {
+        btn.textContent = "Sync Provider Models";
+      }
+    }
+
+    function clearAuditFilters() {
+      document.getElementById("aud-filter-project").value = "";
+      document.getElementById("aud-filter-job").value = "";
+      document.getElementById("aud-filter-model").value = "";
+      loadAuditLog();
+    }
+
+    async function loadAuditLog() {
+      const proj = document.getElementById("aud-filter-project").value.trim();
+      const job = document.getElementById("aud-filter-job").value.trim();
+      const mod = document.getElementById("aud-filter-model").value.trim();
+      const qs = new URLSearchParams({ limit: "60" });
+      if (proj) qs.set("project", proj);
+      if (job) qs.set("job", job);
+      if (mod) qs.set("model", mod);
+
+      try {
+        const r = await fetch("/v1/audit?" + qs.toString());
+        const d = await r.json();
+        document.getElementById("audit-count-badge").textContent = fmtNum(d.totalMatched) + " audited calls";
+
+        const pWrap = document.getElementById("audit-projects-wrap");
+        if (d.byProject && d.byProject.length > 0) {
+          pWrap.innerHTML =
+            '<div class="card-sub" style="margin-bottom:6px;"><strong>Per-Project Summary (click project to filter):</strong></div>' +
+            '<div style="overflow-x:auto;"><table><thead><tr><th>Project / Rig</th><th>Jobs</th><th>Calls</th><th>Tokens (In/Out)</th><th>Models Used</th><th>Data-Training Exposure</th><th>Paid Spend</th></tr></thead><tbody>' +
+            d.byProject.map((p) => {
+              const expBadge = p.trainedOnDataRequests > 0
+                ? '<span class="badge warn">' + p.trainedOnDataRequests + ' trained / ' + p.zeroTrainRequests + ' zero-train</span>'
+                : '<span class="badge info">100% Zero-Train (' + p.zeroTrainRequests + ')</span>';
+              return '<tr>' +
+                '<td><a href="#" onclick="document.getElementById(\\'aud-filter-project\\').value=\\'' + esc(p.project) + '\\';loadAuditLog();return false;"><strong>' + esc(p.project) + '</strong></a></td>' +
+                '<td>' + esc(p.jobsCount) + '</td>' +
+                '<td>' + esc(p.requests) + '</td>' +
+                '<td>' + fmtNum(p.tokensIn) + ' / ' + fmtNum(p.tokensOut) + '</td>' +
+                '<td>' + (p.modelsUsed || []).map((m) => '<code>' + esc(m) + '</code>').join(" ") + '</td>' +
+                '<td>' + expBadge + '</td>' +
+                '<td>$' + Number(p.costUsd || 0).toFixed(4) + '</td>' +
+              '</tr>';
+            }).join("") +
+            '</tbody></table></div>';
+        } else {
+          pWrap.innerHTML = "";
+        }
+
+        const tbody = document.getElementById("audit-tbody");
+        if (!d.entries || d.entries.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="10" style="color:var(--muted);">No matching audit records yet. Send a request via kilo-gc or /v1/chat/completions to see live project/job tracking.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = d.entries.map((e) => {
+          const tLocal = new Date(e.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+          const modStr = e.compositeModel || e.requestedModel || "-";
+          const statusWarn = e.status !== "ok" ? ' <span class="badge danger">' + esc(e.errorCode || e.status) + '</span>' : '';
+          const tierBadge = e.tier === "paid-api"
+            ? '<span class="badge purple">paid-api</span>'
+            : '<span class="badge">free ($0)</span>';
+          const trBadge = e.trainsOnData
+            ? '<span class="badge warn">YES</span>'
+            : '<span class="badge info">NO</span>';
+          return '<tr>' +
+            '<td style="white-space:nowrap;">' + esc(tLocal) + '</td>' +
+            '<td><strong>' + esc(e.project) + '</strong></td>' +
+            '<td><code>' + esc(e.job) + '</code></td>' +
+            '<td class="reset-sub">' + esc(e.agent) + '</td>' +
+            '<td><code>' + esc(modStr) + '</code>' + statusWarn + '</td>' +
+            '<td>' + tierBadge + '</td>' +
+            '<td>' + trBadge + '</td>' +
+            '<td>' + esc(e.latencyMs) + 'ms</td>' +
+            '<td>' + fmtNum(e.tokensIn) + '/' + fmtNum(e.tokensOut) + '</td>' +
+            '<td>$' + Number(e.costUsd || 0).toFixed(4) + '</td>' +
+          '</tr>';
+        }).join("");
+      } catch (e) {
+        // ignore transient fetch failure
       }
     }
 
@@ -494,6 +766,12 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
       if (!latestData) return;
       const d = latestData;
       const nowMs = Date.now();
+
+      renderInflight(d.inflightRequests, nowMs);
+      if (d.discoveryLastSyncedAt) {
+        document.getElementById("discovery-sub").textContent =
+          "Catalog verified upstream: " + new Date(d.discoveryLastSyncedAt).toLocaleTimeString();
+      }
 
       const utcCd = fmtCountdownMs(d.policy.nextUtcResetAtMs, nowMs);
       document.getElementById("utc-pill").textContent =
@@ -506,7 +784,7 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
       const paidBar = document.getElementById("paid-bar");
 
       if (pb.enabled) {
-        policyBadge.textContent = "FREE RINGS $0 + PAID CAP $" + pb.dailyCapUsd.toFixed(2) + "/DAY";
+        policyBadge.textContent = "OPTIMUM MIX • PAID CAP $" + pb.dailyCapUsd.toFixed(2) + "/DAY";
         policyBadge.className = "badge info";
         paidVal.textContent = "$" + pb.spentTodayUsd.toFixed(4) + " / $" + pb.dailyCapUsd.toFixed(2);
         paidBar.style.width = Math.min(100, (pb.spentTodayUsd / pb.dailyCapUsd) * 100).toFixed(1) + "%";
@@ -516,7 +794,7 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
         policyBadge.className = "badge";
         paidVal.textContent = "$0.0000";
         paidBar.style.width = "0%";
-        paidSub.textContent = "All paid models blocked pre-flight (HTTP 403)";
+        paidSub.textContent = "All paid API models blocked pre-flight (HTTP 403)";
       }
 
       const used = d.cloudflare.neuronsUsedToday;
@@ -543,7 +821,7 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
       } else {
         gwEl.textContent = "Direct Mode";
         gwEl.style.color = "var(--amber)";
-        gwSub.textContent = "Run save-cloudflare-key to activate gas-city-gw";
+        gwSub.textContent = "Run freerouter add-key cloudflare for gas-city-gw";
       }
 
       const readyProviders = d.providers.filter((p) => p.configured && p.cooldownRemainingSec === 0).length;
@@ -555,6 +833,7 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
         readyProviders + " ready</strong> (" + cfgProviders + "/" + d.providers.length + " configured)";
 
       renderSubscriptions(d.accounts, pb, nowMs);
+      renderPolicies(d.projectPolicies);
 
       const rows = d.providers.map((p) => {
         let badge = '<span class="badge warn">MISSING KEY</span>';
@@ -586,10 +865,7 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
         }
         const sameRingModel = p.activeCodingModel === p.activePatrolModel;
         if (sameRingModel && p.activeCodingModel) {
-          modelCell +=
-            '<div class="reset-sub" style="margin-top:4px;">Default: <code>' +
-            esc(p.activeCodingModel) +
-            '</code></div>';
+          modelCell += '<div class="reset-sub" style="margin-top:4px;">Default: <code>' + esc(p.activeCodingModel) + '</code></div>';
         } else {
           modelCell +=
             '<div class="reset-sub" style="margin-top:4px;">' +
@@ -625,14 +901,6 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
           "</tr>";
       }).join("");
       document.getElementById("providers-tbody").innerHTML = rows;
-
-      if (d.recentEvents && d.recentEvents.length > 0) {
-        document.getElementById("events-pre").textContent = d.recentEvents
-          .slice()
-          .reverse()
-          .map((e) => e.at + " | " + e.requestedModel + " -> " + e.selected + " (attempts=" + e.attempts + ", in=" + e.tokensIn + ", out=" + e.tokensOut + ", cost=$" + Number(e.costUsd || 0).toFixed(6) + ")")
-          .join("\\n");
-      }
     }
 
     async function refresh(force) {
@@ -649,8 +917,23 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
       }
     }
 
-    refresh(false);
-    setInterval(() => refresh(false), 5000);
+    async function pollInflightFast() {
+      try {
+        const r = await fetch("/v1/inflight");
+        const d = await r.json();
+        if (latestData) {
+          latestData.inflightRequests = d.inflight || [];
+          renderInflight(latestData.inflightRequests, Date.now());
+        }
+      } catch (e) {}
+    }
+
+    refresh(false).then(() => {
+      loadRecommendation();
+      loadAuditLog();
+    });
+    setInterval(() => { refresh(false); loadAuditLog(); }, 5000);
+    setInterval(pollInflightFast, 2000);
     setInterval(renderFromLatest, 1000);
   </script>
 </body>

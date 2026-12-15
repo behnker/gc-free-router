@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
 import { AccountsTelemetryCache } from "./accounts.mjs";
+import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
   PROVIDERS,
   VIRTUAL_MODELS,
   listAllAllowlistedModels,
 } from "./catalog.mjs";
+import { DEFAULT_DISCOVERY_FILE, ModelDiscoveryStore } from "./discovery.mjs";
 import {
   DEFAULT_ENV_FILE,
   DEFAULT_LEDGER_FILE,
@@ -13,6 +15,8 @@ import {
   loadEnv,
 } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
+import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
+import { recommendModels } from "./recommender.mjs";
 import { buildStatusPayload } from "./router.mjs";
 
 const [subcmd, ...rest] = process.argv.slice(2);
@@ -67,11 +71,11 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Free-Token & Subscriptions Cockpit (gc-free-router v1.2) ===");
+  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.0) ===");
   console.log(
     `Daemon:       ${
       daemon.running
-        ? `ONLINE (http://127.0.0.1:${daemon.port}/)`
+        ? `ONLINE (http://127.0.0.1:${daemon.port}/) • In-Flight Now: ${(output.inflightRequests || []).length}`
         : `STOPPED (start with: gc freerouter serve --daemon)`
     }`
   );
@@ -322,13 +326,214 @@ async function runDoctor() {
   process.exit(allOk ? 0 : 1);
 }
 
+async function runAudit() {
+  const getFlag = (name) => {
+    const idx = rest.indexOf(name);
+    if (idx >= 0 && rest[idx + 1]) return rest[idx + 1];
+    const eq = rest.find((a) => a.startsWith(`${name}=`));
+    return eq ? eq.split("=")[1] : "";
+  };
+  const store = new AuditStore(DEFAULT_AUDIT_FILE);
+  const report = store.query({
+    project: getFlag("--project"),
+    job: getFlag("--job"),
+    provider: getFlag("--provider"),
+    model: getFlag("--model"),
+    tier: getFlag("--tier"),
+    limit: Number(getFlag("--limit") || 40),
+  });
+
+  if (wantJson) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  console.log(`=== freerouter audit (${report.totalMatched} matched records) ===`);
+  if (report.byProject.length > 0) {
+    console.log("\nPER-PROJECT ROLLUP:");
+    for (const p of report.byProject) {
+      console.log(
+        `  • ${p.project.padEnd(20)} reqs=${String(p.requests).padStart(3)} | jobs=${p.jobsCount} | tok=${p.tokensIn}/${p.tokensOut} | zeroTrain=${p.zeroTrainRequests} trained=${p.trainedOnDataRequests} | cost=$${p.costUsd.toFixed(4)} | models=[${p.modelsUsed.join(", ")}]`
+      );
+    }
+  }
+  console.log("\nRECENT CALLS:");
+  if (report.entries.length === 0) {
+    console.log("  (no matching audit entries yet)");
+    return;
+  }
+  for (const e of report.entries) {
+    console.log(
+      `  ${e.at} | proj=${e.project} job=${e.job} agent=${e.agent} -> ${
+        e.compositeModel || e.requestedModel
+      } [${e.tier}, trains=${e.trainsOnData ? "YES" : "NO"}] (${e.latencyMs}ms, ${e.tokensIn}/${e.tokensOut} tok, $${e.costUsd.toFixed(4)}, ${e.status})`
+    );
+  }
+}
+
+async function runRecommend() {
+  const getFlag = (name) => {
+    const idx = rest.indexOf(name);
+    if (idx >= 0 && rest[idx + 1]) return rest[idx + 1];
+    const eq = rest.find((a) => a.startsWith(`${name}=`));
+    return eq ? eq.split("=")[1] : "";
+  };
+  const role = getFlag("--role") || "polecat";
+  const taskType = getFlag("--task") || null;
+  const project = getFlag("--project") || "";
+  const noTrain = rest.includes("--no-train");
+
+  const env = loadEnv(DEFAULT_ENV_FILE);
+  const ledger = new QuotaLedger(DEFAULT_LEDGER_FILE);
+  const accountsSnap = await new AccountsTelemetryCache().getSnapshot(env);
+  const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+  const policyStore = new ProjectPolicyStore(DEFAULT_POLICIES_FILE);
+  const projPolicy = project ? policyStore.getPolicy(project) : null;
+
+  const rec = recommendModels({
+    role,
+    taskType,
+    requireNoDataTraining: noTrain,
+    projectPolicy: projPolicy,
+    statusPayload: statusSnap,
+  });
+
+  if (wantJson) {
+    console.log(JSON.stringify(rec, null, 2));
+    return;
+  }
+
+  console.log(`=== freerouter recommend (role=${rec.role.id}, task=${rec.taskType}, zeroTrain=${rec.enforceNoDataTraining}) ===`);
+  console.log(`VERDICT: ${rec.rationale}\n`);
+  const f = rec.comparison.bestFreeReadyNow || rec.comparison.bestFreeOverall;
+  const s = rec.comparison.bestSubscriptionReadyNow;
+  const p = rec.comparison.bestPaidApi;
+  if (f) {
+    console.log(
+      `  1. Best Free Model:         ${f.id.padEnd(42)} score=${f.suitabilityScore}/100 | trainsOnData=${f.trainsOnData ? "YES" : "NO "} | ${f.readyNow ? "READY NOW ($0)" : "needs key/reset ($0)"}`
+    );
+  }
+  if (s) {
+    console.log(
+      `  2. Best Subscription Model: ${s.id.padEnd(42)} score=${s.suitabilityScore}/100 | trainsOnData=NO  | ${s.quotaStatus} (city.toml: ${s.cityProvider})`
+    );
+  }
+  if (p) {
+    console.log(
+      `  3. Best Paid API Model:     ${p.id.padEnd(42)} score=${p.suitabilityScore}/100 | trainsOnData=NO  | ${p.costSummary}`
+    );
+  }
+}
+
+async function runProjectPolicy() {
+  const action = rest[0] || "list";
+  const store = new ProjectPolicyStore(DEFAULT_POLICIES_FILE);
+  const getFlag = (name) => {
+    const idx = rest.indexOf(name);
+    if (idx >= 0 && rest[idx + 1]) return rest[idx + 1];
+    const eq = rest.find((a) => a.startsWith(`${name}=`));
+    return eq ? eq.split("=")[1] : "";
+  };
+
+  if (action === "list") {
+    const list = store.listAll();
+    if (wantJson) {
+      console.log(JSON.stringify({ policies: list }, null, 2));
+      return;
+    }
+    console.log("=== freerouter project-policy list ===");
+    if (list.length === 0) {
+      console.log("  No custom project policies configured (all projects use 'optimum-mix').");
+      return;
+    }
+    for (const p of list) {
+      console.log(
+        `  • ${p.project.padEnd(22)} mode=${p.mode.padEnd(18)} zeroTrain=${p.requireNoDataTraining} sub=${p.preferredSubscription}`
+      );
+    }
+    return;
+  }
+
+  if (action === "set") {
+    const project = rest[1];
+    const mode = getFlag("--mode") || "optimum-mix";
+    const sub = getFlag("--sub") || "agy";
+    const noTrain = rest.includes("--no-train");
+    const saved = store.setPolicy(project, {
+      mode,
+      preferredSubscription: sub,
+      requireNoDataTraining: noTrain,
+    });
+    if (wantJson) {
+      console.log(
+        JSON.stringify(
+          { policy: saved, cityTomlSnippet: store.buildCityTomlSnippet(saved.project) },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    console.log(
+      `PASS: Set policy for '${saved.project}': mode=${saved.mode}, requireNoDataTraining=${saved.requireNoDataTraining}`
+    );
+    console.log("\nRecommended city.toml binding:");
+    console.log(store.buildCityTomlSnippet(saved.project));
+    return;
+  }
+
+  if (action === "remove" || action === "delete") {
+    const project = rest[1] || "";
+    const removed = store.removePolicy(project);
+    console.log(
+      removed
+        ? `PASS: Removed custom policy for '${project}' (reverted to optimum-mix).`
+        : `No custom policy existed for '${project}'.`
+    );
+    return;
+  }
+
+  console.error("Usage: freerouter project-policy <list | set <project> --mode <mode> [--no-train] | remove <project>>");
+  process.exit(2);
+}
+
+async function runSyncModels() {
+  const env = loadEnv(DEFAULT_ENV_FILE);
+  const store = new ModelDiscoveryStore(DEFAULT_DISCOVERY_FILE);
+  const report = await store.syncAll(env);
+  if (wantJson) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(`=== freerouter sync-models (${report.syncedAt}) ===`);
+  for (const [id, r] of Object.entries(report.results)) {
+    if (!r.synced) {
+      console.log(`  [SKIP] ${id.padEnd(14)} (${r.reason || r.error || `HTTP ${r.httpStatus}`})`);
+    } else {
+      console.log(
+        `  [SYNC] ${id.padEnd(14)} ${r.totalUpstreamModels} upstream models | verified=${r.verifiedCatalogIds.length} | retired=${r.retiredCatalogIds.length}`
+      );
+    }
+  }
+}
+
 if (subcmd === "status") {
   await runStatus();
 } else if (subcmd === "models") {
   await runModels();
 } else if (subcmd === "doctor") {
   await runDoctor();
+} else if (subcmd === "audit") {
+  await runAudit();
+} else if (subcmd === "recommend") {
+  await runRecommend();
+} else if (subcmd === "project-policy") {
+  await runProjectPolicy();
+} else if (subcmd === "sync-models") {
+  await runSyncModels();
 } else {
-  console.error("Usage: node src/cli.mjs <status|models|doctor> [--json]");
+  console.error(
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models> [--json]"
+  );
   process.exit(2);
 }

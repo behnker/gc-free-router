@@ -1,5 +1,6 @@
 // src/router.mjs — 10-Provider $0 Waterfall Execution Engine (Streaming + Non-Streaming)
 import { Readable } from "node:stream";
+import { extractClientContext } from "./audit.mjs";
 import {
   PolicyError,
   PROVIDERS,
@@ -178,7 +179,8 @@ export function buildStatusPayload(
   env,
   ledger,
   nowMs = Date.now(),
-  accountsSnapshot = null
+  accountsSnapshot = null,
+  extras = {}
 ) {
   ledger.ensureCurrentUtcDay(nowMs);
   const watermark = ledger.getNeuronWatermark(env);
@@ -296,6 +298,10 @@ export function buildStatusPayload(
       costUsd: paidSpentToday,
     },
     accounts: accountsSnapshot,
+    inflightRequests: extras.inflightRequests || [],
+    projectPolicies: extras.projectPolicies || [],
+    auditSummary: extras.auditSummary || null,
+    discoveryLastSyncedAt: extras.discoveryLastSyncedAt || null,
     providers,
     recentEvents: ledger.state.recentEvents.slice(-15),
   };
@@ -304,20 +310,118 @@ export function buildStatusPayload(
 export async function handleChatCompletions({
   body,
   reqHeaders,
+  urlContext = {},
   res,
   env,
   ledger,
+  inflightTracker = null,
+  auditStore = null,
+  policyStore = null,
+  discoveryStore = null,
   timeoutMs = 30000,
 }) {
-  const requestedModel = body.model || "gc-free-coding";
+  const startedAtMs = Date.now();
+  const clientCtx = extractClientContext(reqHeaders, urlContext);
+  const projectPolicy = policyStore
+    ? policyStore.getPolicy(clientCtx.project)
+    : { project: clientCtx.project, mode: "optimum-mix", requireNoDataTraining: false };
+
+  let requestedModel = body.model || "gc-free-coding";
   const headerPrivacy = String(reqHeaders["x-gc-privacy"] || "").toLowerCase();
   const headerRing = String(reqHeaders["x-gc-ring"] || "").toLowerCase();
 
-  const resolved = resolveCandidates(requestedModel, {
-    privacy: headerPrivacy === "private" ? "private" : "oss",
-    ring: headerRing === "patrol" || headerRing === "coding" ? headerRing : null,
-    dailyPaidCapUsd: ledger.getDailyPaidCapUsd(env),
-  });
+  const recordAudit = (fields) => {
+    if (!auditStore) return;
+    auditStore.append({
+      atMs: Date.now(),
+      project: clientCtx.project,
+      job: clientCtx.job,
+      agent: clientCtx.agent,
+      taskType: clientCtx.taskType,
+      requestedModel: body.model || "gc-free-coding",
+      latencyMs: Date.now() - startedAtMs,
+      ...fields,
+    });
+  };
+
+  // Enforce per-project tier & data-training policy!
+  if (projectPolicy.mode === "subscription-only") {
+    recordAudit({
+      status: "blocked",
+      errorCode: "PROJECT_POLICY_SUBSCRIPTION_ONLY",
+      tier: "subscription",
+      trainsOnData: false,
+    });
+    throw new PolicyError(
+      `Project '${clientCtx.project}' is locked to 'subscription-only' (preferred CLI: '${projectPolicy.preferredSubscription || "agy"}'). Bind its rig agents to '${projectPolicy.preferredSubscription || "agy"}' in city.toml rather than token APIs.`,
+      "PROJECT_POLICY_SUBSCRIPTION_ONLY",
+      403
+    );
+  }
+
+  let effectivePaidCapUsd = ledger.getDailyPaidCapUsd(env);
+  if (projectPolicy.mode === "free-only") {
+    if (
+      requestedModel === "gc-paid-budget" ||
+      (requestedModel.startsWith("openrouter/") && !requestedModel.endsWith(":free"))
+    ) {
+      recordAudit({
+        status: "blocked",
+        errorCode: "PROJECT_POLICY_FREE_ONLY",
+        tier: "paid-api",
+        trainsOnData: false,
+      });
+      throw new PolicyError(
+        `Project '${clientCtx.project}' is locked to 'free-only' ($0.00). Paid API models are prohibited for this project.`,
+        "PROJECT_POLICY_FREE_ONLY",
+        403
+      );
+    }
+    effectivePaidCapUsd = 0;
+  } else if (projectPolicy.mode === "paid-api-only") {
+    if (VIRTUAL_MODELS[requestedModel]) {
+      requestedModel = "gc-paid-budget";
+    } else if (
+      requestedModel !== "gc-paid-budget" &&
+      (!requestedModel.startsWith("openrouter/") || requestedModel.endsWith(":free"))
+    ) {
+      recordAudit({
+        status: "blocked",
+        errorCode: "PROJECT_POLICY_PAID_ONLY",
+        tier: "free",
+        trainsOnData: false,
+      });
+      throw new PolicyError(
+        `Project '${clientCtx.project}' is locked to 'paid-api-only'. Free-allowance sandbox models are blocked for this project.`,
+        "PROJECT_POLICY_PAID_ONLY",
+        403
+      );
+    }
+  }
+
+  const effectivePrivacy =
+    headerPrivacy === "private" || projectPolicy.requireNoDataTraining
+      ? "private"
+      : "oss";
+
+  let resolved;
+  try {
+    resolved = resolveCandidates(requestedModel, {
+      privacy: effectivePrivacy,
+      ring: headerRing === "patrol" || headerRing === "coding" ? headerRing : null,
+      dailyPaidCapUsd: effectivePaidCapUsd,
+    });
+  } catch (err) {
+    if (err instanceof PolicyError) {
+      recordAudit({
+        status: "blocked",
+        errorCode: err.code,
+        tier: requestedModel === "gc-paid-budget" ? "paid-api" : "free",
+        trainsOnData: false,
+      });
+    }
+    throw err;
+  }
 
   const estInTokens = estimateInputTokens(body.messages);
   const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
@@ -325,11 +429,32 @@ export async function handleChatCompletions({
   const failoverTrail = [];
   let networkAttempts = 0;
 
+  const reqId = inflightTracker
+    ? inflightTracker.start({
+        project: clientCtx.project,
+        job: clientCtx.job,
+        agent: clientCtx.agent,
+        taskType: clientCtx.taskType,
+        requestedModel,
+        stream: isStream,
+      })
+    : null;
+
+  try {
   for (const { provider, model, isPaid } of resolved.candidates) {
     const nowMs = Date.now();
     const cfg = isProviderConfigured(provider, env);
     if (!cfg.configured) {
       failoverTrail.push(`${provider.id}/${model.id}:skipped(no-key)`);
+      continue;
+    }
+
+    if (
+      !isPaid &&
+      discoveryStore &&
+      discoveryStore.isRetiredUpstream(provider.id, model.id)
+    ) {
+      failoverTrail.push(`${provider.id}/${model.id}:skipped(retired-upstream)`);
       continue;
     }
 
@@ -343,6 +468,15 @@ export async function handleChatCompletions({
       const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
       const paidCheck = ledger.canSpendPaidUsd(estPaidUsd, env, nowMs);
       if (!paidCheck.allowed) {
+        recordAudit({
+          status: "blocked",
+          errorCode: "PAID_BUDGET_CAP_REACHED",
+          providerId: provider.id,
+          modelId: model.id,
+          tier: "paid-api",
+          trainsOnData: false,
+          failoverTrail,
+        });
         throw new PolicyError(
           `Daily paid USD cap reached ($${paidCheck.used.toFixed(4)} spent / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)}). Free $0 rings remain available.`,
           "PAID_BUDGET_CAP_REACHED",
@@ -376,6 +510,17 @@ export async function handleChatCompletions({
 
       for (const useGateway of modesToTry) {
         networkAttempts += 1;
+        const modelTrainsOnData = isPaid ? false : Boolean(provider.trainsOnData);
+        if (inflightTracker && reqId) {
+          inflightTracker.updateAttempt(reqId, {
+            attempt: networkAttempts,
+            providerId: provider.id,
+            modelId: model.id,
+            tier: isPaid ? "paid-api" : "free",
+            trainsOnData: modelTrainsOnData,
+            viaCfGateway: useGateway,
+          });
+        }
         const baseUrl = (
           useGateway
             ? provider.buildGatewayBaseUrl(env)
@@ -508,6 +653,10 @@ export async function handleChatCompletions({
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
           "x-gc-model": model.id,
+          "x-gc-tier": isPaid ? "paid-api" : "free",
+          "x-gc-trains-on-data": modelTrainsOnData ? "true" : "false",
+          "x-gc-project": clientCtx.project,
+          "x-gc-job": clientCtx.job,
           "x-gc-Attempts": String(networkAttempts),
           "x-gc-attempts": String(networkAttempts),
           "x-gc-via-cf-gateway": useGateway ? "true" : "false",
@@ -555,6 +704,21 @@ export async function handleChatCompletions({
             viaCfGateway: useGateway,
             cacheHit,
           });
+          recordAudit({
+            status: "ok",
+            providerId: provider.id,
+            modelId: model.id,
+            tier: isPaid ? "paid-api" : "free",
+            trainsOnData: modelTrainsOnData,
+            viaCfGateway: useGateway,
+            cacheHit,
+            attempts: networkAttempts,
+            tokensIn: estInTokens,
+            tokensOut: approxOutTokens,
+            neuronsDelta: actualNeurons,
+            costUsd: streamCostUsd,
+            failoverTrail,
+          });
           return;
         }
 
@@ -600,6 +764,21 @@ export async function handleChatCompletions({
           viaCfGateway: useGateway,
           cacheHit,
         });
+        recordAudit({
+          status: "ok",
+          providerId: provider.id,
+          modelId: model.id,
+          tier: isPaid ? "paid-api" : "free",
+          trainsOnData: modelTrainsOnData,
+          viaCfGateway: useGateway,
+          cacheHit,
+          attempts: networkAttempts,
+          tokensIn,
+          tokensOut,
+          neuronsDelta: actualNeurons,
+          costUsd: actualCostUsd,
+          failoverTrail,
+        });
 
         res.writeHead(200, {
           "content-type": "application/json",
@@ -612,6 +791,13 @@ export async function handleChatCompletions({
       ledger.releaseInflight(provider.id);
     }
   }
+
+  recordAudit({
+    status: "exhausted",
+    errorCode: "FREE_POOL_EXHAUSTED",
+    attempts: networkAttempts,
+    failoverTrail,
+  });
 
   // All candidates exhausted or skipped
   res.writeHead(503, {
@@ -630,6 +816,11 @@ export async function handleChatCompletions({
       },
     })
   );
+  } finally {
+    if (inflightTracker && reqId) {
+      inflightTracker.finish(reqId);
+    }
+  }
 }
 
 export { PolicyError };

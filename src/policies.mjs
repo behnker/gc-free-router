@@ -1,0 +1,161 @@
+// src/policies.mjs — Per-Project Tier & Data-Training Policy Registry
+// Allows marking individual Gas City projects/rigs as:
+//   - "optimum-mix"       (default: $0 free allowance + budgeted paid API when requested)
+//   - "free-only"         (exclusively $0.00 free daily allowance models; paid API hard-blocked)
+//   - "paid-api-only"     (exclusively paid commercial API models; free sandboxes skipped/blocked)
+//   - "subscription-only" (exclusively flat-rate CLI subscriptions like agy/claude/codex; token proxy blocked)
+// Plus orthogonal `requireNoDataTraining: true|false` per project!
+import fs from "node:fs";
+import path from "node:path";
+import { DEFAULT_CONFIG_DIR } from "./env.mjs";
+
+export const DEFAULT_POLICIES_FILE =
+  process.env.GC_FREEROUTER_POLICIES_FILE ||
+  path.join(DEFAULT_CONFIG_DIR, "freerouter-policies.json");
+
+export const VALID_PROJECT_MODES = [
+  "optimum-mix",
+  "free-only",
+  "paid-api-only",
+  "subscription-only",
+];
+
+export class ProjectPolicyStore {
+  constructor(filePath = DEFAULT_POLICIES_FILE) {
+    this.filePath = filePath;
+  }
+
+  _load() {
+    try {
+      const raw = fs.readFileSync(this.filePath, "utf8");
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed.projects === "object"
+        ? parsed
+        : { schema: 1, projects: {} };
+    } catch {
+      return { schema: 1, projects: {} };
+    }
+  }
+
+  _save(data) {
+    const dir = path.dirname(this.filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${this.filePath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.filePath);
+  }
+
+  listAll() {
+    const data = this._load();
+    return Object.values(data.projects).sort((a, b) =>
+      a.project.localeCompare(b.project)
+    );
+  }
+
+  getPolicy(projectName) {
+    const key = String(projectName || "unassigned").trim();
+    const data = this._load();
+    if (data.projects[key]) {
+      return data.projects[key];
+    }
+    // Case-insensitive match fallback
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(data.projects)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+    return {
+      project: key,
+      mode: "optimum-mix",
+      requireNoDataTraining: false,
+      preferredSubscription: "agy",
+      notes: "Default city policy",
+      isDefault: true,
+    };
+  }
+
+  setPolicy(projectName, patch = {}) {
+    const key = String(projectName || "").trim();
+    if (!key) {
+      throw new Error("Project name is required");
+    }
+    const mode = patch.mode || "optimum-mix";
+    if (!VALID_PROJECT_MODES.includes(mode)) {
+      throw new Error(
+        `Invalid mode '${mode}'. Expected one of: ${VALID_PROJECT_MODES.join(", ")}`
+      );
+    }
+    const data = this._load();
+    const existing = data.projects[key] || {};
+    const entry = {
+      project: key,
+      mode,
+      requireNoDataTraining:
+        patch.requireNoDataTraining !== undefined
+          ? Boolean(patch.requireNoDataTraining)
+          : Boolean(existing.requireNoDataTraining),
+      preferredSubscription:
+        patch.preferredSubscription || existing.preferredSubscription || "agy",
+      notes: patch.notes !== undefined ? String(patch.notes) : existing.notes || "",
+      updatedAt: new Date().toISOString(),
+      isDefault: false,
+    };
+    data.projects[key] = entry;
+    this._save(data);
+    return entry;
+  }
+
+  removePolicy(projectName) {
+    const key = String(projectName || "").trim();
+    const data = this._load();
+    const existed = Boolean(data.projects[key]);
+    delete data.projects[key];
+    this._save(data);
+    return existed;
+  }
+
+  buildCityTomlSnippet(projectName) {
+    const pol = this.getPolicy(projectName);
+    const p = pol.project;
+    if (pol.mode === "subscription-only") {
+      const sub = pol.preferredSubscription || "agy";
+      return [
+        `# Exclusive Flat-Rate Subscription Policy for rig '${p}' (trainsOnData = NO)`,
+        `[[patches.agent]]`,
+        `name = "${p}/gastown.polecat"`,
+        `provider = "${sub}"`,
+        ``,
+        `[[patches.agent]]`,
+        `name = "${p}/gastown.refinery"`,
+        `provider = "${sub}"`,
+        ``,
+        `[[patches.agent]]`,
+        `name = "${p}/gastown.witness"`,
+        `provider = "${sub}"`,
+      ].join("\n");
+    }
+    if (pol.mode === "paid-api-only") {
+      return [
+        `# Exclusive Paid Commercial API Policy for rig '${p}'`,
+        `[[patches.agent]]`,
+        `name = "${p}/gastown.polecat"`,
+        `provider = "freerouter-paid"`,
+      ].join("\n");
+    }
+    const codingProv = pol.requireNoDataTraining
+      ? "freerouter-private"
+      : "freerouter-coding";
+    const patrolProv = pol.requireNoDataTraining
+      ? "freerouter-private"
+      : "freerouter-patrol";
+    return [
+      `# ${pol.mode.toUpperCase()} Policy for rig '${p}' (requireNoDataTraining = ${pol.requireNoDataTraining})`,
+      `[[patches.agent]]`,
+      `name = "${p}/gastown.polecat"`,
+      `provider = "${codingProv}"`,
+      ``,
+      `[[patches.agent]]`,
+      `name = "${p}/gastown.witness"`,
+      `provider = "${patrolProv}"`,
+    ].join("\n");
+  }
+}

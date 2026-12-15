@@ -1,10 +1,19 @@
 #!/usr/bin/env node
-// src/server.mjs — Local Zero-Dependency OpenAI-Compatible HTTP Server (default 127.0.0.1:4010)
+// src/server.mjs — Local Zero-Dependency Gas City Model, Spend & Policy Router (default 127.0.0.1:4010)
 import http from "node:http";
 import { AccountsTelemetryCache } from "./accounts.mjs";
+import {
+  AuditStore,
+  DEFAULT_AUDIT_FILE,
+  InflightTracker,
+  extractRequestRoutingPath,
+} from "./audit.mjs";
 import { renderDashboardHtml } from "./dashboard.mjs";
+import { DEFAULT_DISCOVERY_FILE, ModelDiscoveryStore } from "./discovery.mjs";
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
+import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
+import { recommendModels } from "./recommender.mjs";
 import {
   PolicyError,
   buildModelsPayload,
@@ -12,12 +21,38 @@ import {
   handleChatCompletions,
 } from "./router.mjs";
 
+async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      const err = new Error("Payload exceeds 4MB limit");
+      err.statusCode = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  const rawBody = Buffer.concat(chunks).toString("utf8");
+  return JSON.parse(rawBody || "{}");
+}
+
 export function createRouterServer(options = {}) {
   const envFilePath = options.envFilePath || DEFAULT_ENV_FILE;
   const ledgerFilePath = options.ledgerFilePath || DEFAULT_LEDGER_FILE;
+  const auditFilePath = options.auditFilePath || DEFAULT_AUDIT_FILE;
+  const policiesFilePath = options.policiesFilePath || DEFAULT_POLICIES_FILE;
+  const discoveryFilePath = options.discoveryFilePath || DEFAULT_DISCOVERY_FILE;
   const envOverrides = options.envOverrides || {};
   const timeoutMs = options.timeoutMs || 30000;
+
   const ledger = options.ledger || new QuotaLedger(ledgerFilePath);
+  const inflightTracker = options.inflightTracker || new InflightTracker();
+  const auditStore = options.auditStore || new AuditStore(auditFilePath);
+  const policyStore =
+    options.policyStore || new ProjectPolicyStore(policiesFilePath);
+  const discoveryStore =
+    options.discoveryStore || new ModelDiscoveryStore(discoveryFilePath);
   const accountsCache =
     options.accountsCache !== undefined
       ? options.accountsCache
@@ -25,16 +60,16 @@ export function createRouterServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    const urlContext = extractRequestRoutingPath(url.pathname);
+    const pathname = urlContext.pathname;
     const env = loadEnv(envFilePath, envOverrides);
 
-    // Basic CORS for local Gas City Tutor / workbench inspection
     res.setHeader("access-control-allow-origin", "*");
     res.setHeader(
       "access-control-allow-headers",
-      "authorization, content-type, x-gc-privacy, x-gc-ring"
+      "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
     );
-    res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
+    res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
 
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -44,13 +79,13 @@ export function createRouterServer(options = {}) {
 
     try {
       if (
-        req.method === "GET" &&
+        (req.method === "GET" || req.method === "HEAD") &&
         (pathname === "/" ||
           (pathname === "/v1" &&
             String(req.headers.accept || "").includes("text/html")))
       ) {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(renderDashboardHtml());
+        res.end(req.method === "HEAD" ? "" : renderDashboardHtml());
         return;
       }
 
@@ -58,6 +93,105 @@ export function createRouterServer(options = {}) {
         const payload = buildStatusPayload(env, ledger);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/inflight") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            { activeCount: inflightTracker.active.size, inflight: inflightTracker.list() },
+            null,
+            2
+          )
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/audit") {
+        const report = auditStore.query({
+          project: url.searchParams.get("project") || "",
+          job: url.searchParams.get("job") || "",
+          provider: url.searchParams.get("provider") || "",
+          model: url.searchParams.get("model") || "",
+          tier: url.searchParams.get("tier") || "",
+          trainsOnData: url.searchParams.get("trainsOnData"),
+          limit: Number(url.searchParams.get("limit") || 100),
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(report, null, 2));
+        return;
+      }
+
+      if (pathname === "/v1/policies") {
+        if (req.method === "GET") {
+          const proj = url.searchParams.get("project");
+          const out = proj
+            ? {
+                policy: policyStore.getPolicy(proj),
+                cityTomlSnippet: policyStore.buildCityTomlSnippet(proj),
+              }
+            : { policies: policyStore.listAll() };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(out, null, 2));
+          return;
+        }
+        if (req.method === "POST") {
+          const body = await readJsonBody(req);
+          const saved = policyStore.setPolicy(body.project, {
+            mode: body.mode,
+            requireNoDataTraining: body.requireNoDataTraining,
+            preferredSubscription: body.preferredSubscription,
+            notes: body.notes,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify(
+              {
+                ok: true,
+                policy: saved,
+                cityTomlSnippet: policyStore.buildCityTomlSnippet(saved.project),
+              },
+              null,
+              2
+            )
+          );
+          return;
+        }
+        if (req.method === "DELETE") {
+          const proj = url.searchParams.get("project") || "";
+          const removed = policyStore.removePolicy(proj);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, removed }, null, 2));
+          return;
+        }
+      }
+
+      if (req.method === "GET" && pathname === "/v1/recommend") {
+        const accountsSnap = accountsCache
+          ? await accountsCache.getSnapshot(env, false)
+          : null;
+        const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+        const proj = url.searchParams.get("project") || "";
+        const projPolicy = proj ? policyStore.getPolicy(proj) : null;
+        const rec = recommendModels({
+          role: url.searchParams.get("role") || "polecat",
+          taskType: url.searchParams.get("task") || null,
+          requireNoDataTraining:
+            url.searchParams.get("noTrain") === "1" ||
+            url.searchParams.get("noTrain") === "true",
+          projectPolicy: projPolicy,
+          statusPayload: statusSnap,
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(rec, null, 2));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/models/sync") {
+        const syncReport = await discoveryStore.syncAll(env);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(syncReport, null, 2));
         return;
       }
 
@@ -77,7 +211,13 @@ export function createRouterServer(options = {}) {
           res.end(JSON.stringify(accountsSnap, null, 2));
           return;
         }
-        const payload = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+        const auditQuick = auditStore.query({ limit: 25 });
+        const payload = buildStatusPayload(env, ledger, Date.now(), accountsSnap, {
+          inflightRequests: inflightTracker.list(),
+          projectPolicies: policyStore.listAll(),
+          auditSummary: auditQuick,
+          discoveryLastSyncedAt: discoveryStore.state.lastSyncedAt,
+        });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
         return;
@@ -94,27 +234,16 @@ export function createRouterServer(options = {}) {
         req.method === "POST" &&
         (pathname === "/v1/chat/completions" || pathname === "/chat/completions")
       ) {
-        const chunks = [];
-        let totalBytes = 0;
-        for await (const chunk of req) {
-          totalBytes += chunk.length;
-          if (totalBytes > 4 * 1024 * 1024) {
-            res.writeHead(413, { "content-type": "application/json" });
-            res.end(
-              JSON.stringify({ error: { message: "Payload exceeds 4MB limit" } })
-            );
-            return;
-          }
-          chunks.push(chunk);
-        }
-        const rawBody = Buffer.concat(chunks).toString("utf8");
         let parsedBody;
         try {
-          parsedBody = JSON.parse(rawBody || "{}");
-        } catch {
-          res.writeHead(400, { "content-type": "application/json" });
+          parsedBody = await readJsonBody(req);
+        } catch (err) {
+          const code = err.statusCode || 400;
+          res.writeHead(code, { "content-type": "application/json" });
           res.end(
-            JSON.stringify({ error: { message: "Invalid JSON request body" } })
+            JSON.stringify({
+              error: { message: err.message || "Invalid JSON request body" },
+            })
           );
           return;
         }
@@ -122,9 +251,14 @@ export function createRouterServer(options = {}) {
         await handleChatCompletions({
           body: parsedBody,
           reqHeaders: req.headers,
+          urlContext,
           res,
           env,
           ledger,
+          inflightTracker,
+          auditStore,
+          policyStore,
+          discoveryStore,
           timeoutMs,
         });
         return;
@@ -134,7 +268,7 @@ export function createRouterServer(options = {}) {
       res.end(
         JSON.stringify({
           error: {
-            message: `Unknown endpoint '${req.method} ${pathname}'. Supported: GET /health, GET /v1/status, GET /v1/models, POST /v1/chat/completions`,
+            message: `Unknown endpoint '${req.method} ${pathname}'. Supported: GET /, GET /health, GET /v1/status, GET /v1/inflight, GET /v1/audit, GET|POST|DELETE /v1/policies, GET /v1/recommend, POST /v1/models/sync, GET /v1/models, POST /v1/chat/completions`,
           },
         })
       );
@@ -166,10 +300,16 @@ export function createRouterServer(options = {}) {
     }
   });
 
-  return { server, ledger };
+  return {
+    server,
+    ledger,
+    inflightTracker,
+    auditStore,
+    policyStore,
+    discoveryStore,
+  };
 }
 
-// CLI entrypoint when executed directly
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
   let port = Number(process.env.GC_FREEROUTER_PORT || 4010);
@@ -194,7 +334,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     console.log(
-      `[gc-free-router] $0-enforced 10-provider OpenAI waterfall listening on http://${host}:${boundPort}/v1`
+      `[gc-free-router v2.0] Gas City Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
     );
   });
 

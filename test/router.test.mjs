@@ -579,3 +579,251 @@ test("9. Active model & trainsOnData telemetry populated AND repo contains zero 
     );
   }
 });
+
+test("10. Live In-Flight tracker & durable per-project/job Audit History capture gcctx tags mid-flight and post-flight", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v20-aud-"));
+  let releaseUpstream;
+  const upstreamEntered = new Promise((resolve) => {
+    releaseUpstream = resolve;
+  });
+
+  let finishResponse;
+  const gate = new Promise((resolve) => {
+    finishResponse = resolve;
+  });
+
+  const mockGroq = http.createServer(async (_req, res) => {
+    releaseUpstream();
+    await gate;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "tracked-ok" } }],
+        usage: { prompt_tokens: 40, completion_tokens: 20 },
+      })
+    );
+  });
+  const groqPort = await startServer(mockGroq);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath: path.join(tmpDir, "audit.jsonl"),
+    policiesFilePath: path.join(tmpDir, "policies.json"),
+    discoveryFilePath: path.join(tmpDir, "discovery.json"),
+    accountsCache: null,
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      GROQ_API_KEY: "test-groq",
+      GEMINI_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      GC_MOCK_GROQ_BASE_URL: `http://127.0.0.1:${groqPort}/openai/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const inflightCall = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer gcctx|project=Gas_City_Tutor|job=gct-429|agent=polecat",
+      },
+      body: JSON.stringify({
+        model: "gc-free-coding",
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    });
+
+    await upstreamEntered;
+    const infResp = await fetch(`http://127.0.0.1:${port}/v1/inflight`);
+    const infJson = await infResp.json();
+    assert.equal(infJson.activeCount, 1);
+    assert.equal(infJson.inflight[0].project, "Gas_City_Tutor");
+    assert.equal(infJson.inflight[0].job, "gct-429");
+    assert.equal(infJson.inflight[0].agent, "polecat");
+    assert.equal(infJson.inflight[0].providerId, "groq");
+    assert.equal(infJson.inflight[0].trainsOnData, false);
+
+    finishResponse();
+    const doneResp = await inflightCall;
+    assert.equal(doneResp.status, 200);
+    assert.equal(doneResp.headers.get("x-gc-project"), "Gas_City_Tutor");
+    assert.equal(doneResp.headers.get("x-gc-job"), "gct-429");
+
+    const afterInf = await (await fetch(`http://127.0.0.1:${port}/v1/inflight`)).json();
+    assert.equal(afterInf.activeCount, 0);
+
+    const aud = await (
+      await fetch(`http://127.0.0.1:${port}/v1/audit?project=Gas_City_Tutor`)
+    ).json();
+    assert.equal(aud.totalMatched, 1);
+    assert.equal(aud.byProject[0].project, "Gas_City_Tutor");
+    assert.equal(aud.byProject[0].zeroTrainRequests, 1);
+    assert.equal(aud.entries[0].job, "gct-429");
+  } finally {
+    finishResponse();
+    await stopServer(server);
+    await stopServer(mockGroq);
+  }
+});
+
+test("11. Per-project exclusive policies enforce free-only, subscription-only, paid-api-only, and requireNoDataTraining", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v20-pol-"));
+  let googleHits = 0;
+  let groqHits = 0;
+  let orPaidHits = 0;
+
+  const mockGoogle = http.createServer((_req, res) => {
+    googleHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: "google" } }] }));
+  });
+  const mockGroq = http.createServer((_req, res) => {
+    groqHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: "groq" } }] }));
+  });
+  const mockOr = http.createServer((_req, res) => {
+    orPaidHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content: "or-paid" } }],
+        usage: { prompt_tokens: 50, completion_tokens: 25, cost: 0.001 },
+      })
+    );
+  });
+
+  const gPort = await startServer(mockGoogle);
+  const grPort = await startServer(mockGroq);
+  const orPort = await startServer(mockOr);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath: path.join(tmpDir, "audit.jsonl"),
+    policiesFilePath: path.join(tmpDir, "policies.json"),
+    discoveryFilePath: path.join(tmpDir, "discovery.json"),
+    accountsCache: null,
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      GC_PAID_DAILY_CAP_USD: "5.00",
+      GEMINI_API_KEY: "gem-key",
+      GROQ_API_KEY: "groq-key",
+      OPENROUTER_API_KEY: "or-key",
+      GC_MOCK_GOOGLE_BASE_URL: `http://127.0.0.1:${gPort}/v1beta/openai`,
+      GC_MOCK_GROQ_BASE_URL: `http://127.0.0.1:${grPort}/openai/v1`,
+      GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    // 1. Set project policies via HTTP API
+    await fetch(`http://127.0.0.1:${port}/v1/policies`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: "oss-tutor",
+        mode: "free-only",
+        requireNoDataTraining: true,
+      }),
+    });
+    await fetch(`http://127.0.0.1:${port}/v1/policies`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: "enterprise-api",
+        mode: "paid-api-only",
+      }),
+    });
+    await fetch(`http://127.0.0.1:${port}/v1/policies`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        project: "vip-sub",
+        mode: "subscription-only",
+        preferredSubscription: "claude",
+      }),
+    });
+
+    // oss-tutor (free-only + requireNoDataTraining): blocks paid AND skips Google (trainsOnData=true) -> hits Groq!
+    const freeBlockedPaid = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gc-project": "oss-tutor" },
+      body: JSON.stringify({ model: "gc-paid-budget", messages: [{ role: "user", content: "x" }] }),
+    });
+    assert.equal(freeBlockedPaid.status, 403);
+
+    const freeNoTrainOk = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gc-project": "oss-tutor" },
+      body: JSON.stringify({ model: "gc-free-coding", messages: [{ role: "user", content: "x" }] }),
+    });
+    assert.equal(freeNoTrainOk.status, 200);
+    assert.equal(googleHits, 0, "requireNoDataTraining must skip Google free tier");
+    assert.equal(groqHits, 1);
+
+    // enterprise-api (paid-api-only): auto-upgrades gc-free-coding to paid commercial OpenRouter!
+    const paidOnlyOk = await fetch(`http://127.0.0.1:${port}/p/enterprise-api/j/ent-1/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gc-free-coding", messages: [{ role: "user", content: "x" }] }),
+    });
+    assert.equal(paidOnlyOk.status, 200);
+    assert.equal(paidOnlyOk.headers.get("x-gc-tier"), "paid-api");
+    assert.equal(orPaidHits, 1);
+
+    // vip-sub (subscription-only): blocks token proxy with 403 PROJECT_POLICY_SUBSCRIPTION_ONLY
+    const subOnly = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gc-project": "vip-sub" },
+      body: JSON.stringify({ model: "gc-free-coding", messages: [{ role: "user", content: "x" }] }),
+    });
+    assert.equal(subOnly.status, 403);
+    const subJson = await subOnly.json();
+    assert.equal(subJson.error.code, "PROJECT_POLICY_SUBSCRIPTION_ONLY");
+  } finally {
+    await stopServer(server);
+    await stopServer(mockGoogle);
+    await stopServer(mockGroq);
+    await stopServer(mockOr);
+  }
+});
+
+test("12. Role suitability recommender & upstream model discovery retired-ID skipping work end-to-end", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v20-rec-"));
+  const { server, discoveryStore } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath: path.join(tmpDir, "audit.jsonl"),
+    policiesFilePath: path.join(tmpDir, "policies.json"),
+    discoveryFilePath: path.join(tmpDir, "discovery.json"),
+    accountsCache: null,
+    envOverrides: {
+      GROQ_API_KEY: "groq-key",
+    },
+  });
+  // Simulate live discovery reporting only qwen/qwen3.8-27b active on groq (gpt-oss-120b retired)
+  discoveryStore.state.providers.groq = {
+    syncedAt: new Date().toISOString(),
+    liveModelIds: ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"],
+  };
+  assert.equal(discoveryStore.isRetiredUpstream("groq", "openai/gpt-oss-120b"), true);
+  assert.equal(discoveryStore.isRetiredUpstream("groq", "qwen/qwen3.8-27b"), false);
+
+  const port = await startServer(server);
+  try {
+    const mayorRec = await (
+      await fetch(`http://127.0.0.1:${port}/v1/recommend?role=mayor&noTrain=1`)
+    ).json();
+    assert.equal(mayorRec.role.id, "mayor");
+    assert.equal(mayorRec.enforceNoDataTraining, true);
+    assert.ok(mayorRec.comparison.bestFreeReadyNow);
+    assert.equal(mayorRec.comparison.bestFreeReadyNow.trainsOnData, false);
+    assert.ok(mayorRec.comparison.bestPaidApi.suitabilityScore >= 90);
+  } finally {
+    await stopServer(server);
+  }
+});
