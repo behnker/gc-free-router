@@ -173,6 +173,16 @@ if [ "${#CLEAN_KEY}" -eq 0 ] && [ "$ENV_VAR" != "OVHCLOUD_API_KEY" ]; then
   exit 1
 fi
 
+if [ "$ENV_VAR" = "GEMINI_API_KEY" ]; then
+  case "$CLEAN_KEY" in
+    gen-*)
+      echo "ERROR: You pasted the Google Project ID ('gen-lang-client-...'), not the API key." >&2
+      echo "On https://aistudio.google.com/apikey click the masked key in the 'Key' column (not the Project column) and click 'Copy API key' — a real Google API key starts with 'AIzaSy'." >&2
+      exit 2
+      ;;
+  esac
+fi
+
 if [ -n "$VERIFY_URL" ] && [ -n "$CLEAN_KEY" ]; then
   HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 \
     -H "Authorization: Bearer ${CLEAN_KEY}" \

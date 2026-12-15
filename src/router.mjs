@@ -762,6 +762,14 @@ export async function handleChatCompletions({
 
         if (!upstreamResp.ok) {
           const errText = await upstreamResp.text();
+          if (
+            upstreamResp.status === 400 &&
+            /valid API key|API_KEY_INVALID/i.test(errText)
+          ) {
+            ledger.markCooldown(provider.id, model.id, 300, "http-400-invalid-key");
+            failoverTrail.push(`${provider.id}/${model.id}:http-400-invalid-key`);
+            break;
+          }
           res.writeHead(upstreamResp.status, {
             "content-type": "application/json",
             "x-gc-provider": provider.id,
