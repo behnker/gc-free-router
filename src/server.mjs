@@ -40,9 +40,18 @@ async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
 export function createRouterServer(options = {}) {
   const envFilePath = options.envFilePath || DEFAULT_ENV_FILE;
   const ledgerFilePath = options.ledgerFilePath || DEFAULT_LEDGER_FILE;
-  const auditFilePath = options.auditFilePath || DEFAULT_AUDIT_FILE;
-  const policiesFilePath = options.policiesFilePath || DEFAULT_POLICIES_FILE;
-  const discoveryFilePath = options.discoveryFilePath || DEFAULT_DISCOVERY_FILE;
+  const customDir = options.ledgerFilePath
+    ? ledgerFilePath.replace(/\/[^/]+$/, "")
+    : null;
+  const auditFilePath =
+    options.auditFilePath ||
+    (customDir ? `${customDir}/audit.jsonl` : DEFAULT_AUDIT_FILE);
+  const policiesFilePath =
+    options.policiesFilePath ||
+    (customDir ? `${customDir}/policies.json` : DEFAULT_POLICIES_FILE);
+  const discoveryFilePath =
+    options.discoveryFilePath ||
+    (customDir ? `${customDir}/discovery.json` : DEFAULT_DISCOVERY_FILE);
   const envOverrides = options.envOverrides || {};
   const timeoutMs = options.timeoutMs || 30000;
 

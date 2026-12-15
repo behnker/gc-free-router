@@ -69,7 +69,7 @@ export class ModelDiscoveryStore {
       const key = (env[provider.envKey] || "").trim();
       const url =
         provider.id === "cloudflare"
-          ? `https://api.cloudflare.com/client/v4/accounts/${(env.CLOUDFLARE_ACCOUNT_ID || "").trim()}/ai/models/search?per_page=100`
+          ? `https://api.cloudflare.com/client/v4/accounts/${(env.CLOUDFLARE_ACCOUNT_ID || "").trim()}/ai/models/search?task=Text%20Generation&per_page=100`
           : `${base}/models`;
 
       if (provider.id === "cloudflare" && env.GC_MOCK_CLOUDFLARE_BASE_URL) {
