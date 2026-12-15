@@ -27,7 +27,7 @@ const daemonPort =
 async function fetchDaemonStatus(port) {
   try {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 1200);
+    const t = setTimeout(() => ctrl.abort(), 8000);
     const resp = await fetch(`http://127.0.0.1:${port}/v1/status`, {
       signal: ctrl.signal,
     });

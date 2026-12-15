@@ -79,24 +79,32 @@ export const PROVIDERS = {
     },
     buildGatewayBaseUrl(env) {
       if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
-        return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/groq`;
+        return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/groq/openai/v1`;
       }
       const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
       const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
-      return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/groq`;
+      return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/groq/openai/v1`;
     },
     models: [
       {
-        id: "llama-3.3-70b-versatile",
-        label: "Llama 3.3 70B Versatile (Groq Free Tier)",
+        id: "openai/gpt-oss-120b",
+        label: "GPT-OSS 120B (Groq LPU Free Tier)",
         rings: ["coding"],
         contextWindow: 128000,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
       {
-        id: "llama-3.1-8b-instant",
-        label: "Llama 3.1 8B Instant (Groq High-RPM Patrol)",
+        id: "qwen/qwen3.8-27b",
+        label: "Qwen 3.8 27B (Groq LPU Free Tier)",
+        rings: ["coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "openai/gpt-oss-20b",
+        label: "GPT-OSS 20B (Groq High-RPM Patrol)",
         rings: ["patrol", "coding"],
         contextWindow: 128000,
         inputCostUsd: 0,
@@ -424,7 +432,8 @@ export const PAID_OPENROUTER_MODELS = [
 export const RING_PRIORITIES = {
   coding: [
     ["google", "gemini-2.5-flash"],
-    ["groq", "llama-3.3-70b-versatile"],
+    ["groq", "openai/gpt-oss-120b"],
+    ["groq", "qwen/qwen3.8-27b"],
     ["nvidia", "qwen/qwen2.5-coder-32b-instruct"],
     ["cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"],
     ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
@@ -436,14 +445,14 @@ export const RING_PRIORITIES = {
     ["tokenrouter", "deepseek/deepseek-chat-free"],
     ["blockrun", "meta-llama/llama-3.3-70b-instruct:free"],
     ["opencode", "big-pickle"],
-    ["groq", "llama-3.1-8b-instant"],
+    ["groq", "openai/gpt-oss-20b"],
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
     ["ovhcloud", "Mistral-Small-3.2-24B-Instruct-2506"],
     ["ovhcloud", "Meta-Llama-3_3-70B-Instruct"],
   ],
   patrol: [
     ["cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"],
-    ["groq", "llama-3.1-8b-instant"],
+    ["groq", "openai/gpt-oss-20b"],
     ["google", "gemini-2.5-flash-lite"],
     ["openrouter", "deepseek/deepseek-chat-v3-0324:free"],
     ["tokenrouter", "deepseek/deepseek-chat-free"],
