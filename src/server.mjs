@@ -8,12 +8,23 @@ import {
   InflightTracker,
   extractRequestRoutingPath,
 } from "./audit.mjs";
+import { ACTIVITY_PACKS, getActivityPack } from "./collections.mjs";
 import { renderDashboardHtml } from "./dashboard.mjs";
 import { DEFAULT_DISCOVERY_FILE, ModelDiscoveryStore } from "./discovery.mjs";
+import {
+  DEFAULT_DREAM_TEAM_PRESETS,
+  buildDreamTeamShareText,
+  decodeDreamTeamShareCode,
+  encodeDreamTeamShareCode,
+  normalizeDreamTeam,
+  renderDreamTeamSvgCard,
+} from "./dream-team.mjs";
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
+import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
+import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 import {
   PolicyError,
   buildModelsPayload,
@@ -200,6 +211,73 @@ export function createRouterServer(options = {}) {
         return;
       }
 
+      if (req.method === "GET" && pathname === "/v1/model-guide") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(getModelGuidePayload(), null, 2));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/collections") {
+        const id = url.searchParams.get("id");
+        const out = id
+          ? { pack: getActivityPack(id) || null }
+          : { totalPacks: ACTIVITY_PACKS.length, packs: ACTIVITY_PACKS };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(out, null, 2));
+        return;
+      }
+
+      if (pathname === "/v1/dream-team" || pathname === "/v1/dream-team/card.svg") {
+        let teamInput = {};
+        if (req.method === "POST") {
+          teamInput = await readJsonBody(req);
+        } else {
+          const code = url.searchParams.get("code") || url.searchParams.get("dreamteam") || "";
+          const presetId = url.searchParams.get("presetId") || "";
+          if (code) {
+            teamInput = decodeDreamTeamShareCode(code) || {};
+          } else if (presetId) {
+            teamInput = { presetId };
+          }
+          if (url.searchParams.get("teamName")) teamInput.teamName = url.searchParams.get("teamName");
+          if (url.searchParams.get("handle")) teamInput.handle = url.searchParams.get("handle");
+        }
+        const team = normalizeDreamTeam(teamInput);
+        if (pathname === "/v1/dream-team/card.svg") {
+          res.writeHead(200, {
+            "content-type": "image/svg+xml; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          res.end(renderDreamTeamSvgCard(team));
+          return;
+        }
+        const shareCode = encodeDreamTeamShareCode(team);
+        const shareUrl = `http://127.0.0.1:4010/?dreamteam=${shareCode}`;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            {
+              presets: DEFAULT_DREAM_TEAM_PRESETS,
+              team,
+              shareCode,
+              shareUrl,
+              shareText: buildDreamTeamShareText(team, "https://github.com/behnker/gc-free-router"),
+              svgCardEndpoint: `/v1/dream-team/card.svg?code=${shareCode}`,
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/benchmark-selector") {
+        const results = runSelectorBenchmark();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ schema: 1, workloadsCount: 6, totalRequests: 120, results }, null, 2));
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/v1/models/sync") {
         const syncReport = await discoveryStore.syncAll(env);
         res.writeHead(200, { "content-type": "application/json" });
@@ -345,9 +423,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   server.listen(port, host, () => {
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
-    console.log(
-      `[gc-free-router v2.1.0] Gas City Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
-    );
+      console.log(
+        `[gc-free-router v2.2.0] Gas City & Standalone Universal Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
+      );
   });
 
   const shutdown = () => {

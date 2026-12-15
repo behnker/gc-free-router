@@ -7,7 +7,15 @@ import {
   VIRTUAL_MODELS,
   listAllAllowlistedModels,
 } from "./catalog.mjs";
+import { ACTIVITY_PACKS } from "./collections.mjs";
 import { DEFAULT_DISCOVERY_FILE, ModelDiscoveryStore } from "./discovery.mjs";
+import {
+  DEFAULT_DREAM_TEAM_PRESETS,
+  buildDreamTeamShareText,
+  encodeDreamTeamShareCode,
+  normalizeDreamTeam,
+  renderDreamTeamSvgCard,
+} from "./dream-team.mjs";
 import {
   DEFAULT_ENV_FILE,
   DEFAULT_LEDGER_FILE,
@@ -15,9 +23,11 @@ import {
   loadEnv,
 } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
+import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
 import { buildStatusPayload } from "./router.mjs";
+import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 
 const rawArgs = process.argv.slice(2);
 const [subcmd, ...rawRest] = rawArgs;
@@ -83,7 +93,7 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.1.0) ===");
+  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.2.0) ===");
   console.log(
     `Daemon:       ${
       daemon.running
@@ -692,6 +702,65 @@ async function runAddModel() {
   console.log(`  Gas City virtual waterfall rings: ${entry.rings.join(", ")} | Direct model ID: ${providerId}/${resolvedId}`);
 }
 
+async function runCollections() {
+  if (wantJson) {
+    console.log(JSON.stringify({ packs: ACTIVITY_PACKS }, null, 2));
+    return;
+  }
+  console.log(`=== freerouter collections (${ACTIVITY_PACKS.length} Templated Activity Packs) ===`);
+  for (const p of ACTIVITY_PACKS) {
+    console.log(`\n  ${p.icon} [${p.id}] ${p.title} — ${p.tagline}`);
+    console.log(`     Why:  ${p.whyTheseWorkTogether}`);
+    console.log(`     Free: ${p.freeTierStack.map((s) => `${s.role}=${s.modelId}`).join(" | ")}`);
+    console.log(`     Paid: ${p.paidApiStack.map((s) => `${s.role}=${s.modelId}`).join(" | ")}`);
+    console.log(`     Subs: ${p.subscriptionStack.map((s) => `${s.role}=${s.tool}:${s.model}`).join(" | ")}`);
+  }
+}
+
+async function runModelGuide() {
+  const payload = getModelGuidePayload();
+  if (wantJson) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  console.log(`=== freerouter model-guide (${payload.totalModels} Models: ${payload.totalFree} Free, ${payload.totalPaid} Paid API, ${payload.totalSubscription} Subscriptions) ===`);
+  for (const m of payload.models) {
+    console.log(`\n  • [${m.tierType}] ${m.providerId}/${m.id} (${m.privacyBadge}, ctx=${m.contextWindow})`);
+    console.log(`      Overview:     ${m.overview}`);
+    console.log(`      Best For:     ${m.bestFor.join("; ")}`);
+    console.log(`      Not Suitable: ${m.notSuitableFor.join("; ")}`);
+  }
+}
+
+async function runDreamTeam() {
+  const presetId = rest.find((a) => !a.startsWith("-")) || "zero-dollar-steampunk";
+  const wantSvg = rest.includes("--svg");
+  const team = normalizeDreamTeam({ presetId });
+  if (wantSvg) {
+    console.log(renderDreamTeamSvgCard(team));
+    return;
+  }
+  const code = encodeDreamTeamShareCode(team);
+  if (wantJson) {
+    console.log(JSON.stringify({ team, shareCode: code, presets: DEFAULT_DREAM_TEAM_PRESETS }, null, 2));
+    return;
+  }
+  console.log(buildDreamTeamShareText(team, `http://127.0.0.1:${daemonPort}/?dreamteam=${code}`));
+}
+
+async function runBenchmark() {
+  const results = runSelectorBenchmark();
+  if (wantJson) {
+    console.log(JSON.stringify(results, null, 2));
+    return;
+  }
+  for (const r of Object.values(results)) {
+    console.log(
+      `${r.label.padEnd(38)} quality=${r.qualityGatePassPct.toFixed(1)}% privacy=${r.privacyCompliancePct.toFixed(1)}% avail429=${r.availabilityUnder429Pct.toFixed(1)}% cost=$${r.simulatedDailyCostUsd.toFixed(2)}/day composite=${r.overallCompositeScore.toFixed(1)}`
+    );
+  }
+}
+
 if (subcmd === "status") {
   await runStatus();
 } else if (subcmd === "models") {
@@ -708,9 +777,17 @@ if (subcmd === "status") {
   await runSyncModels();
 } else if (subcmd === "add-model") {
   await runAddModel();
+} else if (subcmd === "collections") {
+  await runCollections();
+} else if (subcmd === "model-guide") {
+  await runModelGuide();
+} else if (subcmd === "dream-team") {
+  await runDreamTeam();
+} else if (subcmd === "benchmark") {
+  await runBenchmark();
 } else {
   console.error(
-    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model> [--json]"
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark> [--json]"
   );
   process.exit(2);
 }

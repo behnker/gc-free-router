@@ -1,14 +1,19 @@
 {
   "name": "gc-free-router",
-  "version": "2.1.0",
-  "description": "Zero-dependency 11-provider $0-enforced OpenAI waterfall router and Gas City PackV2 (freerouter v2.1) with Steampunk-Glassmorphic cockpit, CC-TS quality-tolerance gates (Critical tau=0), plain-English audit rationale, and provider-forge formula metadata.",
+  "version": "2.2.0",
+  "description": "Zero-dependency 11-provider $0-enforced OpenAI universal waterfall proxy & Gas City PackV2 (freerouter v2.2) with benchmarked CC-TS model selector, 7 Activity Packs, Model Capability Encyclopedia, viral LLM Dream Team SVG trading cards, and standalone IDE/SDK support.",
   "type": "module",
   "license": "MIT",
+  "bin": {
+    "gc-free-router": "./src/cli.mjs",
+    "gc-freerouter-server": "./src/server.mjs"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "benchmark": "node scripts/benchmark-selector.mjs",
     "test": "node --test test/router.test.mjs"
   }
 }

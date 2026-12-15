@@ -48,10 +48,51 @@ const TIER_DEFAULTS = {
 
 const PER_MODEL_OVERRIDES = {
   "@cf/meta/llama-3.1-8b-instruct-fast": {
-    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244, ttftMs: 511 },
+    measuredPerf: { benchmarkScore: "7/8 (87.5%)", speedTokPerSec: 260, ttftMs: 320 },
   },
   "@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
-    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244, ttftMs: 511 },
+    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244, ttftMs: 420 },
+  },
+  "thinkingmachines/inkling-2-mini": {
+    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244.3, ttftMs: 511 },
+    overview: "Verified 8/8 NVIDIA NIM Zero-Train fast reasoning workhorse when bounded with reasoning_effort=low.",
+    bestFor: ["Autonomous Polecat coding & multi-turn tool loops", "TypeScript/React/Remotion codegen", "Zero-Train private builds"],
+    notSuitableFor: ["Unbounded high-reasoning calls with tiny max_tokens (<256)", "1M-token full-monorepo dumps (>128k context)"],
+  },
+  "nvidia/nemotron-3-ultra-550b-a55b": {
+    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 118, ttftMs: 640 },
+    overview: "550B MoE frontier Zero-Train NVIDIA NIM model eligible for Critical tau=0 architecture & review.",
+  },
+  "qwen/qwen4-35b-a3b": {
+    measuredPerf: { benchmarkScore: "7/8 (87.5%)", speedTokPerSec: 120, ttftMs: 490 },
+  },
+  "moonshotai/kimi-k3.1-pro": {
+    measuredPerf: { benchmarkScore: "8/8 Vision+Code", speedTokPerSec: 64, ttftMs: 2400 },
+    overview: "Multimodal vision + 128k deep-reasoning frontier model on NVIDIA NIM.",
+    bestFor: ["Visual screenshot QA & multimodal inspection", "Deep single-shot architectural analysis"],
+    notSuitableFor: ["Sub-5s high-frequency interactive tool loops (can queue 30-75s on NIM)", "Witness/Deacon 30s health patrols"],
+  },
+  "openai/gpt-oss-120b": {
+    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 333, ttftMs: 280, cachedTtftMs: 52 },
+    overview: "Ultra-fast 333 tok/s Groq LPU frontier model (52ms on Cloudflare AI Gateway cache hit).",
+    bestFor: ["Low-latency Critical tau=0 code review & planning", "Frontend & SVG/CSS iteration"],
+    notSuitableFor: [
+      "45k+ token multi-turn tool histories that exceed Groq Free Tier 12k-30k TPM window",
+      "1M-token full-repository ingestion beyond 128k context window",
+    ],
+  },
+  "gemini-3.5-flash": {
+    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 195, ttftMs: 540 },
+    overview: "1,000,000-token context Google AI Studio Free Tier flagship (8/8 live benchmark).",
+    bestFor: ["1M-token repository synthesis & research", "Open-source Refineries, Tutorials & Remotion storyboards"],
+    notSuitableFor: [
+      "Strict Zero-Train proprietary repos on unpaid AI Studio tier outside EEA (use Paid tier or gc-free-private)",
+      "Critical tau=0 Mayor security ADRs when a criticalEligible frontier tier is required",
+    ],
+  },
+  "gemini-3.1-flash-lite": {
+    measuredPerf: { benchmarkScore: "7/8 (87.5%)", speedTokPerSec: 275, ttftMs: 340 },
+    overview: "High-RPD 1M-context fast triage & patrol model on Google AI Studio Free Tier.",
   },
   "deepseek/deepseek-chat": {
     measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 180, ttftMs: 620 },
@@ -165,7 +206,7 @@ export const MODEL_ENCYCLOPEDIA = [
   ),
   ...PAID_OPENROUTER_MODELS.map((m) =>
     buildModel(
-      { id: "openrouter", name: "OpenRouter (:free + Budgeted API)", trainsOnData: true },
+      { id: "openrouter", name: "OpenRouter (Commercial Zero-Train Paid API)", trainsOnData: false },
       m,
       "paid-api"
     )

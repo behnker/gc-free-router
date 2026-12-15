@@ -1037,8 +1037,8 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     assert.match(resp.headers.get("content-type") || "", /text\/html/);
     const html = await resp.text();
 
-    // v2.1.0 header & Google Fonts
-    assert.match(html, /gc-free-router v2\.1\.0/);
+    // v2.1.0 / v2.2.0 header & Google Fonts
+    assert.match(html, /gc-free-router v2\.[12]\.0/);
     assert.match(html, /Space\+Grotesk/);
     assert.match(html, /Saira/);
     assert.match(html, /IBM\+Plex\+Mono/);
@@ -1069,5 +1069,138 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     }
   } finally {
     await stopServer(server);
+  }
+});
+
+test("16. /v1/model-guide exposes complete Model Capability & Unsuitability Encyclopedia with bestFor and notSuitableFor on every entry", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-guide-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/model-guide`);
+    assert.equal(resp.status, 200);
+    const guide = await resp.json();
+    assert.ok(guide.totalModels >= 25, `Expected >= 25 encyclopedia models, got ${guide.totalModels}`);
+    assert.ok(guide.totalFree >= 20);
+    assert.ok(guide.totalPaid >= 3);
+    assert.equal(guide.totalSubscription, 3);
+    for (const m of guide.models) {
+      assert.ok(typeof m.overview === "string" && m.overview.length > 10, `Missing overview on ${m.id}`);
+      assert.ok(Array.isArray(m.bestFor) && m.bestFor.length >= 2, `Missing bestFor on ${m.id}`);
+      assert.ok(Array.isArray(m.notSuitableFor) && m.notSuitableFor.length >= 2, `Missing notSuitableFor on ${m.id}`);
+      assert.ok(typeof m.privacyBadge === "string");
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("17. /v1/collections exposes all 7 Templated Activity Packs across Free, Paid API, and Subscription tiers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-packs-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/collections`);
+    assert.equal(resp.status, 200);
+    const body = await resp.json();
+    assert.equal(body.totalPacks, 7);
+    const ids = body.packs.map((p) => p.id);
+    for (const reqId of ["research", "coding", "ui-ux", "frontend", "backend", "video", "illustration"]) {
+      assert.ok(ids.includes(reqId), `Missing Activity Pack '${reqId}'`);
+    }
+    for (const p of body.packs) {
+      assert.ok(p.freeTierStack.length >= 2);
+      assert.ok(p.paidApiStack.length >= 1);
+      assert.ok(p.subscriptionStack.length >= 1);
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x630 SVG trading cards, and strictly redact accidentally pasted keys", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-dream-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+  try {
+    const postResp = await fetch(`http://127.0.0.1:${port}/v1/dream-team`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        teamName: "Ralph Steampunk Squad nvapi-SECRET12345",
+        handle: "@ralph",
+        presetId: "hybrid-zero-train-architect",
+      }),
+    });
+    assert.equal(postResp.status, 200);
+    const dt = await postResp.json();
+    assert.ok(!dt.team.teamName.includes("nvapi-"), "Must redact secret prefixes from shared Dream Team fields");
+    assert.ok(dt.shareCode.length > 20);
+
+    const svgResp = await fetch(`http://127.0.0.1:${port}${dt.svgCardEndpoint}`);
+    assert.equal(svgResp.status, 200);
+    assert.match(svgResp.headers.get("content-type") || "", /image\/svg\+xml/);
+    const svg = await svgResp.text();
+    assert.match(svg, /width="1200" height="630"/);
+    assert.ok(!svg.includes("nvapi-"));
+    assert.ok(svg.includes("github.com/behnker/gc-free-router"));
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter v2.2 beats all 5 baseline selectors", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-bench-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/benchmark-selector`);
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    const entries = Object.values(data.results);
+    assert.equal(entries.length, 6);
+    const fr = entries.find((e) => /FreeRouter v2\.2/i.test(e.label));
+    assert.ok(fr, "Expected FreeRouter v2.2 entry in benchmark results");
+    assert.equal(fr.qualityGatePassPct, 100);
+    assert.equal(fr.privacyCompliancePct, 100);
+    assert.equal(fr.simulatedDailyCostUsd, 0);
+    for (const other of entries) {
+      if (other.id === fr.id) continue;
+      assert.ok(
+        fr.overallCompositeScore > other.overallCompositeScore,
+        `FreeRouter (${fr.overallCompositeScore}) must beat ${other.label} (${other.overallCompositeScore})`
+      );
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and package.json bin entries without Gas City dependency", async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  assert.equal(pkg.version, "2.2.0");
+  assert.ok(pkg.bin && pkg.bin["gc-free-router"] === "./src/cli.mjs");
+  assert.ok(pkg.bin && pkg.bin["gc-freerouter-server"] === "./src/server.mjs");
+  assert.equal(pkg.dependencies, undefined);
+  const guide = fs.readFileSync(path.join(repoRoot, "STANDALONE_GUIDE.md"), "utf8");
+  for (const clientName of ["Cursor", "Continue", "Aider", "OpenCode", "LangChain", "Vercel AI SDK"]) {
+    assert.ok(guide.includes(clientName), `STANDALONE_GUIDE.md must cover ${clientName}`);
   }
 });
