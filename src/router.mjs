@@ -272,6 +272,26 @@ export async function handleChatCompletions({
         }
 
         if (upstreamResp.status === 429) {
+          let errBody = "";
+          try {
+            errBody = await upstreamResp.text();
+          } catch {
+            // ignore
+          }
+          if (
+            provider.id === "cloudflare" &&
+            (errBody.includes("10,000 neurons") || errBody.includes("4006"))
+          ) {
+            ledger.state.cloudflareNeuronsUsed = 10000;
+            ledger.markCooldown(
+              provider.id,
+              model.id,
+              3600,
+              "cf-daily-10k-neurons-exhausted"
+            );
+            failoverTrail.push(`${provider.id}/${model.id}:cf-10k-neurons-exhausted`);
+            break;
+          }
           const retrySec = parseRetryAfterSeconds(upstreamResp.headers, 60);
           ledger.markCooldown(
             provider.id,
@@ -283,7 +303,12 @@ export async function handleChatCompletions({
           break;
         }
 
-        if (upstreamResp.status >= 500 || upstreamResp.status === 401 || upstreamResp.status === 403) {
+        if (
+          upstreamResp.status >= 500 ||
+          upstreamResp.status === 401 ||
+          upstreamResp.status === 403 ||
+          upstreamResp.status === 404
+        ) {
           const coolSec = upstreamResp.status >= 500 ? 30 : 300;
           ledger.markCooldown(
             provider.id,

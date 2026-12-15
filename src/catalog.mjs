@@ -324,17 +324,25 @@ export const PROVIDERS = {
     },
     models: [
       {
-        id: "Meta-Llama-3_3-70B-Instruct",
-        label: "Llama 3.3 70B Instruct (OVHcloud Keyless Sandbox)",
-        rings: ["coding"],
+        id: "DeepSeek-V4.1-Flash-1017",
+        label: "DeepSeek V4.1 Flash (OVHcloud Keyless Sandbox)",
+        rings: ["coding", "patrol"],
         contextWindow: 128000,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
       {
-        id: "Mistral-Nemo-Instruct-2407",
-        label: "Mistral Nemo Instruct (OVHcloud Keyless Patrol)",
+        id: "Mistral-Small-3.2-24B-Instruct-2506",
+        label: "Mistral Small 3.2 24B Instruct (OVHcloud Keyless Patrol)",
         rings: ["patrol", "coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "Meta-Llama-3_3-70B-Instruct",
+        label: "Llama 3.3 70B Instruct (OVHcloud Keyless Sandbox)",
+        rings: ["coding"],
         contextWindow: 128000,
         inputCostUsd: 0,
         outputCostUsd: 0,
@@ -358,8 +366,9 @@ export const RING_PRIORITIES = {
     ["blockrun", "meta-llama/llama-3.3-70b-instruct:free"],
     ["opencode", "big-pickle"],
     ["groq", "llama-3.1-8b-instant"],
+    ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
+    ["ovhcloud", "Mistral-Small-3.2-24B-Instruct-2506"],
     ["ovhcloud", "Meta-Llama-3_3-70B-Instruct"],
-    ["ovhcloud", "Mistral-Nemo-Instruct-2407"],
   ],
   patrol: [
     ["cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"],
@@ -371,7 +380,8 @@ export const RING_PRIORITIES = {
     ["opencode", "big-pickle"],
     ["zai", "glm-4.7-flash"],
     ["nvidia", "meta/llama-3.3-70b-instruct"],
-    ["ovhcloud", "Mistral-Nemo-Instruct-2407"],
+    ["ovhcloud", "Mistral-Small-3.2-24B-Instruct-2506"],
+    ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
   ],
 };
 
