@@ -166,8 +166,8 @@ export const PROVIDERS = {
     },
     models: [
       {
-        id: "gemini-2.5-flash",
-        label: "Gemini 2.5 Flash (1M Context Free Tier)",
+        id: "gemini-3.5-flash",
+        label: "Gemini 3.5 Flash (1M Context Google AI Studio Free Tier)",
         rings: ["coding"],
         tierClass: "standard",
         criticalEligible: false,
@@ -176,8 +176,18 @@ export const PROVIDERS = {
         outputCostUsd: 0,
       },
       {
-        id: "gemini-3.5-flash",
-        label: "Gemini 3.5 Flash (Google AI Studio Free Tier)",
+        id: "gemini-3.1-flash-lite",
+        label: "Gemini 3.1 Flash-Lite (High-RPD Patrol Free Tier)",
+        rings: ["patrol", "coding"],
+        tierClass: "fast",
+        criticalEligible: false,
+        contextWindow: 1000000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "gemini-2.5-flash",
+        label: "Gemini 2.5 Flash (Google AI Studio Legacy)",
         rings: ["coding"],
         tierClass: "standard",
         criticalEligible: false,
@@ -187,7 +197,7 @@ export const PROVIDERS = {
       },
       {
         id: "gemini-2.5-flash-lite",
-        label: "Gemini 2.5 Flash-Lite (High-RPD Patrol Free Tier)",
+        label: "Gemini 2.5 Flash-Lite (Google AI Studio Legacy)",
         rings: ["patrol"],
         tierClass: "fast",
         criticalEligible: false,
@@ -664,9 +674,10 @@ export const PAID_OPENROUTER_MODELS = [
 // Ordered waterfall sequences per capability ring
 export const RING_PRIORITIES = {
   coding: [
-    ["google", "gemini-2.5-flash"],
+    ["google", "gemini-3.5-flash"],
     ["groq", "openai/gpt-oss-120b"],
     ["groq", "qwen/qwen3.8-27b"],
+    ["google", "gemini-3.1-flash-lite"],
     ["nvidia", "nvidia/nemotron-3-ultra-550b-a55b"],
     ["nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"],
     ["nvidia", "thinkingmachines/inkling-2-small"],
@@ -703,7 +714,8 @@ export const RING_PRIORITIES = {
     ["nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"],
     ["nvidia", "z-ai/glm-5.3-flash"],
     ["nvidia", "minimaxai/minimax-m3.1-flash"],
-    ["google", "gemini-2.5-flash-lite"],
+    ["google", "gemini-3.1-flash-lite"],
+    ["google", "gemini-3.5-flash"],
     ["openrouter", "z-ai/glm-5.3:free"],
     ["openrouter", "google/gemma-4-31b-it:free"],
     ["openrouter", "deepseek/deepseek-chat-v3-0324:free"],

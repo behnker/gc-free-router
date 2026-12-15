@@ -553,7 +553,7 @@ test("9. Active model & trainsOnData telemetry populated AND repo contains zero 
     assert.equal(groq.trainsOnData, false);
     assert.equal(groq.activeCodingModel, "openai/gpt-oss-120b");
     assert.equal(google.trainsOnData, true);
-    assert.equal(google.activeCodingModel, "gemini-2.5-flash");
+    assert.equal(google.activeCodingModel, "gemini-3.5-flash");
   } finally {
     await stopServer(server);
   }

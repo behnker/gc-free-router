@@ -649,6 +649,17 @@ export async function handleChatCompletions({
           model: model.id,
         };
         if (
+          provider.id === "google" &&
+          !payloadObj.reasoning_effort
+        ) {
+          payloadObj.reasoning_effort = "low";
+        } else if (
+          provider.id === "nvidia" &&
+          model.id === "thinkingmachines/inkling-2-mini" &&
+          !payloadObj.reasoning_effort
+        ) {
+          payloadObj.reasoning_effort = "low";
+        } else if (
           provider.id === "nvidia" &&
           !model.id.startsWith("thinkingmachines/") &&
           payloadObj.chat_template_kwargs === undefined &&
