@@ -6,6 +6,14 @@ PACK_DIR="${GC_PACK_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 CFG_DIR="${GC_FREEROUTER_CONFIG_DIR:-${HOME}/.config/kilo}"
 ENV_FILE="${GC_FREEROUTER_ENV_FILE:-${CFG_DIR}/.env}"
 
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --city|--rig) shift 2 ;;
+    --city=*|--rig=*) shift ;;
+    *) break ;;
+  esac
+done
+
 if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   cat "${PACK_DIR}/commands/set-budget/help.md"
   exit 0

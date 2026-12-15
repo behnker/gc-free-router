@@ -19,7 +19,19 @@ import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
 import { buildStatusPayload } from "./router.mjs";
 
-const [subcmd, ...rest] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const [subcmd, ...rawRest] = rawArgs;
+const rest = [];
+for (let i = 0; i < rawRest.length; i += 1) {
+  if (rawRest[i] === "--city" || rawRest[i] === "--rig") {
+    i += 1;
+    continue;
+  }
+  if (rawRest[i].startsWith("--city=") || rawRest[i].startsWith("--rig=")) {
+    continue;
+  }
+  rest.push(rawRest[i]);
+}
 const wantJson = rest.includes("--json");
 const wantProbe = rest.includes("--probe");
 const portArgIdx = rest.indexOf("--port");

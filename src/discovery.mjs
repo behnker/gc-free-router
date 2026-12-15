@@ -10,6 +10,16 @@ export const DEFAULT_DISCOVERY_FILE =
   process.env.GC_FREEROUTER_DISCOVERY_FILE ||
   path.join(DEFAULT_CONFIG_DIR, "freerouter-discovered-models.json");
 
+function matchesLiveModelId(liveModelIds, modelId) {
+  if (!Array.isArray(liveModelIds)) return false;
+  const bare = String(modelId || "").replace(/^models\//, "");
+  return (
+    liveModelIds.includes(modelId) ||
+    liveModelIds.includes(bare) ||
+    liveModelIds.includes(`models/${bare}`)
+  );
+}
+
 export class ModelDiscoveryStore {
   constructor(filePath = DEFAULT_DISCOVERY_FILE) {
     this.filePath = filePath;
@@ -45,7 +55,7 @@ export class ModelDiscoveryStore {
     if (!entry || !Array.isArray(entry.liveModelIds) || entry.liveModelIds.length === 0) {
       return false;
     }
-    return !entry.liveModelIds.includes(modelId);
+    return !matchesLiveModelId(entry.liveModelIds, modelId);
   }
 
   getProviderDiscovery(providerId) {
@@ -106,10 +116,10 @@ export class ModelDiscoveryStore {
 
         if (liveIds.length > 0) {
           const catalogIds = provider.models.map((m) => m.id);
-          const verifiedCatalogIds = catalogIds.filter((id) => liveIds.includes(id));
-          const retiredCatalogIds = catalogIds.filter((id) => !liveIds.includes(id));
+          const verifiedCatalogIds = catalogIds.filter((id) => matchesLiveModelId(liveIds, id));
+          const retiredCatalogIds = catalogIds.filter((id) => !matchesLiveModelId(liveIds, id));
           const additionalUpstreamCandidates = liveIds
-            .filter((id) => !catalogIds.includes(id))
+            .filter((id) => !catalogIds.some((cid) => matchesLiveModelId([id], cid)))
             .slice(0, 25);
 
           const snap = {
