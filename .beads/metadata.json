@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "proxied-server",
+  "dolt_database": "gfr",
+  "project_id": "248da7a7-e3e9-4f00-91bc-7053222169b8"
+}
