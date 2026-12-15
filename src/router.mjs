@@ -7,6 +7,7 @@ import {
   VIRTUAL_MODELS,
   estimateCloudflareNeurons,
   estimatePaidCostUsd,
+  inferCriticalEligibility,
   isProviderConfigured,
   listAllAllowlistedModels,
   resolveCandidates,
@@ -17,6 +18,68 @@ import {
   nextUtcMidnightMs,
   parseRetryAfterSeconds,
 } from "./ledger.mjs";
+import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
+
+function sanitizeHeaderAscii(value) {
+  return String(value || "")
+    .replace(/τ/g, "tau")
+    .replace(/≥/g, ">=")
+    .replace(/≤/g, "<=")
+    .replace(/[—–]/g, "-")
+    .replace(/[^\x20-\x7E]/g, "")
+    .slice(0, 512);
+}
+
+function buildRoutingRationale({
+  effectiveTolerance,
+  toleranceProfile,
+  provider,
+  model,
+  authMode,
+  isPaid,
+  modelTrainsOnData,
+  useGateway,
+  cacheHit,
+  actualCostUsd,
+  failoverTrail,
+}) {
+  const privacyDesc = modelTrainsOnData ? "Trains-on-Free-Tier" : "Zero-Train";
+  const meaningfulSkips = (failoverTrail || []).filter(
+    (step) => !step.includes(":skipped(no-key)")
+  );
+  const skipClause =
+    meaningfulSkips.length > 0
+      ? `; skipped ${meaningfulSkips.length} cooling-down/ineligible tier${
+          meaningfulSkips.length === 1 ? "" : "s"
+        }`
+      : "";
+
+  if (effectiveTolerance === "critical") {
+    const costDesc = isPaid
+      ? `$${Number(actualCostUsd || 0).toFixed(4)} budgeted paid tier`
+      : authMode === "keyless"
+        ? "$0.00 keyless Zero-Train fallback"
+        : "$0.00 free pool";
+    return `Critical τ=0 gate: selected ${privacyDesc} 120B/70B+ frontier tier on ${provider.name} (${model.id}, ${costDesc})${skipClause}`;
+  }
+
+  if (!isPaid && authMode === "keyless") {
+    return `${toleranceProfile.shortLabel}: Routed to ${provider.name} (${model.id}, $0.00 keyless Zero-Train fallback)${skipClause}`;
+  }
+
+  if (isPaid) {
+    return `${toleranceProfile.shortLabel}: Routed to budgeted commercial tier on ${provider.name} (${model.id}, Zero-Train, $${Number(
+      actualCostUsd || 0
+    ).toFixed(4)})${skipClause}`;
+  }
+
+  const gwNote = cacheHit
+    ? ", CF AI Gateway CACHE HIT"
+    : useGateway
+      ? ", via CF AI Gateway"
+      : "";
+  return `${toleranceProfile.shortLabel}: Routed to ${provider.name} (${model.id}, ${privacyDesc}, $0.00 free pool${gwNote})${skipClause}`;
+}
 
 function estimateInputTokens(messages) {
   if (!Array.isArray(messages)) return 64;
@@ -71,6 +134,7 @@ export function buildModelsPayload() {
       virtual: true,
       ring: cfg.ring,
       privacy: cfg.privacy,
+      defaultTolerance: cfg.defaultTolerance || "moderate",
       costUsd: 0,
     },
   }));
@@ -83,6 +147,8 @@ export function buildModelsPayload() {
       virtual: false,
       providerName: m.providerName,
       rings: m.rings,
+      tierClass: m.tierClass || "standard",
+      criticalEligible: Boolean(m.criticalEligible),
       privacyTier: m.privacyTier,
       contextWindow: m.contextWindow,
       costUsd: 0,
@@ -199,6 +265,8 @@ export function buildStatusPayload(
         id: m.id,
         compositeId: `${p.id}/${m.id}`,
         rings: m.rings,
+        tierClass: m.tierClass || "standard",
+        criticalEligible: Boolean(m.criticalEligible),
         cooldownSec: p.id === "cloudflare" && cfCapReached ? Math.max(cd, utcResetSec) : cd,
       };
     });
@@ -327,6 +395,8 @@ export async function handleChatCompletions({
     : { project: clientCtx.project, mode: "optimum-mix", requireNoDataTraining: false };
 
   let requestedModel = body.model || "gc-free-coding";
+  const effectiveTolerance = normalizeTolerance(clientCtx.tolerance, requestedModel);
+  const toleranceProfile = getToleranceProfile(effectiveTolerance, requestedModel);
   const headerPrivacy = String(reqHeaders["x-gc-privacy"] || "").toLowerCase();
   const headerRing = String(reqHeaders["x-gc-ring"] || "").toLowerCase();
 
@@ -339,6 +409,7 @@ export async function handleChatCompletions({
       agent: clientCtx.agent,
       taskType: clientCtx.taskType,
       requestedModel: body.model || "gc-free-coding",
+      tolerance: effectiveTolerance,
       latencyMs: Date.now() - startedAtMs,
       ...fields,
     });
@@ -346,14 +417,16 @@ export async function handleChatCompletions({
 
   // Enforce per-project tier & data-training policy!
   if (projectPolicy.mode === "subscription-only") {
+    const blockMsg = `Project '${clientCtx.project}' is locked to 'subscription-only' (preferred CLI: '${projectPolicy.preferredSubscription || "agy"}'). Bind its rig agents to '${projectPolicy.preferredSubscription || "agy"}' in city.toml rather than token APIs.`;
     recordAudit({
       status: "blocked",
       errorCode: "PROJECT_POLICY_SUBSCRIPTION_ONLY",
       tier: "subscription",
       trainsOnData: false,
+      rationale: `Blocked by project policy (subscription-only): ${blockMsg}`,
     });
     throw new PolicyError(
-      `Project '${clientCtx.project}' is locked to 'subscription-only' (preferred CLI: '${projectPolicy.preferredSubscription || "agy"}'). Bind its rig agents to '${projectPolicy.preferredSubscription || "agy"}' in city.toml rather than token APIs.`,
+      blockMsg,
       "PROJECT_POLICY_SUBSCRIPTION_ONLY",
       403
     );
@@ -365,14 +438,16 @@ export async function handleChatCompletions({
       requestedModel === "gc-paid-budget" ||
       (requestedModel.startsWith("openrouter/") && !requestedModel.endsWith(":free"))
     ) {
+      const blockMsg = `Project '${clientCtx.project}' is locked to 'free-only' ($0.00). Paid API models are prohibited for this project.`;
       recordAudit({
         status: "blocked",
         errorCode: "PROJECT_POLICY_FREE_ONLY",
         tier: "paid-api",
         trainsOnData: false,
+        rationale: `Blocked by project policy (free-only): ${blockMsg}`,
       });
       throw new PolicyError(
-        `Project '${clientCtx.project}' is locked to 'free-only' ($0.00). Paid API models are prohibited for this project.`,
+        blockMsg,
         "PROJECT_POLICY_FREE_ONLY",
         403
       );
@@ -385,14 +460,16 @@ export async function handleChatCompletions({
       requestedModel !== "gc-paid-budget" &&
       (!requestedModel.startsWith("openrouter/") || requestedModel.endsWith(":free"))
     ) {
+      const blockMsg = `Project '${clientCtx.project}' is locked to 'paid-api-only'. Free-allowance sandbox models are blocked for this project.`;
       recordAudit({
         status: "blocked",
         errorCode: "PROJECT_POLICY_PAID_ONLY",
         tier: "free",
         trainsOnData: false,
+        rationale: `Blocked by project policy (paid-api-only): ${blockMsg}`,
       });
       throw new PolicyError(
-        `Project '${clientCtx.project}' is locked to 'paid-api-only'. Free-allowance sandbox models are blocked for this project.`,
+        blockMsg,
         "PROJECT_POLICY_PAID_ONLY",
         403
       );
@@ -410,6 +487,7 @@ export async function handleChatCompletions({
       privacy: effectivePrivacy,
       ring: headerRing === "patrol" || headerRing === "coding" ? headerRing : null,
       dailyPaidCapUsd: effectivePaidCapUsd,
+      tolerance: effectiveTolerance,
     });
   } catch (err) {
     if (err instanceof PolicyError) {
@@ -418,6 +496,7 @@ export async function handleChatCompletions({
         errorCode: err.code,
         tier: requestedModel === "gc-paid-budget" ? "paid-api" : "free",
         trainsOnData: false,
+        rationale: `Blocked by policy (${err.code}): ${err.message}`,
       });
     }
     throw err;
@@ -428,6 +507,14 @@ export async function handleChatCompletions({
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
   let networkAttempts = 0;
+  let ineligibleCriticalSkips = 0;
+
+  let candidateList = resolved.candidates;
+  if (resolved.isVirtual && effectiveTolerance === "strict") {
+    const strong = candidateList.filter((c) => (c.model.tierClass || "standard") !== "fast");
+    const fast = candidateList.filter((c) => c.model.tierClass === "fast");
+    candidateList = [...strong, ...fast];
+  }
 
   const reqId = inflightTracker
     ? inflightTracker.start({
@@ -436,12 +523,24 @@ export async function handleChatCompletions({
         agent: clientCtx.agent,
         taskType: clientCtx.taskType,
         requestedModel,
+        tolerance: effectiveTolerance,
+        rationale: `${toleranceProfile.shortLabel}: evaluating ${requestedModel} waterfall...`,
         stream: isStream,
       })
     : null;
 
   try {
-  for (const { provider, model, isPaid } of resolved.candidates) {
+  for (const { provider, model, isPaid } of candidateList) {
+    // Enforce Critical (τ=0) no-downgrade quality gate before any lightweight network call
+    if (
+      effectiveTolerance === "critical" &&
+      !inferCriticalEligibility(model.id, model.criticalEligible)
+    ) {
+      ineligibleCriticalSkips += 1;
+      failoverTrail.push(`${provider.id}/${model.id}:skipped(ineligible-critical-tau0)`);
+      continue;
+    }
+
     const nowMs = Date.now();
     const cfg = isProviderConfigured(provider, env);
     if (!cfg.configured) {
@@ -468,6 +567,7 @@ export async function handleChatCompletions({
       const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
       const paidCheck = ledger.canSpendPaidUsd(estPaidUsd, env, nowMs);
       if (!paidCheck.allowed) {
+        const capMsg = `Daily paid USD cap reached ($${paidCheck.used.toFixed(4)} spent / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)}). Free $0 rings remain available.`;
         recordAudit({
           status: "blocked",
           errorCode: "PAID_BUDGET_CAP_REACHED",
@@ -476,9 +576,10 @@ export async function handleChatCompletions({
           tier: "paid-api",
           trainsOnData: false,
           failoverTrail,
+          rationale: `Blocked by daily paid USD cap: ${capMsg}`,
         });
         throw new PolicyError(
-          `Daily paid USD cap reached ($${paidCheck.used.toFixed(4)} spent / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)}). Free $0 rings remain available.`,
+          capMsg,
           "PAID_BUDGET_CAP_REACHED",
           402
         );
@@ -511,6 +612,19 @@ export async function handleChatCompletions({
       for (const useGateway of modesToTry) {
         networkAttempts += 1;
         const modelTrainsOnData = isPaid ? false : Boolean(provider.trainsOnData);
+        const inflightRationale = buildRoutingRationale({
+          effectiveTolerance,
+          toleranceProfile,
+          provider,
+          model,
+          authMode: cfg.mode,
+          isPaid,
+          modelTrainsOnData,
+          useGateway,
+          cacheHit: false,
+          actualCostUsd: 0,
+          failoverTrail,
+        });
         if (inflightTracker && reqId) {
           inflightTracker.updateAttempt(reqId, {
             attempt: networkAttempts,
@@ -519,6 +633,8 @@ export async function handleChatCompletions({
             tier: isPaid ? "paid-api" : "free",
             trainsOnData: modelTrainsOnData,
             viaCfGateway: useGateway,
+            tolerance: effectiveTolerance,
+            rationale: inflightRationale,
           });
         }
         const baseUrl = (
@@ -650,10 +766,26 @@ export async function handleChatCompletions({
           (upstreamResp.headers.get("cf-aig-cache-status") || "").toUpperCase();
         const cacheHit = cacheStatus === "HIT";
 
+        const preliminaryRationale = buildRoutingRationale({
+          effectiveTolerance,
+          toleranceProfile,
+          provider,
+          model,
+          authMode: cfg.mode,
+          isPaid,
+          modelTrainsOnData,
+          useGateway,
+          cacheHit,
+          actualCostUsd: 0,
+          failoverTrail,
+        });
+
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
           "x-gc-model": model.id,
           "x-gc-tier": isPaid ? "paid-api" : "free",
+          "x-gc-tolerance": effectiveTolerance,
+          "x-gc-rationale": sanitizeHeaderAscii(preliminaryRationale),
           "x-gc-trains-on-data": modelTrainsOnData ? "true" : "false",
           "x-gc-project": clientCtx.project,
           "x-gc-job": clientCtx.job,
@@ -691,6 +823,19 @@ export async function handleChatCompletions({
           const streamCostUsd = isPaid
             ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
             : 0;
+          const streamRationale = buildRoutingRationale({
+            effectiveTolerance,
+            toleranceProfile,
+            provider,
+            model,
+            authMode: cfg.mode,
+            isPaid,
+            modelTrainsOnData,
+            useGateway,
+            cacheHit,
+            actualCostUsd: streamCostUsd,
+            failoverTrail,
+          });
           ledger.recordSuccess({
             providerId: provider.id,
             modelId: model.id,
@@ -718,6 +863,7 @@ export async function handleChatCompletions({
             neuronsDelta: actualNeurons,
             costUsd: streamCostUsd,
             failoverTrail,
+            rationale: streamRationale,
           });
           return;
         }
@@ -745,7 +891,21 @@ export async function handleChatCompletions({
             ? reportedCostUsd
             : estimatePaidCostUsd(model, tokensIn, tokensOut)
           : 0;
+        const finalRationale = buildRoutingRationale({
+          effectiveTolerance,
+          toleranceProfile,
+          provider,
+          model,
+          authMode: cfg.mode,
+          isPaid,
+          modelTrainsOnData,
+          useGateway,
+          cacheHit,
+          actualCostUsd,
+          failoverTrail,
+        });
         commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
+        commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
         const actualNeurons =
           provider.id === "cloudflare"
@@ -778,6 +938,7 @@ export async function handleChatCompletions({
           neuronsDelta: actualNeurons,
           costUsd: actualCostUsd,
           failoverTrail,
+          rationale: finalRationale,
         });
 
         res.writeHead(200, {
@@ -792,25 +953,37 @@ export async function handleChatCompletions({
     }
   }
 
+  const isCriticalRefusal = effectiveTolerance === "critical";
+  const exhaustedCode = isCriticalRefusal
+    ? "CRITICAL_QUALITY_GATE_EXHAUSTED"
+    : "FREE_POOL_EXHAUSTED";
+  const exhaustedMessage = isCriticalRefusal
+    ? `Critical (τ=0) quality gate refused to silently downgrade to a lightweight model: no criticalEligible (frontier / ≥70B high-reasoning) model is currently available for '${requestedModel}' (rejected ${ineligibleCriticalSkips} lightweight candidate(s)).`
+    : "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).";
+
   recordAudit({
     status: "exhausted",
-    errorCode: "FREE_POOL_EXHAUSTED",
+    errorCode: exhaustedCode,
     attempts: networkAttempts,
     failoverTrail,
+    rationale: exhaustedMessage,
   });
 
   // All candidates exhausted or skipped
   res.writeHead(503, {
     "content-type": "application/json",
     "x-gc-cost-usd": "0.000000",
+    "x-gc-tolerance": effectiveTolerance,
+    "x-gc-rationale": sanitizeHeaderAscii(exhaustedMessage),
   });
   res.end(
     JSON.stringify({
       error: {
-        message:
-          "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).",
-        type: "free_pool_exhausted",
-        code: "FREE_POOL_EXHAUSTED",
+        message: exhaustedMessage,
+        type: isCriticalRefusal ? "critical_quality_gate_exhausted" : "free_pool_exhausted",
+        code: exhaustedCode,
+        tolerance: effectiveTolerance,
+        rationale: exhaustedMessage,
         requestedModel,
         failoverTrail,
       },

@@ -92,12 +92,17 @@ export function extractClientContext(reqHeaders = {}, urlContext = {}) {
       tokenCtx.task,
     ""
   );
+  const tolerance = sanitizeTag(
+    reqHeaders["x-gc-tolerance"] || tokenCtx.tolerance,
+    ""
+  );
 
   return {
     project,
     job,
     agent,
     taskType: taskType || null,
+    tolerance: tolerance ? tolerance.toLowerCase() : null,
   };
 }
 
@@ -107,7 +112,10 @@ export class InflightTracker {
     this.active = new Map();
   }
 
-  start({ project, job, agent, taskType, requestedModel, stream }, nowMs = Date.now()) {
+  start(
+    { project, job, agent, taskType, requestedModel, tolerance, rationale, stream },
+    nowMs = Date.now()
+  ) {
     this.seq += 1;
     const reqId = `req_${nowMs}_${this.seq}`;
     this.active.set(reqId, {
@@ -119,6 +127,8 @@ export class InflightTracker {
       agent: agent || "direct-client",
       taskType: taskType || null,
       requestedModel: requestedModel || "gc-free-coding",
+      tolerance: tolerance || "moderate",
+      rationale: rationale || "Evaluating waterfall candidates...",
       stream: Boolean(stream),
       attempt: 0,
       providerId: null,
@@ -180,6 +190,8 @@ export class AuditStore {
       agent: record.agent || "direct-client",
       taskType: record.taskType || null,
       requestedModel: record.requestedModel || "gc-free-coding",
+      tolerance: record.tolerance || "moderate",
+      rationale: record.rationale || "",
       providerId: record.providerId || null,
       modelId: record.modelId || null,
       compositeModel:
@@ -244,6 +256,7 @@ export class AuditStore {
     const fProvider = (filters.provider || "").trim().toLowerCase();
     const fModel = (filters.model || "").trim().toLowerCase();
     const fTier = (filters.tier || "").trim().toLowerCase();
+    const fTolerance = (filters.tolerance || "").trim().toLowerCase();
     const limit = Math.min(Math.max(1, Number(filters.limit || 100)), 1000);
 
     const matched = all.filter((e) => {
@@ -265,6 +278,9 @@ export class AuditStore {
         return false;
       }
       if (fTier && String(e.tier || "").toLowerCase() !== fTier) {
+        return false;
+      }
+      if (fTolerance && String(e.tolerance || "moderate").toLowerCase() !== fTolerance) {
         return false;
       }
       if (

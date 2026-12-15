@@ -1,5 +1,127 @@
-// src/recommender.mjs — Gas City Role & Task Suitability Scorer + Free vs Paid vs Subscription Recommender
-import { PAID_OPENROUTER_MODELS, PROVIDERS } from "./catalog.mjs";
+// src/recommender.mjs — Gas City Role & Task Suitability Scorer + CC-TS Tolerance Classes + provider-forge Formula Metadata
+import { PAID_OPENROUTER_MODELS, PROVIDERS, inferCriticalEligibility } from "./catalog.mjs";
+
+export const QUALITY_TOLERANCE_CLASSES = {
+  critical: {
+    id: "critical",
+    label: "Critical (τ = 0)",
+    shortLabel: "Critical τ=0",
+    tau: 0,
+    tauExpression: "τ = 0",
+    allowDowngrade: false,
+    allowedTierClasses: ["frontier"],
+    requireCriticalEligible: true,
+    description:
+      "Never downgrade: ADRs, security reviews, threat models, production incident response — requires frontier or ≥70B high-reasoning model",
+  },
+  strict: {
+    id: "strict",
+    label: "Strict (τ < 0.02)",
+    shortLabel: "Strict τ<0.02",
+    tau: 0.02,
+    tauExpression: "τ < 0.02",
+    allowDowngrade: false,
+    allowedTierClasses: ["frontier", "standard"],
+    requireCriticalEligible: false,
+    description:
+      "Code review, multi-file architecture — requires strong ≥30B/70B+ coding model",
+  },
+  moderate: {
+    id: "moderate",
+    label: "Moderate (τ < 0.05)",
+    shortLabel: "Moderate τ<0.05",
+    tau: 0.05,
+    tauExpression: "τ < 0.05",
+    allowDowngrade: true,
+    allowedTierClasses: ["frontier", "standard", "fast"],
+    requireCriticalEligible: false,
+    description: "Standard implementation, tests, refactoring",
+  },
+  lenient: {
+    id: "lenient",
+    label: "Lenient (τ < 0.10)",
+    shortLabel: "Lenient τ<0.10",
+    tau: 0.10,
+    tauExpression: "τ < 0.10",
+    allowDowngrade: true,
+    allowedTierClasses: ["frontier", "standard", "fast"],
+    requireCriticalEligible: false,
+    description:
+      "Lookups, patrol checks, summaries, formatting — fast lightweight models welcome",
+  },
+};
+
+export function normalizeTolerance(rawTolerance, requestedModel = "") {
+  const cleaned = String(rawTolerance || "").trim().toLowerCase();
+  if (cleaned && Object.prototype.hasOwnProperty.call(QUALITY_TOLERANCE_CLASSES, cleaned)) {
+    return cleaned;
+  }
+  if (String(requestedModel || "").trim().toLowerCase() === "gc-critical") {
+    return "critical";
+  }
+  return "moderate";
+}
+
+export function getToleranceProfile(rawTolerance, requestedModel = "") {
+  const key = normalizeTolerance(rawTolerance, requestedModel);
+  return QUALITY_TOLERANCE_CLASSES[key];
+}
+
+export function isModelEligibleForTolerance(modelDef, rawTolerance) {
+  const tol = normalizeTolerance(rawTolerance);
+  if (tol === "critical") {
+    return inferCriticalEligibility(modelDef?.id, modelDef?.criticalEligible);
+  }
+  if (tol === "strict") {
+    return (modelDef?.tierClass || "standard") !== "fast";
+  }
+  return true;
+}
+
+export function resolveFormulaRunTarget(roleId = "polecat", project = "") {
+  const cleanRole = String(roleId || "polecat").trim().toLowerCase() || "polecat";
+  const cleanProj = String(project || "").trim();
+  if (
+    cleanProj &&
+    cleanProj !== "unassigned" &&
+    (cleanRole === "polecat" || cleanRole === "refinery" || cleanRole === "witness")
+  ) {
+    return `${cleanProj}/${cleanRole}`;
+  }
+  return cleanRole;
+}
+
+export function buildFormulaMetadata(
+  candidate,
+  { role = "polecat", project = "", tolerance = "moderate" } = {}
+) {
+  const normTol = normalizeTolerance(tolerance);
+  const runTarget = resolveFormulaRunTarget(role, project);
+  const provider =
+    candidate?.cityProvider ||
+    (normTol === "critical" ? "freerouter-critical" : "freerouter-coding");
+  const model =
+    candidate?.formulaModel ||
+    candidate?.id ||
+    (normTol === "critical" ? "gc-critical" : "gc-free-coding");
+  return {
+    "gc.run_target": runTarget,
+    "gc.provider": provider,
+    "gc.model": model,
+    "gc.tolerance": normTol,
+  };
+}
+
+export function buildBeadStampCommand(formulaMetadata, beadPlaceholder = "<bead-id>") {
+  const meta = formulaMetadata || {};
+  return [
+    `gc bd update ${beadPlaceholder}`,
+    `--set-metadata gc.run_target=${meta["gc.run_target"] || "polecat"}`,
+    `--set-metadata gc.provider=${meta["gc.provider"] || "freerouter-coding"}`,
+    `--set-metadata gc.model=${meta["gc.model"] || "gc-free-coding"}`,
+    `--set-metadata gc.tolerance=${meta["gc.tolerance"] || "moderate"}`,
+  ].join(" ");
+}
 
 export const GC_ROLE_PROFILES = {
   mayor: {
@@ -279,9 +401,12 @@ const FREE_MODEL_SCORES = {
 const PAID_API_CANDIDATES = [
   {
     id: "openrouter/anthropic/claude-sonnet-4",
+    formulaModel: "openrouter/anthropic/claude-sonnet-4",
     providerName: "OpenRouter (Paid Commercial API)",
     label: "Claude Sonnet 4 (Paid API)",
     tier: "paid-api",
+    tierClass: "frontier",
+    criticalEligible: true,
     cityProvider: "freerouter-paid",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Commercial API)",
@@ -297,9 +422,12 @@ const PAID_API_CANDIDATES = [
   },
   {
     id: "openrouter/openai/gpt-4.1-mini",
+    formulaModel: "openrouter/openai/gpt-4.1-mini",
     providerName: "OpenRouter (Paid Commercial API)",
     label: "GPT-4.1 Mini (Paid API)",
     tier: "paid-api",
+    tierClass: "standard",
+    criticalEligible: false,
     cityProvider: "freerouter-paid",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Commercial API)",
@@ -315,9 +443,12 @@ const PAID_API_CANDIDATES = [
   },
   {
     id: "openrouter/deepseek/deepseek-chat",
+    formulaModel: "openrouter/deepseek/deepseek-chat",
     providerName: "OpenRouter (Paid Commercial API)",
     label: "DeepSeek V3 Commercial (Paid API)",
     tier: "paid-api",
+    tierClass: "frontier",
+    criticalEligible: true,
     cityProvider: "freerouter-paid",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Opt-Out Commercial Route)",
@@ -336,10 +467,13 @@ const PAID_API_CANDIDATES = [
 const SUBSCRIPTION_CANDIDATES = [
   {
     id: "agy/gemini-4-carbon-high",
+    formulaModel: "gemini-4-carbon-high",
     subKey: "antigravity-gemini",
     providerName: "Antigravity CLI (Google AI Ultra Subscription)",
     label: "Gemini 4 Carbon High (Subscription)",
     tier: "subscription",
+    tierClass: "frontier",
+    criticalEligible: true,
     cityProvider: "agy",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Paid Subscription)",
@@ -355,10 +489,13 @@ const SUBSCRIPTION_CANDIDATES = [
   },
   {
     id: "agy/gemini-4-neon-high",
+    formulaModel: "gemini-4-neon-high",
     subKey: "antigravity-gemini",
     providerName: "Antigravity CLI (Google AI Ultra Subscription)",
     label: "Gemini 4 Neon High (Subscription)",
     tier: "subscription",
+    tierClass: "standard",
+    criticalEligible: false,
     cityProvider: "agy-neon",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Paid Subscription)",
@@ -374,10 +511,13 @@ const SUBSCRIPTION_CANDIDATES = [
   },
   {
     id: "agy/gemini-4-hydrogen-high",
+    formulaModel: "gemini-4-hydrogen-high",
     subKey: "antigravity-gemini",
     providerName: "Antigravity CLI (Google AI Ultra Subscription)",
     label: "Gemini 4 Hydrogen High (Subscription)",
     tier: "subscription",
+    tierClass: "fast",
+    criticalEligible: false,
     cityProvider: "agy-hydrogen",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Paid Subscription)",
@@ -393,10 +533,13 @@ const SUBSCRIPTION_CANDIDATES = [
   },
   {
     id: "claude/claude-max-20x",
+    formulaModel: "claude-opus-4-6",
     subKey: "claude",
     providerName: "Claude Code CLI (Claude Max Subscription)",
     label: "Claude Opus/Sonnet (Claude Max Subscription)",
     tier: "subscription",
+    tierClass: "frontier",
+    criticalEligible: true,
     cityProvider: "claude",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Paid Subscription)",
@@ -412,10 +555,13 @@ const SUBSCRIPTION_CANDIDATES = [
   },
   {
     id: "codex/chatgpt-subscription",
+    formulaModel: "gpt-5-codex",
     subKey: "codex",
     providerName: "Codex CLI (ChatGPT Subscription)",
     label: "Codex GPT-5 / o-series (ChatGPT Subscription)",
     tier: "subscription",
+    tierClass: "frontier",
+    criticalEligible: true,
     cityProvider: "codex",
     trainsOnData: false,
     trainsOnDataBadge: "NO (Opt-Out Subscription)",
@@ -445,18 +591,47 @@ function computeWeightedScore(scores, weights) {
 export function recommendModels({
   role = "polecat",
   taskType = null,
+  tolerance = "moderate",
   requireNoDataTraining = false,
+  projectName = "",
   projectPolicy = null,
   statusPayload = null,
 }) {
   const roleProfile =
     GC_ROLE_PROFILES[String(role).toLowerCase()] || GC_ROLE_PROFILES.polecat;
-  const effectiveWeights =
+  const effectiveTolerance = normalizeTolerance(tolerance);
+  const toleranceProfile = getToleranceProfile(effectiveTolerance);
+  const baseWeights =
     (taskType && TASK_WEIGHT_OVERRIDES[taskType]) || roleProfile.weights;
+  const effectiveWeights =
+    effectiveTolerance === "lenient"
+      ? { ...baseWeights, speed: (baseWeights.speed || 0) + 0.25, patrol: (baseWeights.patrol || 0) + 0.15 }
+      : effectiveTolerance === "critical"
+        ? { ...baseWeights, architecture: (baseWeights.architecture || 0) + 0.20, review: (baseWeights.review || 0) + 0.15 }
+        : baseWeights;
   const enforceNoTrain =
     Boolean(requireNoDataTraining) ||
     Boolean(projectPolicy?.requireNoDataTraining);
   const projectMode = projectPolicy?.mode || "optimum-mix";
+  const effectiveProject = projectName || projectPolicy?.project || "";
+
+  const decorateCandidate = (cand) => {
+    const formulaMetadata = buildFormulaMetadata(cand, {
+      role: roleProfile.id,
+      project: effectiveProject,
+      tolerance: effectiveTolerance,
+    });
+    const beadStampCommand = buildBeadStampCommand(formulaMetadata);
+    const privacyLabel = cand.trainsOnData ? "Trains on Free Tier" : "Zero-Train";
+    const candRationale = `${toleranceProfile.shortLabel}: ${cand.label} scores ${cand.suitabilityScore}/100 for ${roleProfile.id} (${privacyLabel}, ${cand.costSummary}).`;
+    return {
+      ...cand,
+      tolerance: effectiveTolerance,
+      rationale: candRationale,
+      formulaMetadata,
+      beadStampCommand,
+    };
+  };
 
   // Map live status of free providers
   const providerLiveMap = new Map();
@@ -464,13 +639,14 @@ export function recommendModels({
     providerLiveMap.set(p.id, p);
   }
 
-  // 1. Score all Free-Allowance models
+  // 1. Score all Free-Allowance models respecting tolerance quality gate
   const freeCandidates = [];
   for (const provider of Object.values(PROVIDERS)) {
     const live = providerLiveMap.get(provider.id);
     for (const m of provider.models) {
       if (m.inputCostUsd !== 0 || m.outputCostUsd !== 0) continue;
       if (enforceNoTrain && provider.trainsOnData) continue;
+      if (!isModelEligibleForTolerance(m, effectiveTolerance)) continue;
       const compositeId = `${provider.id}/${m.id}`;
       const scores = FREE_MODEL_SCORES[compositeId] || {
         architecture: 75,
@@ -488,32 +664,44 @@ export function recommendModels({
         : false;
       const isReadyNow = isConfigured && !isCoolingDown;
 
-      freeCandidates.push({
-        id: compositeId,
-        providerId: provider.id,
-        providerName: provider.name,
-        label: m.label,
-        tier: "free",
-        cityProvider: enforceNoTrain
-          ? "freerouter-private"
-          : roleProfile.id === "witness" ||
-              roleProfile.id === "deacon" ||
-              roleProfile.id === "dog"
-            ? "freerouter-patrol"
-            : "freerouter-coding",
-        trainsOnData: Boolean(provider.trainsOnData),
-        trainsOnDataBadge: provider.trainsOnDataBadge,
-        costSummary: "$0.00 (Free Daily Allowance)",
-        configured: isConfigured,
-        readyNow: isReadyNow,
-        suitabilityScore: computeWeightedScore(scores, effectiveWeights),
-        scores,
-      });
+      const cityProv =
+        effectiveTolerance === "critical"
+          ? enforceNoTrain
+            ? "freerouter-private"
+            : "freerouter-coding"
+          : enforceNoTrain
+            ? "freerouter-private"
+            : roleProfile.id === "witness" ||
+                roleProfile.id === "deacon" ||
+                roleProfile.id === "dog"
+              ? "freerouter-patrol"
+              : "freerouter-coding";
+
+      freeCandidates.push(
+        decorateCandidate({
+          id: compositeId,
+          formulaModel: compositeId,
+          providerId: provider.id,
+          providerName: provider.name,
+          label: m.label,
+          tier: "free",
+          tierClass: m.tierClass || "standard",
+          criticalEligible: Boolean(m.criticalEligible),
+          cityProvider: cityProv,
+          trainsOnData: Boolean(provider.trainsOnData),
+          trainsOnDataBadge: provider.trainsOnDataBadge,
+          costSummary: "$0.00 (Free Daily Allowance)",
+          configured: isConfigured,
+          readyNow: isReadyNow,
+          suitabilityScore: computeWeightedScore(scores, effectiveWeights),
+          scores,
+        })
+      );
     }
   }
   freeCandidates.sort((a, b) => b.suitabilityScore - a.suitabilityScore);
 
-  // 2. Score all Subscription models (factoring in live agy/claude/codex status)
+  // 2. Score all Subscription models (factoring in live agy/claude/codex status & tolerance)
   const subs = statusPayload?.accounts?.subscriptions || [];
   const agySub = subs.find((s) => s.provider === "antigravity");
   const claudeSub = subs.find((s) => s.provider === "claude");
@@ -532,45 +720,51 @@ export function recommendModels({
     );
   }
 
-  const subscriptionCandidates = SUBSCRIPTION_CANDIDATES.map((c) => {
-    let readyNow = false;
-    let quotaStatus = "Not signed in";
-    if (c.subKey === "antigravity-gemini") {
-      readyNow = Boolean(agySub?.loggedIn) && (agyGeminiPct === null || agyGeminiPct > 0);
-      quotaStatus = agySub?.loggedIn
-        ? `${agyGeminiPct ?? "?"}% Gemini quota remaining`
-        : "Run 'agy login'";
-    } else if (c.subKey === "claude") {
-      readyNow = Boolean(claudeSub?.loggedIn);
-      quotaStatus = claudeSub?.loggedIn
-        ? `Active (${claudeSub.planTier || claudeSub.subscriptionType})`
-        : "Run 'claude auth login'";
-    } else if (c.subKey === "codex") {
-      readyNow = Boolean(codexSub?.loggedIn);
-      quotaStatus = codexSub?.loggedIn
-        ? `Active (${codexSub.authMode || "ChatGPT"})`
-        : "Run 'codex login'";
-    }
-    return {
-      ...c,
-      readyNow,
-      quotaStatus,
-      suitabilityScore: computeWeightedScore(c.scores, effectiveWeights),
-    };
-  }).sort((a, b) => b.suitabilityScore - a.suitabilityScore);
+  const subscriptionCandidates = SUBSCRIPTION_CANDIDATES.filter((c) =>
+    isModelEligibleForTolerance(c, effectiveTolerance)
+  )
+    .map((c) => {
+      let readyNow = false;
+      let quotaStatus = "Not signed in";
+      if (c.subKey === "antigravity-gemini") {
+        readyNow = Boolean(agySub?.loggedIn) && (agyGeminiPct === null || agyGeminiPct > 0);
+        quotaStatus = agySub?.loggedIn
+          ? `${agyGeminiPct ?? "?"}% Gemini quota remaining`
+          : "Run 'agy login'";
+      } else if (c.subKey === "claude") {
+        readyNow = Boolean(claudeSub?.loggedIn);
+        quotaStatus = claudeSub?.loggedIn
+          ? `Active (${claudeSub.planTier || claudeSub.subscriptionType})`
+          : "Run 'claude auth login'";
+      } else if (c.subKey === "codex") {
+        readyNow = Boolean(codexSub?.loggedIn);
+        quotaStatus = codexSub?.loggedIn
+          ? `Active (${codexSub.authMode || "ChatGPT"})`
+          : "Run 'codex login'";
+      }
+      return decorateCandidate({
+        ...c,
+        readyNow,
+        quotaStatus,
+        suitabilityScore: computeWeightedScore(c.scores, effectiveWeights),
+      });
+    })
+    .sort((a, b) => b.suitabilityScore - a.suitabilityScore);
 
-  // 3. Score Paid API models
+  // 3. Score Paid API models respecting tolerance
   const orConfigured = Boolean(statusPayload?.accounts?.openrouter?.configured);
   const paidCapEnabled = Boolean(statusPayload?.paidBudget?.enabled);
   const paidApiCandidates = PAID_API_CANDIDATES.filter(
-    (c) => !enforceNoTrain || !c.trainsOnData
+    (c) => (!enforceNoTrain || !c.trainsOnData) && isModelEligibleForTolerance(c, effectiveTolerance)
   )
-    .map((c) => ({
-      ...c,
-      configured: orConfigured,
-      readyNow: orConfigured && paidCapEnabled,
-      suitabilityScore: computeWeightedScore(c.scores, effectiveWeights),
-    }))
+    .map((c) =>
+      decorateCandidate({
+        ...c,
+        configured: orConfigured,
+        readyNow: orConfigured && paidCapEnabled,
+        suitabilityScore: computeWeightedScore(c.scores, effectiveWeights),
+      })
+    )
     .sort((a, b) => b.suitabilityScore - a.suitabilityScore);
 
   const bestFreeReadyNow = freeCandidates.find((c) => c.readyNow) || null;
@@ -581,25 +775,43 @@ export function recommendModels({
     null;
   const bestPaidApi = paidApiCandidates[0] || null;
 
-  // Build Optimum Mix Verdict respecting Project Policy + Role Philosophy
+  // Build Optimum Mix Verdict respecting Project Policy + Role Philosophy + CC-TS Tolerance Class
   let recommendedChoice = null;
   let rationale = "";
 
   if (projectMode === "free-only") {
     recommendedChoice = bestFreeReadyNow || bestFreeOverall;
-    rationale = `Project policy is locked to 'free-only' ($0.00). ${
+    rationale = `Project policy is locked to 'free-only' ($0.00) under ${toleranceProfile.label}. ${
       bestFreeReadyNow
         ? `Route to ${bestFreeReadyNow.id} (score ${bestFreeReadyNow.suitabilityScore}/100, trainsOnData=${bestFreeReadyNow.trainsOnData ? "YES" : "NO"}).`
-        : "Add a free provider key or wait for quota cooldown reset."
+        : "Add a qualifying free provider key or wait for quota cooldown reset."
     }`;
   } else if (projectMode === "subscription-only") {
     recommendedChoice = bestSubscriptionReadyNow;
-    rationale = `Project policy is locked to 'subscription-only'. Bind rig agents to '${bestSubscriptionReadyNow?.cityProvider}' (${bestSubscriptionReadyNow?.label}, score ${bestSubscriptionReadyNow?.suitabilityScore}/100, zero data training).`;
+    rationale = `Project policy is locked to 'subscription-only' under ${toleranceProfile.label}. Bind rig agents to '${bestSubscriptionReadyNow?.cityProvider}' (${bestSubscriptionReadyNow?.label}, score ${bestSubscriptionReadyNow?.suitabilityScore}/100, zero data training).`;
   } else if (projectMode === "paid-api-only") {
     recommendedChoice = bestPaidApi;
-    rationale = `Project policy is locked to 'paid-api-only'. Route through OpenRouter commercial endpoint '${bestPaidApi?.id}' (score ${bestPaidApi?.suitabilityScore}/100, trainsOnData=NO).`;
+    rationale = `Project policy is locked to 'paid-api-only' under ${toleranceProfile.label}. Route through OpenRouter commercial endpoint '${bestPaidApi?.id}' (score ${bestPaidApi?.suitabilityScore}/100, trainsOnData=NO).`;
+  } else if (effectiveTolerance === "critical") {
+    recommendedChoice =
+      bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow || bestFreeOverall;
+    rationale = `Critical (τ=0) no-downgrade quality gate for ${roleProfile.id}: selected frontier '${recommendedChoice?.label || "frontier tier"}' (${recommendedChoice?.id || "gc-critical"}, score ${recommendedChoice?.suitabilityScore || 0}/100, Zero-Train). Lightweight <70B/flash tiers are strictly excluded.`;
+  } else if (effectiveTolerance === "lenient") {
+    recommendedChoice = bestFreeReadyNow || bestFreeOverall || bestSubscriptionReadyNow;
+    rationale = `Lenient (τ<0.10) quality class for ${roleProfile.id}: '${recommendedChoice?.id}' (score ${recommendedChoice?.suitabilityScore}/100, $0.00 free allowance) handles fast lookups, patrols, and summaries while preserving 100% of frontier subscription quota.`;
+  } else if (effectiveTolerance === "strict") {
+    if (roleProfile.id === "mayor") {
+      recommendedChoice = bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow;
+      rationale = `Strict (τ<0.02) architecture & review gate for Mayor: keep Mayor on frontier subscription '${recommendedChoice?.label}' (score ${recommendedChoice?.suitabilityScore}/100, Zero-Train); fast <30B models excluded.`;
+    } else if (bestFreeReadyNow && bestFreeReadyNow.suitabilityScore >= 86) {
+      recommendedChoice = bestFreeReadyNow;
+      rationale = `Strict (τ<0.02) Optimum Mix: '${bestFreeReadyNow.id}' scores ${bestFreeReadyNow.suitabilityScore}/100 (≥30B/70B+ tier, $0.00, trainsOnData=${bestFreeReadyNow.trainsOnData ? "YES" : "NO"}); lightweight <30B fast models excluded.`;
+    } else {
+      recommendedChoice = bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow;
+      rationale = `Strict (τ<0.02) gate for ${roleProfile.id}: '${recommendedChoice?.label}' provides ${recommendedChoice?.suitabilityScore}/100 suitability with zero data training and strong multi-file reasoning.`;
+    }
   } else {
-    // Optimum Mix philosophy by Gas City Role!
+    // Moderate (τ < 0.05, default) — Optimum Mix philosophy by Gas City Role!
     if (roleProfile.id === "mayor") {
       recommendedChoice = bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow;
       rationale =
@@ -629,13 +841,24 @@ export function recommendModels({
     }
   }
 
+  const formulaMetadata = buildFormulaMetadata(recommendedChoice, {
+    role: roleProfile.id,
+    project: effectiveProject,
+    tolerance: effectiveTolerance,
+  });
+  const beadStampCommand = buildBeadStampCommand(formulaMetadata);
+
   return {
     role: roleProfile,
     taskType: taskType || "role-default",
+    tolerance: effectiveTolerance,
+    toleranceProfile,
     enforceNoDataTraining: enforceNoTrain,
     projectMode,
     recommendedChoice,
     rationale,
+    formulaMetadata,
+    beadStampCommand,
     comparison: {
       bestFreeReadyNow,
       bestFreeOverall,

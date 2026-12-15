@@ -71,7 +71,7 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.0) ===");
+  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.1.0) ===");
   console.log(
     `Daemon:       ${
       daemon.running
@@ -220,14 +220,15 @@ async function runModels() {
   console.log("Virtual Smart Capability Rings (use as model ID):");
   for (const [id, cfg] of Object.entries(VIRTUAL_MODELS)) {
     console.log(
-      `  - ${id.padEnd(24)} ring=${cfg.ring.padEnd(7)} privacy=${cfg.privacy}`
+      `  - ${id.padEnd(24)} ring=${cfg.ring.padEnd(7)} privacy=${cfg.privacy.padEnd(8)} tolerance=${cfg.defaultTolerance || "moderate"}`
     );
   }
   console.log("");
   console.log("Verified $0.00 Allowlisted Provider Models:");
   for (const m of models) {
+    const critTag = m.criticalEligible ? "critical:τ=0" : `tier:${m.tierClass || "standard"}`;
     console.log(
-      `  - ${m.compositeId.padEnd(50)} [${m.rings.join(",")}] (${m.privacyTier}, ctx=${m.contextWindow})`
+      `  - ${m.compositeId.padEnd(50)} [${m.rings.join(",")}] (${m.privacyTier}, ${critTag}, ctx=${m.contextWindow})`
     );
   }
 }
@@ -340,6 +341,7 @@ async function runAudit() {
     provider: getFlag("--provider"),
     model: getFlag("--model"),
     tier: getFlag("--tier"),
+    tolerance: getFlag("--tolerance"),
     limit: Number(getFlag("--limit") || 40),
   });
 
@@ -364,9 +366,11 @@ async function runAudit() {
   }
   for (const e of report.entries) {
     console.log(
-      `  ${e.at} | proj=${e.project} job=${e.job} agent=${e.agent} -> ${
+      `  ${e.at} | proj=${e.project} job=${e.job} agent=${e.agent} [tol=${e.tolerance || "moderate"}] -> ${
         e.compositeModel || e.requestedModel
-      } [${e.tier}, trains=${e.trainsOnData ? "YES" : "NO"}] (${e.latencyMs}ms, ${e.tokensIn}/${e.tokensOut} tok, $${e.costUsd.toFixed(4)}, ${e.status})`
+      } [${e.tier}, trains=${e.trainsOnData ? "YES" : "NO"}] (${e.latencyMs}ms, ${e.tokensIn}/${e.tokensOut} tok, $${e.costUsd.toFixed(4)}, ${e.status})${
+        e.rationale ? `\n    rationale: ${e.rationale}` : ""
+      }`
     );
   }
 }
@@ -380,6 +384,7 @@ async function runRecommend() {
   };
   const role = getFlag("--role") || "polecat";
   const taskType = getFlag("--task") || null;
+  const tolerance = getFlag("--tolerance") || "moderate";
   const project = getFlag("--project") || "";
   const noTrain = rest.includes("--no-train");
 
@@ -393,7 +398,9 @@ async function runRecommend() {
   const rec = recommendModels({
     role,
     taskType,
+    tolerance,
     requireNoDataTraining: noTrain,
+    projectName: project,
     projectPolicy: projPolicy,
     statusPayload: statusSnap,
   });
@@ -403,7 +410,9 @@ async function runRecommend() {
     return;
   }
 
-  console.log(`=== freerouter recommend (role=${rec.role.id}, task=${rec.taskType}, zeroTrain=${rec.enforceNoDataTraining}) ===`);
+  console.log(
+    `=== freerouter recommend (role=${rec.role.id}, task=${rec.taskType}, tolerance=${rec.tolerance} [${rec.toleranceProfile.tauExpression}], zeroTrain=${rec.enforceNoDataTraining}) ===`
+  );
   console.log(`VERDICT: ${rec.rationale}\n`);
   const f = rec.comparison.bestFreeReadyNow || rec.comparison.bestFreeOverall;
   const s = rec.comparison.bestSubscriptionReadyNow;
@@ -422,6 +431,11 @@ async function runRecommend() {
     console.log(
       `  3. Best Paid API Model:     ${p.id.padEnd(42)} score=${p.suitabilityScore}/100 | trainsOnData=NO  | ${p.costSummary}`
     );
+  }
+  if (rec.formulaMetadata && rec.beadStampCommand) {
+    console.log("\nFORMULA BEAD METADATA (provider-forge):");
+    console.log(`  ${JSON.stringify(rec.formulaMetadata)}`);
+    console.log(`  ${rec.beadStampCommand}`);
   }
 }
 

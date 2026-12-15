@@ -1,7 +1,7 @@
 {
   "name": "gc-free-router",
-  "version": "2.0.0",
-  "description": "Zero-dependency 10-provider $0-enforced OpenAI waterfall router and Gas City PackV2 (freerouter) with Cloudflare AI Gateway, 9,500-Neuron safety watermark, privacy filtering, and automatic 429 failover.",
+  "version": "2.1.0",
+  "description": "Zero-dependency 11-provider $0-enforced OpenAI waterfall router and Gas City PackV2 (freerouter v2.1) with Steampunk-Glassmorphic cockpit, CC-TS quality-tolerance gates (Critical tau=0), plain-English audit rationale, and provider-forge formula metadata.",
   "type": "module",
   "license": "MIT",
   "engines": {

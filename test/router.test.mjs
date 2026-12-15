@@ -827,3 +827,247 @@ test("12. Role suitability recommender & upstream model discovery retired-ID ski
     await stopServer(server);
   }
 });
+
+test("13. Critical (τ=0) quality gate refuses lightweight criticalEligible:false models, routes only to frontier/70B+ models or returns 503, and records tolerance + plain-English rationale in /v1/audit", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v21-crit-"));
+  let googleFlashHits = 0;
+  let groqModelsCalled = [];
+  let failFrontier120b = false;
+
+  const mockGoogle = http.createServer((_req, res) => {
+    googleFlashHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "flash-should-be-skipped" } }],
+      })
+    );
+  });
+
+  const mockGroq = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    groqModelsCalled.push(parsed.model);
+
+    if (parsed.model === "openai/gpt-oss-120b" && failFrontier120b) {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "180" });
+      res.end(JSON.stringify({ error: { message: "120b rate limited" } }));
+      return;
+    }
+
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content: `ok-from-${parsed.model}` } }],
+        usage: { prompt_tokens: 48, completion_tokens: 24 },
+      })
+    );
+  });
+
+  const mockOvh = http.createServer((_req, res) => {
+    // Simulate OVHcloud 70B temporarily cooling down when testing 503 no-downgrade refusal
+    res.writeHead(429, { "content-type": "application/json", "retry-after": "180" });
+    res.end(JSON.stringify({ error: { message: "ovh sandbox busy" } }));
+  });
+
+  const googlePort = await startServer(mockGoogle);
+  const groqPort = await startServer(mockGroq);
+  const ovhPort = await startServer(mockOvh);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath: path.join(tmpDir, "audit.jsonl"),
+    policiesFilePath: path.join(tmpDir, "policies.json"),
+    discoveryFilePath: path.join(tmpDir, "discovery.json"),
+    accountsCache: null,
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      GEMINI_API_KEY: "gem-key",
+      GROQ_API_KEY: "groq-key",
+      CLOUDFLARE_API_TOKEN: "",
+      NVIDIA_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_GOOGLE_BASE_URL: `http://127.0.0.1:${googlePort}/v1beta/openai`,
+      GC_MOCK_GROQ_BASE_URL: `http://127.0.0.1:${groqPort}/openai/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    // 13a. x-gc-tolerance: critical skips Google gemini-2.5-flash (criticalEligible: false) and picks Groq openai/gpt-oss-120b (criticalEligible: true)
+    const okCritResp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-gc-tolerance": "critical",
+        "x-gc-project": "sec-review",
+        "x-gc-job": "adr-001",
+      },
+      body: JSON.stringify({
+        model: "gc-free-coding",
+        messages: [{ role: "user", content: "Review threat model for auth boundary" }],
+      }),
+    });
+    assert.equal(okCritResp.status, 200);
+    assert.equal(googleFlashHits, 0, "Critical τ=0 must skip lightweight gemini-2.5-flash");
+    assert.equal(okCritResp.headers.get("x-gc-provider"), "groq");
+    assert.equal(okCritResp.headers.get("x-gc-model"), "openai/gpt-oss-120b");
+    assert.equal(okCritResp.headers.get("x-gc-tolerance"), "critical");
+    assert.deepEqual(groqModelsCalled, ["openai/gpt-oss-120b"]);
+
+    // 13b. When 120B + OVH 70B hit 429, Critical (τ=0) MUST refuse to silently downgrade to healthy gemini-2.5-flash, qwen3.8-27b, or gpt-oss-20b -> returns 503!
+    failFrontier120b = true;
+    const refusedResp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer gcctx|project=sec-review|job=adr-002|tolerance=critical",
+      },
+      body: JSON.stringify({
+        model: "gc-free-coding",
+        messages: [{ role: "user", content: "Production incident root-cause analysis" }],
+      }),
+    });
+    assert.equal(refusedResp.status, 503);
+    assert.equal(googleFlashHits, 0, "Critical τ=0 must never downgrade to gemini-2.5-flash even on 503");
+    assert.equal(
+      groqModelsCalled.includes("qwen/qwen3.8-27b") || groqModelsCalled.includes("openai/gpt-oss-20b"),
+      false,
+      "Critical τ=0 must never downgrade to 27B or 20B models"
+    );
+    const errJson = await refusedResp.json();
+    assert.equal(errJson.error.code, "CRITICAL_QUALITY_GATE_EXHAUSTED");
+    assert.equal(errJson.error.tolerance, "critical");
+    assert.match(errJson.error.message, /Critical \(τ=0\)/);
+    assert.match(errJson.error.message, /refused to silently downgrade/i);
+
+    // 13c. Verify /v1/audit recorded tolerance="critical" and plain-English rationale on both records
+    const auditReport = await (
+      await fetch(`http://127.0.0.1:${port}/v1/audit?project=sec-review&tolerance=critical`)
+    ).json();
+    assert.equal(auditReport.totalMatched, 2);
+    const okAudit = auditReport.entries.find((e) => e.job === "adr-001");
+    const exhaustedAudit = auditReport.entries.find((e) => e.job === "adr-002");
+    assert.equal(okAudit.tolerance, "critical");
+    assert.ok(okAudit.rationale && okAudit.rationale.length > 20);
+    assert.match(okAudit.rationale, /Critical τ=0 gate/i);
+    assert.match(okAudit.rationale, /Zero-Train/i);
+    assert.equal(exhaustedAudit.tolerance, "critical");
+    assert.match(exhaustedAudit.rationale, /refused to silently downgrade/i);
+  } finally {
+    await stopServer(server);
+    await stopServer(mockGoogle);
+    await stopServer(mockGroq);
+    await stopServer(mockOvh);
+  }
+});
+
+test("14. /v1/recommend?role=mayor&tolerance=critical returns tolerance, plain-English rationale, formulaMetadata, and beadStampCommand", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v21-rec-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath: path.join(tmpDir, "audit.jsonl"),
+    policiesFilePath: path.join(tmpDir, "policies.json"),
+    discoveryFilePath: path.join(tmpDir, "discovery.json"),
+    accountsCache: null,
+    envOverrides: {
+      GROQ_API_KEY: "groq-key",
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await fetch(
+      `http://127.0.0.1:${port}/v1/recommend?role=mayor&tolerance=critical`
+    );
+    assert.equal(resp.status, 200);
+    const rec = await resp.json();
+
+    assert.equal(rec.tolerance, "critical");
+    assert.equal(rec.toleranceProfile.tau, 0);
+    assert.ok(typeof rec.rationale === "string" && rec.rationale.length > 25);
+    assert.match(rec.rationale, /Critical \(τ=0\)/);
+
+    assert.ok(rec.formulaMetadata);
+    assert.equal(rec.formulaMetadata["gc.run_target"], "mayor");
+    assert.ok(rec.formulaMetadata["gc.provider"]);
+    assert.ok(rec.formulaMetadata["gc.model"]);
+    assert.equal(rec.formulaMetadata["gc.tolerance"], "critical");
+
+    assert.ok(rec.beadStampCommand);
+    assert.match(rec.beadStampCommand, /^gc bd update <bead-id>/);
+    assert.match(rec.beadStampCommand, /--set-metadata gc\.provider=/);
+    assert.match(rec.beadStampCommand, /--set-metadata gc\.model=/);
+
+    // Every candidate admitted under Critical (τ=0) must be criticalEligible: true
+    for (const c of rec.rankings.freeTop5) {
+      assert.equal(c.criticalEligible, true, `Free candidate ${c.id} must be criticalEligible`);
+      assert.ok(c.formulaMetadata["gc.provider"]);
+    }
+    for (const s of rec.rankings.subscriptions) {
+      assert.equal(s.criticalEligible, true, `Subscription candidate ${s.id} must be criticalEligible`);
+    }
+    for (const p of rec.rankings.paidApi) {
+      assert.equal(p.criticalEligible, true, `Paid candidate ${p.id} must be criticalEligible`);
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme toggle, formula metadata UI, and clickable jargon tooltips", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v21-ui-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(resp.status, 200);
+    assert.match(resp.headers.get("content-type") || "", /text\/html/);
+    const html = await resp.text();
+
+    // v2.1.0 header & Google Fonts
+    assert.match(html, /gc-free-router v2\.1\.0/);
+    assert.match(html, /Space\+Grotesk/);
+    assert.match(html, /Saira/);
+    assert.match(html, /IBM\+Plex\+Mono/);
+
+    // Authentic Gas City --gc-* Steampunk-Glassmorphic + Burnished-Gold tokens
+    assert.match(html, /--gc-navy-900:\s*#050912/);
+    assert.match(html, /--gc-navy-880:\s*#0a1422/);
+    assert.match(html, /--gc-gold-300:\s*#f2d995/);
+    assert.match(html, /--gc-gold-400:\s*#d7b35d/);
+    assert.match(html, /--gc-gold-600:\s*#a97e37/);
+    assert.match(html, /\.glass-panel\s*\{/);
+    assert.match(html, /backdrop-filter:\s*blur\(14px\)/);
+    assert.match(html, /localStorage\.getItem\(['"]gascity:theme['"]\)/);
+
+    // Clickable plain-English jargon tooltip terms + Quality Gate + Plain-English Rationale
+    for (const term of [
+      "Zero-Train",
+      "Neurons",
+      "Critical τ=0",
+      "5h Window",
+      "Waterfall",
+      "Project Policy",
+      "Quality Gate",
+      "Plain-English Rationale",
+      "gc.run_target",
+    ]) {
+      assert.ok(html.includes(term), `Cockpit HTML must include '${term}'`);
+    }
+  } finally {
+    await stopServer(server);
+  }
+});

@@ -76,7 +76,7 @@ export function createRouterServer(options = {}) {
     res.setHeader("access-control-allow-origin", "*");
     res.setHeader(
       "access-control-allow-headers",
-      "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
+      "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-tolerance, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
     );
     res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
 
@@ -124,6 +124,7 @@ export function createRouterServer(options = {}) {
           provider: url.searchParams.get("provider") || "",
           model: url.searchParams.get("model") || "",
           tier: url.searchParams.get("tier") || "",
+          tolerance: url.searchParams.get("tolerance") || "",
           trainsOnData: url.searchParams.get("trainsOnData"),
           limit: Number(url.searchParams.get("limit") || 100),
         });
@@ -186,9 +187,11 @@ export function createRouterServer(options = {}) {
         const rec = recommendModels({
           role: url.searchParams.get("role") || "polecat",
           taskType: url.searchParams.get("task") || null,
+          tolerance: url.searchParams.get("tolerance") || "moderate",
           requireNoDataTraining:
             url.searchParams.get("noTrain") === "1" ||
             url.searchParams.get("noTrain") === "true",
+          projectName: proj,
           projectPolicy: projPolicy,
           statusPayload: statusSnap,
         });
@@ -343,7 +346,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     console.log(
-      `[gc-free-router v2.0] Gas City Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
+      `[gc-free-router v2.1.0] Gas City Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
     );
   });
 
