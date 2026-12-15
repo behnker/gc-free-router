@@ -655,13 +655,15 @@ export async function handleChatCompletions({
           payloadObj.reasoning_effort = "low";
         } else if (
           provider.id === "nvidia" &&
-          model.id === "thinkingmachines/inkling-2-mini" &&
+          (model.id === "thinkingmachines/inkling-2-mini" ||
+            model.id === "moonshotai/kimi-k3.1-pro") &&
           !payloadObj.reasoning_effort
         ) {
           payloadObj.reasoning_effort = "low";
         } else if (
           provider.id === "nvidia" &&
           !model.id.startsWith("thinkingmachines/") &&
+          !model.id.startsWith("moonshotai/") &&
           payloadObj.chat_template_kwargs === undefined &&
           !payloadObj.reasoning_effort
         ) {
@@ -670,7 +672,7 @@ export async function handleChatCompletions({
         const upstreamBody = JSON.stringify(payloadObj);
 
         const controller = new AbortController();
-        const headerTimeoutMs = isStream ? Math.min(timeoutMs, 15000) : timeoutMs;
+        const headerTimeoutMs = isStream ? Math.min(timeoutMs, 35000) : timeoutMs;
         const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
         let upstreamResp;
         try {

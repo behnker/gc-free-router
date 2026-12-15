@@ -49,6 +49,30 @@ export const PROVIDERS = {
         neuronsPer1kOut: 34.8,
       },
       {
+        id: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        label: "DeepSeek V4.1 Flash 1214 (Cloudflare Workers AI Zero-Train)",
+        rings: ["coding", "patrol", "dgk"],
+        tierClass: "frontier",
+        criticalEligible: true,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+        neuronsPer1kIn: 22.0,
+        neuronsPer1kOut: 75.0,
+      },
+      {
+        id: "@cf/zai-org/glm-5.3",
+        label: "Z.AI GLM 5.3 (Cloudflare Workers AI Zero-Train)",
+        rings: ["coding", "dgk"],
+        tierClass: "frontier",
+        criticalEligible: true,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+        neuronsPer1kIn: 30.0,
+        neuronsPer1kOut: 95.0,
+      },
+      {
         id: "@cf/qwen/qwen2.5-coder-32b-instruct",
         label: "Qwen 2.5 Coder 32B Instruct",
         rings: ["coding"],
@@ -299,8 +323,8 @@ export const PROVIDERS = {
       {
         id: "z-ai/glm-5.3-flash",
         aliases: ["z-ai/glm-5-3-flash"],
-        label: "GLM 5.3 Flash (NVIDIA NIM Preview Queue)",
-        rings: ["coding", "patrol"],
+        label: "GLM 5.3 Flash (NVIDIA NIM Zero-Train)",
+        rings: ["coding", "patrol", "dgk"],
         tierClass: "standard",
         criticalEligible: false,
         contextWindow: 128000,
@@ -309,8 +333,8 @@ export const PROVIDERS = {
       },
       {
         id: "moonshotai/kimi-k3.1-pro",
-        label: "Kimi K3.1 Pro (NVIDIA NIM Preview Queue)",
-        rings: ["coding"],
+        label: "Kimi K3.1 Pro (NVIDIA NIM Frontier Zero-Train)",
+        rings: ["coding", "dgk"],
         tierClass: "frontier",
         criticalEligible: true,
         contextWindow: 128000,
@@ -539,7 +563,7 @@ export const PROVIDERS = {
       {
         id: "DeepSeek-V4.1-Flash-1017",
         label: "DeepSeek V4.1 Flash (OVHcloud Keyless Sandbox)",
-        rings: ["coding", "patrol"],
+        rings: ["coding", "patrol", "dgk"],
         tierClass: "standard",
         criticalEligible: false,
         contextWindow: 128000,
@@ -729,6 +753,17 @@ export const RING_PRIORITIES = {
     ["ovhcloud", "Mistral-Small-3.2-24B-Instruct-2506"],
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
   ],
+  dgk: [
+    ["nvidia", "z-ai/glm-5.3-flash"],
+    ["nvidia", "moonshotai/kimi-k3.1-pro"],
+    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"],
+    ["cloudflare", "@cf/zai-org/glm-5.3"],
+    ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
+    ["zai", "glm-5.3-flash"],
+    ["openrouter", "z-ai/glm-5.3:free"],
+    ["nvidia", "thinkingmachines/inkling-2-mini"],
+    ["groq", "openai/gpt-oss-120b"],
+  ],
 };
 
 export const VIRTUAL_MODELS = {
@@ -737,6 +772,7 @@ export const VIRTUAL_MODELS = {
   "gc-free-patrol": { ring: "patrol", privacy: "oss", defaultTolerance: "moderate" },
   "gc-free-private": { ring: "coding", privacy: "private", defaultTolerance: "moderate" },
   "gc-free-private-patrol": { ring: "patrol", privacy: "private", defaultTolerance: "moderate" },
+  "gc-free-dgk": { ring: "dgk", privacy: "private", defaultTolerance: "moderate" },
   "gc-critical": { ring: "coding", privacy: "oss", defaultTolerance: "critical" },
 };
 
