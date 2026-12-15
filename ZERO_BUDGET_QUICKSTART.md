@@ -11,25 +11,98 @@
 
 ---
 
-## Step 1 — Open a Terminal
+## Step 1 — Open the Right Terminal (Pick Windows, Mac, or Linux)
 
-* **Windows 10 / 11:** Open **PowerShell**, run `wsl --install`, restart if asked, then open **Ubuntu** from your Start menu.
-* **Mac:** Open the **Terminal** app (press `Cmd + Space`, type `Terminal`, press Enter).
-* **Linux:** Open your **Terminal** app.
+> **Why Windows and Mac differ here:** Gas City runs on Linux/Unix commands. **Macs** already have a Unix terminal built in (no Ubuntu needed). **Windows 10 / 11** uses an official built-in Microsoft feature (**WSL**) that adds a real **Ubuntu** terminal window right inside Windows.
+
+---
+
+### Option A — Windows 10 / 11 (Step-by-Step)
+
+#### 1A. Check if Ubuntu is ALREADY installed on your PC
+1. Press the **Windows key** on your keyboard (or click the **Start** button on your taskbar) and type **`Ubuntu`**.
+2. Look under the **Apps** section of the Start menu:
+   * **If you see an orange circle icon named `Ubuntu` (or `Ubuntu 24.04 LTS` / `Ubuntu 22.04 LTS`):** Click it. If a terminal window opens with a prompt ending in **`$`** (for example, `alex@PC:~$`), **Ubuntu is already installed — skip straight to Step 2!**
+   * **Watch out:** If clicking "Ubuntu" opens a web browser search (Bing) or a Microsoft Store "Get" page instead of an installed app, **Ubuntu is not installed yet** — continue to **1B** below.
+   * *(Optional quick check if you already have PowerShell open: run `wsl -l -v`. If `Ubuntu` is listed, just run `wsl -d Ubuntu` to enter it immediately.)*
+
+#### 1B. If Ubuntu is NOT installed yet — Install it
+1. Press the **Windows key** and type **`PowerShell`**.
+2. **Important (Administrator mode required):** Do **not** normal-click it — **right-click `Windows PowerShell`** (or click **Run as administrator** in the Start menu panel), then click **Yes** on the Windows permission popup.
+3. Paste this exact command and press **Enter**:
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+4. Wait for the download to reach `100%`. When it finishes and asks you to reboot, **restart your computer**.
+
+#### 1C. After your PC restarts — Where to find & open Ubuntu
+* Wait ~30 seconds after logging back into Windows — an **Ubuntu** setup window usually pops open automatically.
+* **If nothing pops open automatically after restarting, use any of these 3 ways to open it:**
+  1. **Start Menu:** Press the **Windows key**, type **`Ubuntu`**, and click the orange **`Ubuntu`** app icon.
+  2. **Windows Terminal dropdown:** Open the **Terminal** app, click the small **`v` downward arrow** next to the `+` tab button at the top bar, and click **Ubuntu**.
+  3. **From PowerShell:** Open normal **PowerShell** and run `wsl -d Ubuntu`. *(On some older Windows 10/11 machines, the pre-reboot command only turns on WSL itself — if PowerShell says Ubuntu is not installed yet, run `wsl --install -d Ubuntu` once more; it will install Ubuntu in ~60 seconds with no second reboot.)*
+
+#### 1D. First-Time Ubuntu Username & "Invisible" Password
+1. The very first time Ubuntu opens, it asks: `Enter new UNIX username:` → type a simple lowercase name with no spaces (for example, `alex`) and press **Enter**.
+2. Next it asks: `New password:` → type a password you'll remember and press **Enter**, then type it again to confirm.
+   * **Don't panic when nothing appears on screen!** Linux hides password typing completely (no dots or `*` stars). Just type your password and press **Enter**.
+
+#### 1E. Quick Check — Confirm You Are Inside Ubuntu Before Step 2
+Look at the text to the left of your typing cursor:
+* **If it starts with `PS C:\...>` or `C:\...>`:** You are still in Windows PowerShell (`brew` and `gc` will **not** work here). Type **`wsl`** and press **Enter** to switch into Ubuntu.
+* **If it ends with `$` (for example, `alex@DESKTOP-123:~$`):** You are inside **Ubuntu**! Keep this window open for **Steps 2–5**.
+
+---
+
+### Option B — Mac (macOS)
+
+*(You do **not** need WSL or Ubuntu on a Mac.)*
+1. Press **`Cmd (⌘) + Space`** on your keyboard to open Spotlight Search.
+2. Type **`Terminal`** and press **Enter**.
+3. A terminal window opens with a prompt ending in **`%`** or **`$`** (for example, `alex@MacBook ~ %`). Keep this window open for **Steps 2–5**.
+
+---
+
+### Option C — Linux
+
+* Open your **Terminal** app (`Ctrl + Alt + T` on Ubuntu Desktop) and continue to **Step 2**.
 
 ---
 
 ## Step 2 — Install Gas City & Set Your Name/Email
 
-1. If you don't already have **Homebrew** (`brew`), paste this line and press **Enter**:
+1. **Windows (Ubuntu) users only** — install basic Linux build tools first (takes ~20 seconds; enter the Ubuntu password you created in Step 1D when asked):
+
+   ```bash
+   sudo apt-get update && sudo apt-get install -y build-essential procps curl file git
+   ```
+
+   *(Mac users: skip line 1 above — Homebrew automatically installs Apple's Command Line Tools if needed.)*
+
+2. If you don't already have **Homebrew** (`brew`), paste this line and press **Enter**:
 
    ```bash
    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
    ```
 
-   *(If Homebrew prints 2 lines at the end saying "Run these commands in your terminal to add Homebrew to your PATH", copy and run those 2 lines.)*
+   **Right after Homebrew finishes**, activate `brew` in your terminal:
+   * **On Windows (Ubuntu) or Linux**, run:
 
-2. Install **Gas City** and **Node.js** in one command:
+     ```bash
+     echo 'eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"' >> ~/.bashrc
+     eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+     ```
+
+   * **On Mac (Apple Silicon M1/M2/M3/M4)**, if `brew --version` says command not found, run:
+
+     ```bash
+     echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
+     eval "$(/opt/homebrew/bin/brew shellenv)"
+     ```
+
+3. Install **Gas City** and **Node.js** in one command:
 
    ```bash
    brew install gascity node
@@ -37,7 +110,7 @@
 
    *(Tip for Mac/Zsh users: if typing `gc version` opens Git instead of printing a Gas City version number, run `unalias gc` first.)*
 
-3. Tell Git and Gas City's database (Dolt) your name and email (replace with yours):
+4. Tell Git and Gas City's database (Dolt) your name and email (replace with yours):
 
    ```bash
    git config --global user.name "Your Name"
