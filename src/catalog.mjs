@@ -754,10 +754,10 @@ export const RING_PRIORITIES = {
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
   ],
   dgk: [
-    ["nvidia", "z-ai/glm-5.3-flash"],
-    ["nvidia", "moonshotai/kimi-k3.1-pro"],
     ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"],
     ["cloudflare", "@cf/zai-org/glm-5.3"],
+    ["nvidia", "z-ai/glm-5.3-flash"],
+    ["nvidia", "moonshotai/kimi-k3.1-pro"],
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
     ["zai", "glm-5.3-flash"],
     ["openrouter", "z-ai/glm-5.3:free"],
