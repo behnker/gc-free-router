@@ -1,0 +1,494 @@
+// src/catalog.mjs — Verified 10-Provider $0-Only Model Catalog & Capability Ring Policy
+export const CF_NEURON_DAILY_FREE_LIMIT = 10000;
+export const DEFAULT_CF_NEURON_WATERMARK = 9500; // 95% cutoff prevents Workers Paid overage billing
+
+export const PROVIDERS = {
+  cloudflare: {
+    id: "cloudflare",
+    name: "Cloudflare Workers AI",
+    signupUrl: "https://dash.cloudflare.com/profile/api-tokens",
+    envKey: "CLOUDFLARE_API_TOKEN",
+    keylessAllowed: false,
+    privacyTier: "private-safe",
+    maxConcurrency: 8,
+    freeQuotaSummary: "10,000 Neurons/day (hard-capped at 9,500 Neurons locally)",
+    supportsCfGateway: true,
+    cfGatewaySlug: "workers-ai",
+    buildDirectBaseUrl(env) {
+      if (env.GC_MOCK_CLOUDFLARE_BASE_URL) return env.GC_MOCK_CLOUDFLARE_BASE_URL;
+      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
+      return `https://api.cloudflare.com/client/v4/accounts/${acct}/ai/v1`;
+    },
+    buildGatewayBaseUrl(env) {
+      if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
+        return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/workers-ai/v1`;
+      }
+      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
+      const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
+      return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/workers-ai/v1`;
+    },
+    models: [
+      {
+        id: "@cf/meta/llama-3.1-8b-instruct-fast",
+        label: "Llama 3.1 8B Instruct Fast (Ultra-Low Neurons)",
+        rings: ["patrol"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+        neuronsPer1kIn: 4.1,
+        neuronsPer1kOut: 34.8,
+      },
+      {
+        id: "@cf/qwen/qwen2.5-coder-32b-instruct",
+        label: "Qwen 2.5 Coder 32B Instruct",
+        rings: ["coding"],
+        contextWindow: 32768,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+        neuronsPer1kIn: 60.0,
+        neuronsPer1kOut: 90.9,
+      },
+      {
+        id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        label: "Llama 3.3 70B Instruct FP8 Fast",
+        rings: ["coding"],
+        contextWindow: 24000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+        neuronsPer1kIn: 26.6,
+        neuronsPer1kOut: 204.8,
+      },
+    ],
+  },
+
+  groq: {
+    id: "groq",
+    name: "Groq LPU Cloud",
+    signupUrl: "https://console.groq.com/keys",
+    envKey: "GROQ_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "private-safe",
+    maxConcurrency: 6,
+    freeQuotaSummary: "Free Developer RPM/RPD & TPD per model",
+    supportsCfGateway: true,
+    cfGatewaySlug: "groq",
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_GROQ_BASE_URL || "https://api.groq.com/openai/v1";
+    },
+    buildGatewayBaseUrl(env) {
+      if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
+        return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/groq`;
+      }
+      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
+      const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
+      return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/groq`;
+    },
+    models: [
+      {
+        id: "llama-3.3-70b-versatile",
+        label: "Llama 3.3 70B Versatile (Groq Free Tier)",
+        rings: ["coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "llama-3.1-8b-instant",
+        label: "Llama 3.1 8B Instant (Groq High-RPM Patrol)",
+        rings: ["patrol", "coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  google: {
+    id: "google",
+    name: "Google AI Studio (Gemini)",
+    signupUrl: "https://aistudio.google.com/apikey",
+    envKey: "GEMINI_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only", // Free tier trains/logs in non-EEA regions
+    maxConcurrency: 6,
+    freeQuotaSummary: "Free RPD/RPM tier on Gemini 2.5 Flash & Flash-Lite (1M ctx)",
+    supportsCfGateway: true,
+    cfGatewaySlug: "google-ai-studio",
+    buildDirectBaseUrl(env) {
+      return (
+        env.GC_MOCK_GOOGLE_BASE_URL ||
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+      );
+    },
+    buildGatewayBaseUrl(env) {
+      if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
+        return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/google-ai-studio/v1beta/openai`;
+      }
+      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
+      const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
+      return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/google-ai-studio/v1beta/openai`;
+    },
+    models: [
+      {
+        id: "gemini-2.5-flash",
+        label: "Gemini 2.5 Flash (1M Context Free Tier)",
+        rings: ["coding"],
+        contextWindow: 1000000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "gemini-2.5-flash-lite",
+        label: "Gemini 2.5 Flash-Lite (High-RPD Patrol Free Tier)",
+        rings: ["patrol"],
+        contextWindow: 1000000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  nvidia: {
+    id: "nvidia",
+    name: "NVIDIA NIM Build",
+    signupUrl: "https://build.nvidia.com/",
+    envKey: "NVIDIA_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "private-safe",
+    maxConcurrency: 4,
+    freeQuotaSummary: "Free developer prototyping tier (~40 RPM cap)",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1";
+    },
+    models: [
+      {
+        id: "qwen/qwen2.5-coder-32b-instruct",
+        label: "Qwen 2.5 Coder 32B (NVIDIA NIM)",
+        rings: ["coding"],
+        contextWindow: 32768,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "meta/llama-3.3-70b-instruct",
+        label: "Llama 3.3 70B Instruct (NVIDIA NIM)",
+        rings: ["coding", "patrol"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  zai: {
+    id: "zai",
+    name: "Z.AI (Zhipu GLM)",
+    signupUrl: "https://z.ai/",
+    envKey: "ZAI_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only",
+    maxConcurrency: 1, // Strict free-tier concurrency guardrail
+    freeQuotaSummary: "Free GLM Flash models (concurrency=1 guardrail enforced)",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_ZAI_BASE_URL || "https://api.z.ai/api/paas/v4";
+    },
+    models: [
+      {
+        id: "glm-4.7-flash",
+        label: "GLM-4.7-Flash ($0 Tier)",
+        rings: ["coding", "patrol"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  kilo: {
+    id: "kilo",
+    name: "Kilo AI Gateway",
+    signupUrl: "https://app.kilo.ai/",
+    envKey: "KILO_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only",
+    maxConcurrency: 4,
+    freeQuotaSummary: "Curated $0 :free coding models on app.kilo.ai",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_KILO_BASE_URL || "https://api.kilo.ai/api/openrouter/v1";
+    },
+    models: [
+      {
+        id: "kilo/auto:free",
+        label: "Kilo Auto-Free ($0 Coding Router)",
+        rings: ["coding", "patrol"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  opencode: {
+    id: "opencode",
+    name: "OpenCode Console (Zen)",
+    signupUrl: "https://opencode.ai/",
+    envKey: "OPENCODE_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only",
+    maxConcurrency: 4,
+    freeQuotaSummary: "Rotating $0 free models in OpenCode Console",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_OPENCODE_BASE_URL || "https://opencode.ai/zen/v1";
+    },
+    models: [
+      {
+        id: "big-pickle",
+        label: "OpenCode Free Tier Model ($0 Catalog)",
+        rings: ["coding", "patrol"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  tokenrouter: {
+    id: "tokenrouter",
+    name: "TokenRouter",
+    signupUrl: "https://tokenrouter.com/",
+    envKey: "TOKENROUTER_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only",
+    maxConcurrency: 4,
+    freeQuotaSummary: "Dedicated -free models ($0/M input & output)",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_TOKENROUTER_BASE_URL || "https://api.tokenrouter.com/v1";
+    },
+    models: [
+      {
+        id: "deepseek/deepseek-chat-free",
+        label: "DeepSeek Chat Free ($0 TokenRouter Tier)",
+        rings: ["coding", "patrol"],
+        contextWindow: 64000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  blockrun: {
+    id: "blockrun",
+    name: "BlockRun",
+    signupUrl: "https://blockrun.ai/",
+    envKey: "BLOCKRUN_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only",
+    maxConcurrency: 4,
+    freeQuotaSummary: "$0 open-weight flash models (paid x402 disabled)",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_BLOCKRUN_BASE_URL || "https://api.blockrun.ai/v1";
+    },
+    models: [
+      {
+        id: "meta-llama/llama-3.3-70b-instruct:free",
+        label: "Llama 3.3 70B Free ($0 BlockRun Tier)",
+        rings: ["coding", "patrol"],
+        contextWindow: 64000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+
+  ovhcloud: {
+    id: "ovhcloud",
+    name: "OVHcloud AI Endpoints",
+    signupUrl: "https://endpoints.ai.cloud.ovh.net/",
+    envKey: "OVHCLOUD_API_KEY",
+    keylessAllowed: true, // Anonymous "" free sandbox tier works with zero signup!
+    privacyTier: "private-safe",
+    maxConcurrency: 2,
+    freeQuotaSummary: "Keyless anonymous EU sandbox tier (strict low-RPM circuit breaker)",
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return (
+        env.GC_MOCK_OVHCLOUD_BASE_URL ||
+        "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+      );
+    },
+    models: [
+      {
+        id: "Meta-Llama-3_3-70B-Instruct",
+        label: "Llama 3.3 70B Instruct (OVHcloud Keyless Sandbox)",
+        rings: ["coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "Mistral-Nemo-Instruct-2407",
+        label: "Mistral Nemo Instruct (OVHcloud Keyless Patrol)",
+        rings: ["patrol", "coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
+};
+
+// Ordered waterfall sequences per capability ring
+export const RING_PRIORITIES = {
+  coding: [
+    ["google", "gemini-2.5-flash"],
+    ["groq", "llama-3.3-70b-versatile"],
+    ["nvidia", "qwen/qwen2.5-coder-32b-instruct"],
+    ["cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"],
+    ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
+    ["nvidia", "meta/llama-3.3-70b-instruct"],
+    ["zai", "glm-4.7-flash"],
+    ["kilo", "kilo/auto:free"],
+    ["tokenrouter", "deepseek/deepseek-chat-free"],
+    ["blockrun", "meta-llama/llama-3.3-70b-instruct:free"],
+    ["opencode", "big-pickle"],
+    ["groq", "llama-3.1-8b-instant"],
+    ["ovhcloud", "Meta-Llama-3_3-70B-Instruct"],
+    ["ovhcloud", "Mistral-Nemo-Instruct-2407"],
+  ],
+  patrol: [
+    ["cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"],
+    ["groq", "llama-3.1-8b-instant"],
+    ["google", "gemini-2.5-flash-lite"],
+    ["tokenrouter", "deepseek/deepseek-chat-free"],
+    ["blockrun", "meta-llama/llama-3.3-70b-instruct:free"],
+    ["kilo", "kilo/auto:free"],
+    ["opencode", "big-pickle"],
+    ["zai", "glm-4.7-flash"],
+    ["nvidia", "meta/llama-3.3-70b-instruct"],
+    ["ovhcloud", "Mistral-Nemo-Instruct-2407"],
+  ],
+};
+
+export const VIRTUAL_MODELS = {
+  auto: { ring: "coding", privacy: "oss" },
+  "gc-free-coding": { ring: "coding", privacy: "oss" },
+  "gc-free-patrol": { ring: "patrol", privacy: "oss" },
+  "gc-free-private": { ring: "coding", privacy: "private" },
+  "gc-free-private-patrol": { ring: "patrol", privacy: "private" },
+};
+
+export class PolicyError extends Error {
+  constructor(message, code = "PAID_MODEL_BLOCKED", statusCode = 403) {
+    super(message);
+    this.name = "PolicyError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export function listAllAllowlistedModels() {
+  const entries = [];
+  for (const provider of Object.values(PROVIDERS)) {
+    for (const model of provider.models) {
+      entries.push({
+        compositeId: `${provider.id}/${model.id}`,
+        providerId: provider.id,
+        providerName: provider.name,
+        privacyTier: provider.privacyTier,
+        keylessAllowed: provider.keylessAllowed,
+        envKey: provider.envKey,
+        ...model,
+      });
+    }
+  }
+  return entries;
+}
+
+export function isProviderConfigured(provider, env) {
+  const key = (env[provider.envKey] || "").trim();
+  if (key.length > 0) return { configured: true, mode: "api-key" };
+  if (provider.keylessAllowed) return { configured: true, mode: "keyless" };
+  return { configured: false, mode: "missing" };
+}
+
+export function estimateCloudflareNeurons(modelDef, inputTokens, outputTokens) {
+  const inRate = modelDef.neuronsPer1kIn || 30.0;
+  const outRate = modelDef.neuronsPer1kOut || 100.0;
+  const inN = (Math.max(1, inputTokens) / 1000) * inRate;
+  const outN = (Math.max(1, outputTokens) / 1000) * outRate;
+  return Number((inN + outN).toFixed(4));
+}
+
+export function resolveCandidates(requestedModel, options = {}) {
+  const modelKey = (requestedModel || "gc-free-coding").trim();
+  const requestedPrivacy = options.privacy || "oss";
+  const requestedRing = options.ring || null;
+
+  if (VIRTUAL_MODELS[modelKey]) {
+    const vm = VIRTUAL_MODELS[modelKey];
+    const ring = requestedRing || vm.ring;
+    const effectivePrivacy =
+      requestedPrivacy === "private" || vm.privacy === "private"
+        ? "private"
+        : "oss";
+    const pairs = RING_PRIORITIES[ring] || RING_PRIORITIES.coding;
+    const candidates = [];
+    for (const [provId, modId] of pairs) {
+      const provider = PROVIDERS[provId];
+      if (!provider) continue;
+      if (effectivePrivacy === "private" && provider.privacyTier !== "private-safe") {
+        continue;
+      }
+      const model = provider.models.find((m) => m.id === modId);
+      if (!model) continue;
+      if (model.inputCostUsd !== 0 || model.outputCostUsd !== 0) continue;
+      candidates.push({ provider, model });
+    }
+    return {
+      isVirtual: true,
+      virtualName: modelKey,
+      effectivePrivacy,
+      ring,
+      candidates,
+    };
+  }
+
+  // Explicit provider/model check against strict $0 allowlist
+  const slashIdx = modelKey.indexOf("/");
+  if (slashIdx > 0) {
+    const provId = modelKey.slice(0, slashIdx);
+    const modId = modelKey.slice(slashIdx + 1);
+    const provider = PROVIDERS[provId];
+    if (provider) {
+      const model = provider.models.find((m) => m.id === modId);
+      if (model && model.inputCostUsd === 0 && model.outputCostUsd === 0) {
+        if (requestedPrivacy === "private" && provider.privacyTier !== "private-safe") {
+          throw new PolicyError(
+            `Model '${modelKey}' belongs to '${provider.name}' (${provider.privacyTier}), which is blocked under privacy=private.`,
+            "PRIVACY_POLICY_BLOCKED",
+            403
+          );
+        }
+        return {
+          isVirtual: false,
+          virtualName: null,
+          effectivePrivacy: requestedPrivacy,
+          ring: model.rings[0] || "coding",
+          candidates: [{ provider, model }],
+        };
+      }
+    }
+  }
+
+  throw new PolicyError(
+    `Model '${modelKey}' is not in the gc-free-router $0-only allowlist. Paid or unverified models are strictly blocked to guarantee $0 spend.`,
+    "PAID_MODEL_BLOCKED",
+    403
+  );
+}

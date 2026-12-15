@@ -1,0 +1,425 @@
+// src/router.mjs — 10-Provider $0 Waterfall Execution Engine (Streaming + Non-Streaming)
+import { Readable } from "node:stream";
+import {
+  PolicyError,
+  PROVIDERS,
+  VIRTUAL_MODELS,
+  estimateCloudflareNeurons,
+  isProviderConfigured,
+  listAllAllowlistedModels,
+  resolveCandidates,
+} from "./catalog.mjs";
+import { parseRetryAfterSeconds } from "./ledger.mjs";
+
+function estimateInputTokens(messages) {
+  if (!Array.isArray(messages)) return 64;
+  const chars = JSON.stringify(messages).length;
+  return Math.max(16, Math.ceil(chars / 4));
+}
+
+function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
+  if (!provider.supportsCfGateway || typeof provider.buildGatewayBaseUrl !== "function") {
+    return false;
+  }
+  if (env.CF_GATEWAY_ENABLED === "0" || env.CF_GATEWAY_ENABLED === "false") {
+    return false;
+  }
+  if (ledger.gatewayUnavailableUntilMs > nowMs) {
+    return false;
+  }
+  if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
+    return Boolean((env.CLOUDFLARE_API_TOKEN || "").trim());
+  }
+  const hasToken = Boolean((env.CLOUDFLARE_API_TOKEN || "").trim());
+  const hasGwId = Boolean((env.CLOUDFLARE_AI_GATEWAY_ID || "").trim());
+  return hasToken && hasGwId;
+}
+
+function buildUpstreamHeaders(provider, env, useGateway) {
+  const headers = {
+    "content-type": "application/json",
+  };
+  const providerKey = (env[provider.envKey] || "").trim();
+  if (providerKey.length > 0) {
+    headers.authorization = `Bearer ${providerKey}`;
+  }
+  if (useGateway) {
+    const cfToken = (env.CLOUDFLARE_API_TOKEN || "").trim();
+    if (cfToken.length > 0) {
+      headers["cf-aig-authorization"] = `Bearer ${cfToken}`;
+    }
+  }
+  return headers;
+}
+
+export function buildModelsPayload() {
+  const created = 1735689600;
+  const virtuals = Object.entries(VIRTUAL_MODELS).map(([id, cfg]) => ({
+    id,
+    object: "model",
+    created,
+    owned_by: "gc-free-router",
+    meta: {
+      virtual: true,
+      ring: cfg.ring,
+      privacy: cfg.privacy,
+      costUsd: 0,
+    },
+  }));
+  const concrete = listAllAllowlistedModels().map((m) => ({
+    id: m.compositeId,
+    object: "model",
+    created,
+    owned_by: m.providerId,
+    meta: {
+      virtual: false,
+      providerName: m.providerName,
+      rings: m.rings,
+      privacyTier: m.privacyTier,
+      contextWindow: m.contextWindow,
+      costUsd: 0,
+    },
+  }));
+  return {
+    object: "list",
+    data: [...virtuals, ...concrete],
+  };
+}
+
+export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
+  ledger.ensureCurrentUtcDay(nowMs);
+  const watermark = ledger.getNeuronWatermark(env);
+  const providers = Object.values(PROVIDERS).map((p) => {
+    const cfg = isProviderConfigured(p, env);
+    const pState = ledger.state.providers[p.id] || {};
+    const modelStatuses = p.models.map((m) => ({
+      id: m.id,
+      compositeId: `${p.id}/${m.id}`,
+      rings: m.rings,
+      cooldownSec: ledger.getCooldownRemainingSec(p.id, m.id, nowMs),
+    }));
+    const activeCooldownMax = Math.max(0, ...modelStatuses.map((m) => m.cooldownSec));
+    return {
+      id: p.id,
+      name: p.name,
+      envKey: p.envKey,
+      configured: cfg.configured,
+      authMode: cfg.mode,
+      privacyTier: p.privacyTier,
+      maxConcurrency: p.maxConcurrency,
+      inflight: ledger.inflight.get(p.id) || 0,
+      supportsCfGateway: p.supportsCfGateway,
+      freeQuotaSummary: p.freeQuotaSummary,
+      signupUrl: p.signupUrl,
+      requestsToday: pState.requestsToday || 0,
+      tokensInToday: pState.tokensInToday || 0,
+      tokensOutToday: pState.tokensOutToday || 0,
+      rateLimitsToday: pState.rateLimitsToday || 0,
+      cacheHitsToday: pState.cacheHitsToday || 0,
+      cooldownRemainingSec: activeCooldownMax,
+      lastCooldownReason: pState.lastCooldownReason || null,
+      remainingRequestsHeader: pState.remainingRequestsHeader || null,
+      remainingTokensHeader: pState.remainingTokensHeader || null,
+      models: modelStatuses,
+    };
+  });
+
+  const cfTokenPresent = Boolean((env.CLOUDFLARE_API_TOKEN || "").trim());
+  const gwId = (env.CLOUDFLARE_AI_GATEWAY_ID || "").trim() || null;
+
+  return {
+    status: "ok",
+    policy: {
+      zeroCostGuaranteed: true,
+      paidModelsBlocked: true,
+      utcDate: ledger.state.utcDate,
+    },
+    cloudflare: {
+      accountId: env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61",
+      gatewayId: gwId,
+      gatewayRoutingReady: cfTokenPresent && Boolean(gwId) && env.CF_GATEWAY_ENABLED !== "0",
+      neuronsUsedToday: Number(ledger.state.cloudflareNeuronsUsed.toFixed(2)),
+      neuronWatermarkCap: watermark,
+      neuronDailyFreeLimit: 10000,
+    },
+    totalsToday: {
+      requests: ledger.state.totalRequestsToday,
+      failovers: ledger.state.totalFailoversToday,
+      cacheHits: ledger.state.totalCacheHitsToday,
+      costUsd: 0,
+    },
+    providers,
+    recentEvents: ledger.state.recentEvents.slice(-15),
+  };
+}
+
+export async function handleChatCompletions({
+  body,
+  reqHeaders,
+  res,
+  env,
+  ledger,
+  timeoutMs = 30000,
+}) {
+  const requestedModel = body.model || "gc-free-coding";
+  const headerPrivacy = String(reqHeaders["x-gc-privacy"] || "").toLowerCase();
+  const headerRing = String(reqHeaders["x-gc-ring"] || "").toLowerCase();
+
+  const resolved = resolveCandidates(requestedModel, {
+    privacy: headerPrivacy === "private" ? "private" : "oss",
+    ring: headerRing === "patrol" || headerRing === "coding" ? headerRing : null,
+  });
+
+  const estInTokens = estimateInputTokens(body.messages);
+  const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
+  const isStream = Boolean(body.stream);
+  const failoverTrail = [];
+  let networkAttempts = 0;
+
+  for (const { provider, model } of resolved.candidates) {
+    const nowMs = Date.now();
+    const cfg = isProviderConfigured(provider, env);
+    if (!cfg.configured) {
+      failoverTrail.push(`${provider.id}/${model.id}:skipped(no-key)`);
+      continue;
+    }
+
+    const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, nowMs);
+    if (cdSec > 0) {
+      failoverTrail.push(`${provider.id}/${model.id}:skipped(cooldown-${cdSec}s)`);
+      continue;
+    }
+
+    let estNeurons = 0;
+    if (provider.id === "cloudflare") {
+      estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, nowMs);
+      if (!budget.allowed) {
+        failoverTrail.push(
+          `${provider.id}/${model.id}:skipped(neuron-watermark-${budget.used}/${budget.watermark})`
+        );
+        continue;
+      }
+    }
+
+    if (!ledger.acquireInflight(provider.id, provider.maxConcurrency)) {
+      failoverTrail.push(
+        `${provider.id}/${model.id}:skipped(concurrency-cap-${provider.maxConcurrency})`
+      );
+      continue;
+    }
+
+    try {
+      const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
+      const modesToTry = tryGatewayFirst ? [true, false] : [false];
+
+      for (const useGateway of modesToTry) {
+        networkAttempts += 1;
+        const baseUrl = (
+          useGateway
+            ? provider.buildGatewayBaseUrl(env)
+            : provider.buildDirectBaseUrl(env)
+        ).replace(/\/+$/, "");
+        const targetUrl = `${baseUrl}/chat/completions`;
+        const upstreamHeaders = buildUpstreamHeaders(provider, env, useGateway);
+        const upstreamBody = JSON.stringify({
+          ...body,
+          model: model.id,
+        });
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let upstreamResp;
+        try {
+          upstreamResp = await fetch(targetUrl, {
+            method: "POST",
+            headers: upstreamHeaders,
+            body: upstreamBody,
+            signal: controller.signal,
+          });
+        } catch (netErr) {
+          clearTimeout(timer);
+          if (useGateway) {
+            // Gateway unreachable; retry direct immediately
+            ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+            failoverTrail.push(`${provider.id}/cf-gateway:network-fallback-direct`);
+            continue;
+          }
+          ledger.markCooldown(
+            provider.id,
+            model.id,
+            30,
+            `network:${netErr.name || "error"}`
+          );
+          failoverTrail.push(`${provider.id}/${model.id}:network-error`);
+          break;
+        }
+        clearTimeout(timer);
+
+        ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers);
+
+        // If Cloudflare AI Gateway returned 404/401 because the gateway isn't created yet, fall back to direct
+        if (
+          useGateway &&
+          (upstreamResp.status === 404 ||
+            (upstreamResp.status === 401 && provider.id !== "cloudflare"))
+        ) {
+          ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+          failoverTrail.push(
+            `${provider.id}/cf-gateway:http-${upstreamResp.status}-fallback-direct`
+          );
+          continue;
+        }
+
+        if (upstreamResp.status === 429) {
+          const retrySec = parseRetryAfterSeconds(upstreamResp.headers, 60);
+          ledger.markCooldown(
+            provider.id,
+            model.id,
+            retrySec,
+            `http-429(retry-${retrySec}s)`
+          );
+          failoverTrail.push(`${provider.id}/${model.id}:http-429(cooldown-${retrySec}s)`);
+          break;
+        }
+
+        if (upstreamResp.status >= 500 || upstreamResp.status === 401 || upstreamResp.status === 403) {
+          const coolSec = upstreamResp.status >= 500 ? 30 : 300;
+          ledger.markCooldown(
+            provider.id,
+            model.id,
+            coolSec,
+            `http-${upstreamResp.status}`
+          );
+          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          break;
+        }
+
+        if (!upstreamResp.ok) {
+          const errText = await upstreamResp.text();
+          res.writeHead(upstreamResp.status, {
+            "content-type": "application/json",
+            "x-gc-provider": provider.id,
+            "x-gc-model": model.id,
+            "x-gc-cost-usd": "0.000000",
+          });
+          res.end(errText);
+          return;
+        }
+
+        const cacheStatus =
+          (upstreamResp.headers.get("cf-aig-cache-status") || "").toUpperCase();
+        const cacheHit = cacheStatus === "HIT";
+
+        const commonOutHeaders = {
+          "x-gc-provider": provider.id,
+          "x-gc-model": model.id,
+          "x-gc-Attempts": String(networkAttempts),
+          "x-gc-attempts": String(networkAttempts),
+          "x-gc-via-cf-gateway": useGateway ? "true" : "false",
+          "x-gc-cache-hit": cacheHit ? "true" : "false",
+          "x-gc-cost-usd": "0.000000",
+        };
+        if (failoverTrail.length > 0) {
+          commonOutHeaders["x-gc-failover-trail"] = failoverTrail.join(" -> ").slice(0, 512);
+        }
+
+        if (isStream && upstreamResp.body) {
+          res.writeHead(200, {
+            "content-type":
+              upstreamResp.headers.get("content-type") || "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+            ...commonOutHeaders,
+          });
+          let streamedBytes = 0;
+          const nodeStream = Readable.fromWeb(upstreamResp.body);
+          for await (const chunk of nodeStream) {
+            streamedBytes += chunk.length;
+            res.write(chunk);
+          }
+          res.end();
+
+          const approxOutTokens = Math.max(8, Math.ceil(streamedBytes / 16));
+          const actualNeurons =
+            provider.id === "cloudflare"
+              ? estimateCloudflareNeurons(model, estInTokens, approxOutTokens)
+              : 0;
+          ledger.recordSuccess({
+            providerId: provider.id,
+            modelId: model.id,
+            requestedModel,
+            attempts: networkAttempts,
+            failoverTrail,
+            tokensIn: estInTokens,
+            tokensOut: approxOutTokens,
+            neuronsDelta: actualNeurons,
+            viaCfGateway: useGateway,
+            cacheHit,
+          });
+          return;
+        }
+
+        // Non-streaming JSON response
+        const rawText = await upstreamResp.text();
+        let tokensIn = estInTokens;
+        let tokensOut = estOutTokens;
+        try {
+          const parsed = JSON.parse(rawText);
+          if (parsed && parsed.usage) {
+            tokensIn = Number(parsed.usage.prompt_tokens) || tokensIn;
+            tokensOut = Number(parsed.usage.completion_tokens) || tokensOut;
+          }
+        } catch {
+          // Keep estimates if non-JSON body
+        }
+
+        const actualNeurons =
+          provider.id === "cloudflare"
+            ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
+            : 0;
+        ledger.recordSuccess({
+          providerId: provider.id,
+          modelId: model.id,
+          requestedModel,
+          attempts: networkAttempts,
+          failoverTrail,
+          tokensIn,
+          tokensOut,
+          neuronsDelta: actualNeurons,
+          viaCfGateway: useGateway,
+          cacheHit,
+        });
+
+        res.writeHead(200, {
+          "content-type": "application/json",
+          ...commonOutHeaders,
+        });
+        res.end(rawText);
+        return;
+      }
+    } finally {
+      ledger.releaseInflight(provider.id);
+    }
+  }
+
+  // All candidates exhausted or skipped
+  res.writeHead(503, {
+    "content-type": "application/json",
+    "x-gc-cost-usd": "0.000000",
+  });
+  res.end(
+    JSON.stringify({
+      error: {
+        message:
+          "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).",
+        type: "free_pool_exhausted",
+        code: "FREE_POOL_EXHAUSTED",
+        requestedModel,
+        failoverTrail,
+      },
+    })
+  );
+}
+
+export { PolicyError };

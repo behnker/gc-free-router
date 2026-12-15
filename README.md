@@ -1,0 +1,68 @@
+# `gc-free-router` — 10-Provider `$0`-Enforced Token Waterfall Pack for Gas City
+
+Zero-dependency local OpenAI-compatible smart waterfall proxy (`127.0.0.1:4010/v1`) and **Gas City PackV2** (`freerouter`) that pools **10 free-tier LLM providers** into self-healing capability rings while strictly guaranteeing **`$0.00` spend**.
+
+Companion showcase & interactive waterfall simulator: **[Gas City Tutor](https://gas-city-tutor.ralph-behnke91.workers.dev)** (`https://github.com/behnker/Gas_City_Tutor`).
+
+---
+
+## Why `gc-free-router`?
+
+Multi-agent orchestration in Gas City runs background patrols (**Witness, Deacon, Dogs**) alongside parallel worker legs (**Polecats, Refinery**). Single-vendor free tiers hit RPM/TPD limits, while paid tiers burn subscriptions on routine patrols.
+
+`gc-free-router` sits locally at `http://127.0.0.1:4010/v1` (optionally routing through your free **Cloudflare AI Gateway** `gas-city-gw` for 1-hour edge prompt caching) and provides:
+
+1. **Strict `$0.00` Model Policy Guard:** Any request for an unverified or paid model ID returns `403 PAID_MODEL_BLOCKED` before a network call can occur.
+2. **Cloudflare 9,500-Neuron Watermark:** Workers Free hard-stops at 10,000 Neurons/day, whereas Workers Paid ($5/mo) auto-bills `$0.011 / 1k Neurons` past 10k. `gc-free-router` tracks daily Neurons locally (auto-resetting at `00:00 UTC`) and cuts off Cloudflare Workers AI at **9,500 Neurons/day** (95% watermark).
+3. **Cloudflare AI Gateway Two-Header Separation:** Cleanly separates `cf-aig-authorization: Bearer <CLOUDFLARE_API_TOKEN>` (gateway auth) from `Authorization: Bearer <PROVIDER_KEY>` (upstream auth).
+4. **Instant `429` + `Retry-After` Cooldown Failover (JSON & SSE `stream: true`):** Inspects upstream status before committing response headers so rate-limited providers cool down automatically while the caller receives a seamless stream from the next healthy free provider.
+5. **Privacy & Concurrency Guardrails:** `gc-free-private` restricts traffic to `private-safe` endpoints (blocking free tiers that train on prompts), and Z.AI's `maxConcurrency: 1` cap overflows simultaneous requests automatically.
+
+---
+
+## Install into Any Gas City
+
+```bash
+gc import add https://github.com/behnker/gc-free-router --name freerouter
+gc reload
+```
+
+## Quick Start
+
+```bash
+# Works immediately out of the box (0 keys) via OVHcloud's keyless free sandbox!
+gc freerouter serve --daemon
+gc freerouter status
+gc freerouter doctor
+
+# Add free provider keys safely via hidden terminal prompt (~/.config/kilo/.env, chmod 600):
+gc freerouter add-key cloudflare   # Verifies Workers AI + AI Gateway & creates gas-city-gw
+gc freerouter add-key groq
+gc freerouter add-key google
+gc freerouter add-key nvidia
+```
+
+---
+
+## Supported 10 Free-Token Providers
+
+| # | Provider | Env Var | Privacy Tier | Capability Rings | Key Guardrail |
+|---|---|---|---|---|---|
+| 1 | **Cloudflare Workers AI** | `CLOUDFLARE_API_TOKEN` | `private-safe` | `patrol`, `coding` | 9,500 / 10,000 daily Neuron cap |
+| 2 | **Groq** | `GROQ_API_KEY` | `private-safe` | `coding`, `patrol` | `x-ratelimit-remaining-*` & `Retry-After` |
+| 3 | **Google AI Studio** | `GEMINI_API_KEY` | `oss-only` | `coding`, `patrol` | Skipped automatically on `gc-free-private` |
+| 4 | **NVIDIA NIM** | `NVIDIA_API_KEY` | `private-safe` | `coding`, `patrol` | ~40 RPM developer pacing |
+| 5 | **Z.AI (Zhipu GLM)** | `ZAI_API_KEY` | `oss-only` | `coding`, `patrol` | `maxConcurrency = 1` overflow lock |
+| 6 | **Kilo AI** | `KILO_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `:free` `$0` allowlist |
+| 7 | **OpenCode Console** | `OPENCODE_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `$0` catalog models |
+| 8 | **TokenRouter** | `TOKENROUTER_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `-free` `$0` models |
+| 9 | **BlockRun** | `BLOCKRUN_API_KEY` | `oss-only` | `coding`, `patrol` | Paid `x402` routes disabled |
+| 10 | **OVHcloud AI Endpoints** | `OVHCLOUD_API_KEY` *(optional)* | `private-safe` | `coding`, `patrol` | Works keyless (`""`) as universal fallback |
+
+---
+
+## Virtual Smart Model IDs (for `kilo-gc` / `opencode` / `city.toml`)
+
+- `gc-free-coding` *(alias: `auto`)* — Heavy coding & review waterfall for Polecats and Refinery
+- `gc-free-patrol` — Ultra-fast, low-Neuron waterfall for Witness, Deacon, and Dogs
+- `gc-free-private` — Proprietary-code waterfall restricted to `private-safe` providers only
