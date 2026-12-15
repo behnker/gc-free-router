@@ -242,7 +242,7 @@ export const PROVIDERS = {
     trainsOnData: false,
     trainsOnDataBadge: "NO (Zero-Train)",
     dataPolicyNote: "NVIDIA NIM API endpoints do not train on developer prompts",
-    maxConcurrency: 4,
+    maxConcurrency: 8,
     freeQuotaSummary: "Free developer prototyping tier (~40 RPM cap)",
     resetPolicy: { type: "rpm-60s", label: "Rolling 60s RPM window" },
     supportsCfGateway: false,

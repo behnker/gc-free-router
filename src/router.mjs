@@ -644,8 +644,39 @@ export async function handleChatCompletions({
         ).replace(/\/+$/, "");
         const targetUrl = `${baseUrl}/chat/completions`;
         const upstreamHeaders = buildUpstreamHeaders(provider, env, useGateway);
+        const sanitizedMessages = Array.isArray(body.messages)
+          ? body.messages.map((m) => {
+              if (!m || typeof m !== "object") return m;
+              if (
+                provider.id === "nvidia" &&
+                (model.id.startsWith("moonshotai/") ||
+                  model.id.startsWith("z-ai/") ||
+                  model.id.startsWith("thinkingmachines/"))
+              ) {
+                return m;
+              }
+              if (
+                m.reasoning_content !== undefined ||
+                m.reasoning !== undefined ||
+                m.extra_content !== undefined
+              ) {
+                const { reasoning_content, reasoning, extra_content, ...cleanMsg } = m;
+                if (
+                  cleanMsg.role === "assistant" &&
+                  cleanMsg.content === undefined &&
+                  !cleanMsg.tool_calls
+                ) {
+                  cleanMsg.content = "";
+                }
+                return cleanMsg;
+              }
+              return m;
+            })
+          : body.messages;
+
         const payloadObj = {
           ...body,
+          messages: sanitizedMessages,
           model: model.id,
         };
         if (
