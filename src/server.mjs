@@ -53,7 +53,7 @@ export function createRouterServer(options = {}) {
     options.discoveryFilePath ||
     (customDir ? `${customDir}/discovery.json` : DEFAULT_DISCOVERY_FILE);
   const envOverrides = options.envOverrides || {};
-  const timeoutMs = options.timeoutMs || 30000;
+  const timeoutMs = options.timeoutMs || 45000;
 
   const ledger = options.ledger || new QuotaLedger(ledgerFilePath);
   const inflightTracker = options.inflightTracker || new InflightTracker();

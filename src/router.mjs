@@ -386,7 +386,7 @@ export async function handleChatCompletions({
   auditStore = null,
   policyStore = null,
   discoveryStore = null,
-  timeoutMs = 30000,
+  timeoutMs = 45000,
 }) {
   const startedAtMs = Date.now();
   const clientCtx = extractClientContext(reqHeaders, urlContext);
@@ -644,13 +644,22 @@ export async function handleChatCompletions({
         ).replace(/\/+$/, "");
         const targetUrl = `${baseUrl}/chat/completions`;
         const upstreamHeaders = buildUpstreamHeaders(provider, env, useGateway);
-        const upstreamBody = JSON.stringify({
+        const payloadObj = {
           ...body,
           model: model.id,
-        });
+        };
+        if (
+          provider.id === "nvidia" &&
+          payloadObj.chat_template_kwargs === undefined &&
+          !payloadObj.reasoning_effort
+        ) {
+          payloadObj.chat_template_kwargs = { enable_thinking: false };
+        }
+        const upstreamBody = JSON.stringify(payloadObj);
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const headerTimeoutMs = isStream ? Math.min(timeoutMs, 15000) : timeoutMs;
+        const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
         let upstreamResp;
         try {
           upstreamResp = await fetch(targetUrl, {
@@ -736,6 +745,7 @@ export async function handleChatCompletions({
         if (
           upstreamResp.status >= 500 ||
           upstreamResp.status === 401 ||
+          upstreamResp.status === 402 ||
           upstreamResp.status === 403 ||
           upstreamResp.status === 404
         ) {
