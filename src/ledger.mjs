@@ -12,21 +12,94 @@ export function utcDateString(nowMs = Date.now()) {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
-export function parseRetryAfterSeconds(headers, fallbackSeconds = 60) {
-  if (!headers) return fallbackSeconds;
-  const raw =
-    (typeof headers.get === "function"
-      ? headers.get("retry-after")
-      : headers["retry-after"]) || "";
-  if (!raw) return fallbackSeconds;
-  const numeric = Number(raw.trim());
-  if (Number.isFinite(numeric) && numeric > 0) {
-    return Math.min(Math.ceil(numeric), 86400);
+export function nextUtcMidnightMs(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+export function nextPacificMidnightMs(nowMs = Date.now()) {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(
+    fmt.formatToParts(new Date(nowMs)).map((p) => [p.type, p.value])
+  );
+  const hr = Number(parts.hour) % 24;
+  const min = Number(parts.minute);
+  const sec = Number(parts.second);
+  const elapsedSecToday = hr * 3600 + min * 60 + sec;
+  const remainingSec = Math.max(1, 86400 - elapsedSecToday);
+  return Math.ceil((nowMs + remainingSec * 1000) / 1000) * 1000;
+}
+
+export function parseResetHeaderToMs(rawValue, nowMs = Date.now()) {
+  if (rawValue === null || rawValue === undefined) return null;
+  const raw = String(rawValue).trim();
+  if (!raw) return null;
+
+  // 1. Go-style duration string (e.g. "14h22m10s", "2m59.56s", "450ms") from Groq / OpenAI proxies
+  if (/^(?:\d+(?:\.\d+)?(?:h|m|ms|s))+$/i.test(raw)) {
+    let totalMs = 0;
+    const re = /(\d+(?:\.\d+)?)(ms|h|m|s)/gi;
+    let match;
+    while ((match = re.exec(raw)) !== null) {
+      const val = Number(match[1]);
+      const unit = match[2].toLowerCase();
+      if (unit === "h") totalMs += val * 3600 * 1000;
+      else if (unit === "m") totalMs += val * 60 * 1000;
+      else if (unit === "s") totalMs += val * 1000;
+      else if (unit === "ms") totalMs += val;
+    }
+    return totalMs > 0 ? Math.round(nowMs + totalMs) : null;
   }
+
+  // 2. Pure numeric: Unix epoch ms (> 1e12), Unix epoch sec (> 1.6e9), or relative seconds
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) {
+    if (num > 1e12) return Math.round(num);
+    if (num > 1.6e9) return Math.round(num * 1000);
+    return Math.round(nowMs + num * 1000);
+  }
+
+  // 3. HTTP-date or ISO-8601 timestamp
   const parsedDate = Date.parse(raw);
-  if (!Number.isNaN(parsedDate)) {
-    const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
-    if (diffSec > 0) return Math.min(diffSec, 86400);
+  if (!Number.isNaN(parsedDate) && parsedDate > nowMs) {
+    return parsedDate;
+  }
+  return null;
+}
+
+export function formatCountdown(seconds) {
+  const s = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (s <= 0) return "now";
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+  if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  return `${secs}s`;
+}
+
+export function parseRetryAfterSeconds(headers, fallbackSeconds = 60, nowMs = Date.now()) {
+  if (!headers) return fallbackSeconds;
+  const getH = (k) =>
+    typeof headers.get === "function" ? headers.get(k) : headers[k];
+  const candidate =
+    getH("retry-after") ||
+    getH("x-ratelimit-reset-requests") ||
+    getH("x-ratelimit-reset-tokens") ||
+    getH("x-ratelimit-reset") ||
+    "";
+  const targetMs = parseResetHeaderToMs(candidate, nowMs);
+  if (targetMs && targetMs > nowMs) {
+    return Math.min(Math.max(1, Math.ceil((targetMs - nowMs) / 1000)), 86400);
   }
   return fallbackSeconds;
 }
@@ -53,6 +126,8 @@ export class QuotaLedger {
         lastCooldownReason: null,
         remainingRequestsHeader: null,
         remainingTokensHeader: null,
+        resetRequestsAtMs: null,
+        resetTokensAtMs: null,
         lastUsedAt: null,
       };
     }
@@ -190,7 +265,7 @@ export class QuotaLedger {
     }
   }
 
-  updateRateLimitHeaders(providerId, headers) {
+  updateRateLimitHeaders(providerId, headers, nowMs = Date.now()) {
     if (!headers || typeof headers.get !== "function") return;
     const pState = this.state.providers[providerId];
     if (!pState) return;
@@ -204,6 +279,15 @@ export class QuotaLedger {
     if (remTok !== null && remTok !== undefined) {
       pState.remainingTokensHeader = remTok;
     }
+    const rstReq =
+      headers.get("x-ratelimit-reset-requests") ||
+      headers.get("x-ratelimit-reset") ||
+      headers.get("retry-after");
+    const rstTok = headers.get("x-ratelimit-reset-tokens");
+    const parsedReqMs = parseResetHeaderToMs(rstReq, nowMs);
+    const parsedTokMs = parseResetHeaderToMs(rstTok, nowMs);
+    if (parsedReqMs) pState.resetRequestsAtMs = parsedReqMs;
+    if (parsedTokMs) pState.resetTokensAtMs = parsedTokMs;
   }
 
   recordSuccess({

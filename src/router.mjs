@@ -9,7 +9,12 @@ import {
   listAllAllowlistedModels,
   resolveCandidates,
 } from "./catalog.mjs";
-import { parseRetryAfterSeconds } from "./ledger.mjs";
+import {
+  formatCountdown,
+  nextPacificMidnightMs,
+  nextUtcMidnightMs,
+  parseRetryAfterSeconds,
+} from "./ledger.mjs";
 
 function estimateInputTokens(messages) {
   if (!Array.isArray(messages)) return 64;
@@ -86,22 +91,117 @@ export function buildModelsPayload() {
   };
 }
 
+function computeProviderReset(p, pState, activeCooldownMin, cfCapReached, nowMs) {
+  const policy = p.resetPolicy || { type: "daily-utc", label: "Daily 00:00 UTC" };
+  const utcResetMs = nextUtcMidnightMs(nowMs);
+  const ptResetMs = nextPacificMidnightMs(nowMs);
+
+  // 1. Active cooldown or daily cap reached -> exact unlock timestamp
+  if (p.id === "cloudflare" && cfCapReached) {
+    const sec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
+    return {
+      resetScheduleLabel: policy.label,
+      nextResetAtMs: utcResetMs,
+      nextResetAtIso: new Date(utcResetMs).toISOString(),
+      nextResetInSec: sec,
+      nextResetHuman: formatCountdown(sec),
+      resetSource: "daily-utc-quota",
+    };
+  }
+  if (activeCooldownMin > 0) {
+    const targetMs = nowMs + activeCooldownMin * 1000;
+    return {
+      resetScheduleLabel: policy.label,
+      nextResetAtMs: targetMs,
+      nextResetAtIso: new Date(targetMs).toISOString(),
+      nextResetInSec: activeCooldownMin,
+      nextResetHuman: formatCountdown(activeCooldownMin),
+      resetSource: "cooldown-timer",
+    };
+  }
+
+  // 2. Live upstream x-ratelimit-reset-* header observed and still in future
+  const headerResetMs = Math.max(
+    pState.resetRequestsAtMs || 0,
+    pState.resetTokensAtMs || 0
+  );
+  if (headerResetMs > nowMs) {
+    const sec = Math.max(1, Math.ceil((headerResetMs - nowMs) / 1000));
+    return {
+      resetScheduleLabel: policy.label,
+      nextResetAtMs: headerResetMs,
+      nextResetAtIso: new Date(headerResetMs).toISOString(),
+      nextResetInSec: sec,
+      nextResetHuman: formatCountdown(sec),
+      resetSource: "upstream-header",
+    };
+  }
+
+  // 3. Scheduled deterministic daily window (00:00 UTC or 00:00 America/Los_Angeles)
+  if (policy.type === "daily-pt") {
+    const sec = Math.max(1, Math.ceil((ptResetMs - nowMs) / 1000));
+    return {
+      resetScheduleLabel: policy.label,
+      nextResetAtMs: ptResetMs,
+      nextResetAtIso: new Date(ptResetMs).toISOString(),
+      nextResetInSec: sec,
+      nextResetHuman: formatCountdown(sec),
+      resetSource: "schedule-pt",
+    };
+  }
+
+  if (policy.type === "daily-utc") {
+    const sec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
+    return {
+      resetScheduleLabel: policy.label,
+      nextResetAtMs: utcResetMs,
+      nextResetAtIso: new Date(utcResetMs).toISOString(),
+      nextResetInSec: sec,
+      nextResetHuman: formatCountdown(sec),
+      resetSource: "schedule-utc",
+    };
+  }
+
+  return {
+    resetScheduleLabel: policy.label,
+    nextResetAtMs: null,
+    nextResetAtIso: null,
+    nextResetInSec: null,
+    nextResetHuman: policy.label,
+    resetSource: "rolling-window",
+  };
+}
+
 export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
   ledger.ensureCurrentUtcDay(nowMs);
   const watermark = ledger.getNeuronWatermark(env);
+  const utcResetMs = nextUtcMidnightMs(nowMs);
+  const utcResetSec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
+  const cfCapReached = ledger.state.cloudflareNeuronsUsed >= watermark;
+
   const providers = Object.values(PROVIDERS).map((p) => {
     const cfg = isProviderConfigured(p, env);
     const pState = ledger.state.providers[p.id] || {};
-    const modelStatuses = p.models.map((m) => ({
-      id: m.id,
-      compositeId: `${p.id}/${m.id}`,
-      rings: m.rings,
-      cooldownSec: ledger.getCooldownRemainingSec(p.id, m.id, nowMs),
-    }));
+    const modelStatuses = p.models.map((m) => {
+      const cd = ledger.getCooldownRemainingSec(p.id, m.id, nowMs);
+      return {
+        id: m.id,
+        compositeId: `${p.id}/${m.id}`,
+        rings: m.rings,
+        cooldownSec: p.id === "cloudflare" && cfCapReached ? Math.max(cd, utcResetSec) : cd,
+      };
+    });
     const activeCooldownMin =
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
         : 0;
+    const resetInfo = computeProviderReset(
+      p,
+      pState,
+      activeCooldownMin,
+      cfCapReached,
+      nowMs
+    );
     return {
       id: p.id,
       name: p.name,
@@ -120,9 +220,11 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
       rateLimitsToday: pState.rateLimitsToday || 0,
       cacheHitsToday: pState.cacheHitsToday || 0,
       cooldownRemainingSec: activeCooldownMin,
+      quotaExhaustedUntilReset: p.id === "cloudflare" && cfCapReached,
       lastCooldownReason: pState.lastCooldownReason || null,
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
+      ...resetInfo,
       models: modelStatuses,
     };
   });
@@ -136,6 +238,10 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
       zeroCostGuaranteed: true,
       paidModelsBlocked: true,
       utcDate: ledger.state.utcDate,
+      nextUtcResetAtMs: utcResetMs,
+      nextUtcResetAtIso: new Date(utcResetMs).toISOString(),
+      nextUtcResetInSec: utcResetSec,
+      nextUtcResetHuman: formatCountdown(utcResetSec),
     },
     cloudflare: {
       accountId: env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61",
@@ -144,6 +250,10 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
       neuronsUsedToday: Number(ledger.state.cloudflareNeuronsUsed.toFixed(2)),
       neuronWatermarkCap: watermark,
       neuronDailyFreeLimit: 10000,
+      resetsAtMs: utcResetMs,
+      resetsAtIso: new Date(utcResetMs).toISOString(),
+      resetsInSec: utcResetSec,
+      resetsInHuman: formatCountdown(utcResetSec),
     },
     totalsToday: {
       requests: ledger.state.totalRequestsToday,
@@ -285,13 +395,21 @@ export async function handleChatCompletions({
             provider.id === "cloudflare" &&
             (errBody.includes("10,000 neurons") || errBody.includes("4006"))
           ) {
-            ledger.state.cloudflareNeuronsUsed = 10000;
-            ledger.markCooldown(
-              provider.id,
-              model.id,
-              3600,
-              "cf-daily-10k-neurons-exhausted"
+            const nowTs = Date.now();
+            const secToUtcMidnight = Math.max(
+              60,
+              Math.ceil((nextUtcMidnightMs(nowTs) - nowTs) / 1000)
             );
+            ledger.state.cloudflareNeuronsUsed = 10000;
+            for (const cfModel of provider.models) {
+              ledger.markCooldown(
+                provider.id,
+                cfModel.id,
+                secToUtcMidnight,
+                "cf-daily-10k-neurons-exhausted",
+                nowTs
+              );
+            }
             failoverTrail.push(`${provider.id}/${model.id}:cf-10k-neurons-exhausted`);
             break;
           }

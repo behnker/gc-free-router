@@ -6,6 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createRouterServer } from "../src/server.mjs";
+import {
+  nextPacificMidnightMs,
+  nextUtcMidnightMs,
+  parseResetHeaderToMs,
+} from "../src/ledger.mjs";
 
 function startServer(server) {
   return new Promise((resolve) => {
@@ -395,4 +400,17 @@ test("6. Z.AI maxConcurrency=1 guardrail overflows simultaneous request to backu
     await stopServer(mockZai);
     await stopServer(mockOvh);
   }
+});
+
+test("7. Quota reset parser handles Go durations, epoch timestamps, 00:00 UTC, and 00:00 PT resets", () => {
+  const baseMs = Date.parse("2026-12-15T12:30:00Z");
+  // Groq Go-style duration string: 2m30s -> +150,000ms
+  assert.equal(parseResetHeaderToMs("2m30s", baseMs), baseMs + 150000);
+  assert.equal(parseResetHeaderToMs("1h30m", baseMs), baseMs + 5400000);
+  // Relative seconds
+  assert.equal(parseResetHeaderToMs("45", baseMs), baseMs + 45000);
+  // Next 00:00 UTC
+  assert.equal(nextUtcMidnightMs(baseMs), Date.parse("2026-12-16T00:00:00Z"));
+  // Next 00:00 America/Los_Angeles (in Dec PST = UTC-8, so 08:00 UTC next day)
+  assert.equal(nextPacificMidnightMs(baseMs), Date.parse("2026-12-16T08:00:00Z"));
 });

@@ -68,10 +68,10 @@ async function runStatus() {
     }`
   );
   console.log(
-    `Policy:       STRICT $0.00 ONLY (paid models blocked) | UTC Day: ${output.policy.utcDate}`
+    `Policy:       STRICT $0.00 ONLY (paid models blocked) | UTC Day: ${output.policy.utcDate} (00:00 UTC reset in ${output.policy.nextUtcResetHuman})`
   );
   console.log(
-    `CF Neurons:   ${output.cloudflare.neuronsUsedToday} / ${output.cloudflare.neuronWatermarkCap} cap (10,000 daily free limit)`
+    `CF Neurons:   ${output.cloudflare.neuronsUsedToday} / ${output.cloudflare.neuronWatermarkCap} cap (10,000 daily free limit • resets in ${output.cloudflare.resetsInHuman})`
   );
   console.log(
     `CF Gateway:   ${
@@ -85,10 +85,10 @@ async function runStatus() {
   );
   console.log("");
   console.log(
-    "PROVIDER                 AUTH       PRIVACY       STATE           REQS   TOKENS(IN/OUT)"
+    "PROVIDER                 AUTH       PRIVACY       STATE           NEXT RESET         REQS   TOKENS(IN/OUT)"
   );
   console.log(
-    "---------------------------------------------------------------------------------------"
+    "----------------------------------------------------------------------------------------------------------"
   );
   for (const p of output.providers) {
     const nameCol = p.name.padEnd(24).slice(0, 24);
@@ -96,15 +96,24 @@ async function runStatus() {
     const privCol = p.privacyTier.padEnd(13).slice(0, 13);
     let stateStr = "MISSING KEY";
     if (p.configured) {
-      stateStr =
-        p.cooldownRemainingSec > 0
-          ? `COOLDOWN ${p.cooldownRemainingSec}s`
-          : "READY";
+      if (p.quotaExhaustedUntilReset) {
+        stateStr = "DAILY CAP HIT";
+      } else if (p.cooldownRemainingSec > 0) {
+        stateStr = `COOLDOWN ${p.nextResetHuman}`;
+      } else {
+        stateStr = "READY";
+      }
     }
     const stateCol = stateStr.padEnd(15).slice(0, 15);
+    const resetStr = p.nextResetAtMs
+      ? `in ${p.nextResetHuman}`
+      : p.resetScheduleLabel || "rolling";
+    const resetCol = resetStr.padEnd(18).slice(0, 18);
     const reqCol = String(p.requestsToday).padStart(4);
     const tokCol = `${p.tokensInToday}/${p.tokensOutToday}`;
-    console.log(`${nameCol} ${authCol} ${privCol} ${stateCol} ${reqCol}   ${tokCol}`);
+    console.log(
+      `${nameCol} ${authCol} ${privCol} ${stateCol} ${resetCol} ${reqCol}   ${tokCol}`
+    );
   }
 }
 

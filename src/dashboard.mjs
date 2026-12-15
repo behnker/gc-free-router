@@ -15,8 +15,8 @@ export function renderDashboardHtml() {
       --muted: #93a4bd;
       --green: #22c55e;
       --amber: #f59e0b;
+      --red: #f87171;
       --blue: #38bdf8;
-      --purple: #a78bfa;
     }
     * { box-sizing: border-box; }
     body {
@@ -27,7 +27,7 @@ export function renderDashboardHtml() {
       color: var(--text);
       line-height: 1.45;
     }
-    .wrap { max-width: 1120px; margin: 0 auto; }
+    .wrap { max-width: 1180px; margin: 0 auto; }
     header {
       display: flex;
       flex-wrap: wrap;
@@ -47,11 +47,17 @@ export function renderDashboardHtml() {
       background: rgba(34, 197, 94, 0.15);
       color: var(--green);
       border: 1px solid rgba(34, 197, 94, 0.35);
+      white-space: nowrap;
     }
     .badge.warn {
       background: rgba(245, 158, 11, 0.15);
       color: var(--amber);
       border-color: rgba(245, 158, 11, 0.35);
+    }
+    .badge.danger {
+      background: rgba(248, 113, 113, 0.15);
+      color: var(--red);
+      border-color: rgba(248, 113, 113, 0.35);
     }
     .badge.info {
       background: rgba(56, 189, 248, 0.14);
@@ -72,7 +78,7 @@ export function renderDashboardHtml() {
     }
     .card-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
     .card-val { font-size: 1.45rem; font-weight: 700; margin-top: 6px; }
-    .card-sub { font-size: 0.82rem; color: var(--muted); margin-top: 4px; }
+    .card-sub { font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
     .bar {
       height: 8px;
       background: #1d273a;
@@ -81,26 +87,30 @@ export function renderDashboardHtml() {
       margin-top: 10px;
     }
     .bar-fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--green)); width: 0%; transition: width 0.3s; }
+    .bar-fill.exhausted { background: linear-gradient(90deg, var(--amber), var(--red)); }
     table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.88rem;
+      font-size: 0.87rem;
     }
     th, td {
       text-align: left;
-      padding: 10px 12px;
+      padding: 10px 11px;
       border-bottom: 1px solid var(--border);
+      vertical-align: middle;
     }
-    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       background: #0d1320;
       padding: 2px 6px;
       border-radius: 6px;
       border: 1px solid var(--border);
-      font-size: 0.82rem;
+      font-size: 0.81rem;
       color: var(--blue);
     }
+    .reset-main { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+    .reset-sub { font-size: 0.75rem; color: var(--muted); }
     pre {
       background: #0d1320;
       border: 1px solid var(--border);
@@ -123,7 +133,7 @@ export function renderDashboardHtml() {
           gc-free-router v1.0
           <span class="badge">ONLINE • STRICT $0.00 ONLY</span>
         </h1>
-        <div class="card-sub">OpenAI-Compatible Endpoint: <code>http://127.0.0.1:4010/v1</code> • Auto-refreshing every 5s</div>
+        <div class="card-sub">OpenAI-Compatible Endpoint: <code>http://127.0.0.1:4010/v1</code> • Live 1s countdowns + 5s telemetry sync</div>
       </div>
       <div id="utc-pill" class="badge info">Loading...</div>
     </header>
@@ -138,7 +148,7 @@ export function renderDashboardHtml() {
         <div class="card-label">Cloudflare Free Neurons (UTC Day)</div>
         <div class="card-val" id="cf-neurons">0 / 9,500</div>
         <div class="bar"><div class="bar-fill" id="cf-bar"></div></div>
-        <div class="card-sub">95% safety watermark (10,000 daily free limit)</div>
+        <div class="card-sub" id="cf-reset-sub">Resets at 00:00 UTC</div>
       </div>
       <div class="card">
         <div class="card-label">Cloudflare AI Gateway</div>
@@ -148,22 +158,23 @@ export function renderDashboardHtml() {
       <div class="card">
         <div class="card-label">Requests / Auto-Failovers Today</div>
         <div class="card-val" id="req-stats">0 / 0</div>
-        <div class="card-sub" id="cache-stats">0 edge cache hits • <span id="ready-count">0/10</span> providers ready</div>
+        <div class="card-sub" id="cache-stats">0 edge cache hits • 0/10 providers ready</div>
       </div>
     </div>
 
     <div class="card" style="margin-bottom: 20px;">
-      <h2>10-Provider Free-Token Waterfall Status</h2>
+      <h2>10-Provider Free-Token Waterfall &amp; Live Quota Reset Timers</h2>
       <div style="overflow-x:auto;">
         <table>
           <thead>
             <tr>
               <th>Provider</th>
-              <th>Auth Mode</th>
-              <th>Privacy Ring</th>
+              <th>Auth</th>
+              <th>Privacy</th>
               <th>State</th>
-              <th>Reqs Today</th>
-              <th>Tokens (In / Out)</th>
+              <th>Next Quota Reset</th>
+              <th>Reqs</th>
+              <th>Tokens (In/Out)</th>
               <th>Free Quota / Guardrail</th>
             </tr>
           </thead>
@@ -197,6 +208,8 @@ gc freerouter add-key nvidia</pre>
   </div>
 
   <script>
+    let latestData = null;
+
     function esc(s) {
       return String(s == null ? "" : s)
         .replace(/&/g, "&amp;")
@@ -204,69 +217,136 @@ gc freerouter add-key nvidia</pre>
         .replace(/>/g, "&gt;");
     }
 
+    function fmtCountdownMs(targetMs, nowMs) {
+      if (!targetMs) return null;
+      const sec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+      if (sec <= 0) return "resetting now...";
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      if (h > 0) return h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
+      if (m > 0) return m + "m " + String(s).padStart(2, "0") + "s";
+      return s + "s";
+    }
+
+    function fmtLocalClock(targetMs) {
+      if (!targetMs) return "";
+      try {
+        return new Date(targetMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " local";
+      } catch {
+        return "";
+      }
+    }
+
+    function renderFromLatest() {
+      if (!latestData) return;
+      const d = latestData;
+      const nowMs = Date.now();
+
+      const utcCd = fmtCountdownMs(d.policy.nextUtcResetAtMs, nowMs);
+      document.getElementById("utc-pill").textContent =
+        "UTC Day: " + d.policy.utcDate + (utcCd ? " • 00:00 UTC in " + utcCd : "");
+
+      const used = d.cloudflare.neuronsUsedToday;
+      const cap = d.cloudflare.neuronWatermarkCap;
+      document.getElementById("cf-neurons").textContent = used + " / " + cap;
+      const barEl = document.getElementById("cf-bar");
+      barEl.style.width = Math.min(100, (used / cap) * 100).toFixed(1) + "%";
+      if (used >= cap) {
+        barEl.classList.add("exhausted");
+      } else {
+        barEl.classList.remove("exhausted");
+      }
+      const cfCd = fmtCountdownMs(d.cloudflare.resetsAtMs, nowMs);
+      const cfLocal = fmtLocalClock(d.cloudflare.resetsAtMs);
+      document.getElementById("cf-reset-sub").textContent =
+        (used >= cap ? "10k exhausted — resets in " : "Resets in ") +
+        (cfCd || d.cloudflare.resetsInHuman) +
+        (cfLocal ? " (" + cfLocal + " / 00:00 UTC)" : " (00:00 UTC)");
+
+      const gwEl = document.getElementById("cf-gw");
+      const gwSub = document.getElementById("cf-gw-sub");
+      if (d.cloudflare.gatewayRoutingReady) {
+        gwEl.textContent = d.cloudflare.gatewayId;
+        gwEl.style.color = "var(--green)";
+        gwSub.textContent = "Edge caching & cf-aig-authorization active";
+      } else {
+        gwEl.textContent = "Direct Mode";
+        gwEl.style.color = "var(--amber)";
+        gwSub.textContent = "Run save-cloudflare-key to activate gas-city-gw";
+      }
+
+      document.getElementById("req-stats").textContent =
+        d.totalsToday.requests + " reqs / " + d.totalsToday.failovers + " failovers";
+      const readyProviders = d.providers.filter((p) => p.configured && p.cooldownRemainingSec === 0).length;
+      const cfgProviders = d.providers.filter((p) => p.configured).length;
+      document.getElementById("cache-stats").innerHTML =
+        esc(d.totalsToday.cacheHits) + " cache hits • <strong>" + readyProviders + " ready</strong> (" + cfgProviders + "/10 configured)";
+
+      const rows = d.providers.map((p) => {
+        let badge = '<span class="badge warn">MISSING KEY</span>';
+        if (p.configured) {
+          if (p.quotaExhaustedUntilReset) {
+            badge = '<span class="badge danger">DAILY CAP REACHED</span>';
+          } else if (p.cooldownRemainingSec > 0) {
+            const liveCd = fmtCountdownMs(p.nextResetAtMs, nowMs) || (p.cooldownRemainingSec + "s");
+            badge = '<span class="badge warn">COOLDOWN ' + esc(liveCd) + '</span>';
+          } else {
+            badge = '<span class="badge">READY</span>';
+          }
+        }
+        const privBadge = p.privacyTier === "private-safe"
+          ? '<span class="badge info">private-safe</span>'
+          : '<span class="badge warn">oss-only</span>';
+
+        let resetCell = '<div class="reset-main">' + esc(p.resetScheduleLabel || "") + '</div>';
+        if (p.nextResetAtMs) {
+          const cdStr = fmtCountdownMs(p.nextResetAtMs, nowMs);
+          const locStr = fmtLocalClock(p.nextResetAtMs);
+          resetCell =
+            '<div class="reset-main">in ' + esc(cdStr) + '</div>' +
+            '<div class="reset-sub">' + esc(locStr ? locStr + " • " : "") + esc(p.resetScheduleLabel || "") + '</div>';
+        } else {
+          resetCell =
+            '<div class="reset-main">Rolling window</div>' +
+            '<div class="reset-sub">' + esc(p.resetScheduleLabel || "") + '</div>';
+        }
+
+        return "<tr>" +
+          "<td><a href=\\"" + esc(p.signupUrl) + "\\" target=\\"_blank\\" rel=\\"noopener\\"><strong>" + esc(p.name) + "</strong></a></td>" +
+          "<td><code>" + esc(p.authMode) + "</code></td>" +
+          "<td>" + privBadge + "</td>" +
+          "<td>" + badge + "</td>" +
+          "<td>" + resetCell + "</td>" +
+          "<td>" + esc(p.requestsToday) + "</td>" +
+          "<td>" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
+          "<td style=\\"color:var(--muted);font-size:0.79rem\\">" + esc(p.freeQuotaSummary) + "</td>" +
+          "</tr>";
+      }).join("");
+      document.getElementById("providers-tbody").innerHTML = rows;
+
+      if (d.recentEvents && d.recentEvents.length > 0) {
+        document.getElementById("events-pre").textContent = d.recentEvents
+          .slice()
+          .reverse()
+          .map((e) => e.at + " | " + e.requestedModel + " -> " + e.selected + " (attempts=" + e.attempts + ", in=" + e.tokensIn + ", out=" + e.tokensOut + ", cost=$0.00)")
+          .join("\\n");
+      }
+    }
+
     async function refresh() {
       try {
         const r = await fetch("/v1/status");
-        const d = await r.json();
-        document.getElementById("utc-pill").textContent = "UTC Day: " + d.policy.utcDate;
-        const used = d.cloudflare.neuronsUsedToday;
-        const cap = d.cloudflare.neuronWatermarkCap;
-        document.getElementById("cf-neurons").textContent = used + " / " + cap;
-        document.getElementById("cf-bar").style.width = Math.min(100, (used / cap) * 100).toFixed(1) + "%";
-
-        const gwEl = document.getElementById("cf-gw");
-        const gwSub = document.getElementById("cf-gw-sub");
-        if (d.cloudflare.gatewayRoutingReady) {
-          gwEl.textContent = d.cloudflare.gatewayId;
-          gwEl.style.color = "var(--green)";
-          gwSub.textContent = "Edge caching & cf-aig-authorization active";
-        } else {
-          gwEl.textContent = "Direct Mode";
-          gwEl.style.color = "var(--amber)";
-          gwSub.textContent = "Run save-cloudflare-key to activate gas-city-gw";
-        }
-
-        document.getElementById("req-stats").textContent =
-          d.totalsToday.requests + " reqs / " + d.totalsToday.failovers + " failovers";
-        const readyProviders = d.providers.filter((p) => p.configured).length;
-        document.getElementById("cache-stats").innerHTML =
-          esc(d.totalsToday.cacheHits) + " cache hits • <strong>" + readyProviders + "/10</strong> providers ready";
-
-        const rows = d.providers.map((p) => {
-          let badge = '<span class="badge warn">MISSING KEY</span>';
-          if (p.configured) {
-            badge = p.cooldownRemainingSec > 0
-              ? '<span class="badge warn">COOLDOWN ' + esc(p.cooldownRemainingSec) + 's</span>'
-              : '<span class="badge">READY</span>';
-          }
-          const privBadge = p.privacyTier === "private-safe"
-            ? '<span class="badge info">private-safe</span>'
-            : '<span class="badge warn">oss-only</span>';
-          return "<tr>" +
-            "<td><a href=\\"" + esc(p.signupUrl) + "\\" target=\\"_blank\\" rel=\\"noopener\\"><strong>" + esc(p.name) + "</strong></a></td>" +
-            "<td><code>" + esc(p.authMode) + "</code></td>" +
-            "<td>" + privBadge + "</td>" +
-            "<td>" + badge + "</td>" +
-            "<td>" + esc(p.requestsToday) + "</td>" +
-            "<td>" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
-            "<td style=\\"color:var(--muted);font-size:0.8rem\\">" + esc(p.freeQuotaSummary) + "</td>" +
-            "</tr>";
-        }).join("");
-        document.getElementById("providers-tbody").innerHTML = rows;
-
-        if (d.recentEvents && d.recentEvents.length > 0) {
-          document.getElementById("events-pre").textContent = d.recentEvents
-            .slice()
-            .reverse()
-            .map((e) => e.at + " | " + e.requestedModel + " -> " + e.selected + " (attempts=" + e.attempts + ", in=" + e.tokensIn + ", out=" + e.tokensOut + ", cost=$0.00)")
-            .join("\\n");
-        }
+        latestData = await r.json();
+        renderFromLatest();
       } catch (e) {
         document.getElementById("utc-pill").textContent = "Reconnecting...";
       }
     }
+
     refresh();
     setInterval(refresh, 5000);
+    setInterval(renderFromLatest, 1000);
   </script>
 </body>
 </html>`;

@@ -12,6 +12,7 @@ export const PROVIDERS = {
     privacyTier: "private-safe",
     maxConcurrency: 8,
     freeQuotaSummary: "10,000 Neurons/day (hard-capped at 9,500 Neurons locally)",
+    resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC" },
     supportsCfGateway: true,
     cfGatewaySlug: "workers-ai",
     buildDirectBaseUrl(env) {
@@ -70,6 +71,7 @@ export const PROVIDERS = {
     privacyTier: "private-safe",
     maxConcurrency: 6,
     freeQuotaSummary: "Free Developer RPM/RPD & TPD per model",
+    resetPolicy: { type: "headers-or-rolling", label: "60s TPM / 24h RPD (live headers)" },
     supportsCfGateway: true,
     cfGatewaySlug: "groq",
     buildDirectBaseUrl(env) {
@@ -112,6 +114,7 @@ export const PROVIDERS = {
     privacyTier: "oss-only", // Free tier trains/logs in non-EEA regions
     maxConcurrency: 6,
     freeQuotaSummary: "Free RPD/RPM tier on Gemini 2.5 Flash & Flash-Lite (1M ctx)",
+    resetPolicy: { type: "daily-pt", label: "Daily 00:00 PT (Midnight Pacific)" },
     supportsCfGateway: true,
     cfGatewaySlug: "google-ai-studio",
     buildDirectBaseUrl(env) {
@@ -157,6 +160,7 @@ export const PROVIDERS = {
     privacyTier: "private-safe",
     maxConcurrency: 4,
     freeQuotaSummary: "Free developer prototyping tier (~40 RPM cap)",
+    resetPolicy: { type: "rpm-60s", label: "Rolling 60s RPM window" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1";
@@ -190,6 +194,7 @@ export const PROVIDERS = {
     privacyTier: "oss-only",
     maxConcurrency: 1, // Strict free-tier concurrency guardrail
     freeQuotaSummary: "Free GLM Flash models (concurrency=1 guardrail enforced)",
+    resetPolicy: { type: "concurrency", label: "Instant (1 inflight) / Daily 00:00 UTC" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_ZAI_BASE_URL || "https://api.z.ai/api/paas/v4";
@@ -215,6 +220,7 @@ export const PROVIDERS = {
     privacyTier: "oss-only",
     maxConcurrency: 4,
     freeQuotaSummary: "Curated $0 :free coding models on app.kilo.ai",
+    resetPolicy: { type: "daily-utc", label: "Rolling 60s RPM / Daily 00:00 UTC" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_KILO_BASE_URL || "https://api.kilo.ai/api/openrouter/v1";
@@ -240,6 +246,7 @@ export const PROVIDERS = {
     privacyTier: "oss-only",
     maxConcurrency: 4,
     freeQuotaSummary: "Rotating $0 free models in OpenCode Console",
+    resetPolicy: { type: "daily-utc", label: "Rolling 60s RPM / Daily 00:00 UTC" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_OPENCODE_BASE_URL || "https://opencode.ai/zen/v1";
@@ -265,6 +272,7 @@ export const PROVIDERS = {
     privacyTier: "oss-only",
     maxConcurrency: 4,
     freeQuotaSummary: "Dedicated -free models ($0/M input & output)",
+    resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC + live headers" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_TOKENROUTER_BASE_URL || "https://api.tokenrouter.com/v1";
@@ -290,6 +298,7 @@ export const PROVIDERS = {
     privacyTier: "oss-only",
     maxConcurrency: 4,
     freeQuotaSummary: "$0 open-weight flash models (paid x402 disabled)",
+    resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC + 60s RPM" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_BLOCKRUN_BASE_URL || "https://api.blockrun.ai/v1";
@@ -315,6 +324,7 @@ export const PROVIDERS = {
     privacyTier: "private-safe",
     maxConcurrency: 2,
     freeQuotaSummary: "Keyless anonymous EU sandbox tier (strict low-RPM circuit breaker)",
+    resetPolicy: { type: "headers-or-rolling", label: "60s RPM / 24h Retry-After" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return (
