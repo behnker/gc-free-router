@@ -108,7 +108,7 @@ case "$PROVIDER" in
     ;;
   zai|zhipu)
     ENV_VAR="ZAI_API_KEY"
-    SIGNUP_URL="https://z.ai/"
+    SIGNUP_URL="https://z.ai/manage-apikey/apikey-list"
     VERIFY_URL=""
     ;;
   kilo)

@@ -283,7 +283,7 @@ export const PROVIDERS = {
   zai: {
     id: "zai",
     name: "Z.AI (Zhipu GLM)",
-    signupUrl: "https://z.ai/",
+    signupUrl: "https://z.ai/manage-apikey/apikey-list",
     envKey: "ZAI_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
@@ -298,6 +298,16 @@ export const PROVIDERS = {
       return env.GC_MOCK_ZAI_BASE_URL || "https://api.z.ai/api/paas/v4";
     },
     models: [
+      {
+        id: "glm-5.3-flash",
+        label: "GLM-5.3-Flash ($0 Starter/Flash Tier)",
+        rings: ["coding", "patrol"],
+        tierClass: "standard",
+        criticalEligible: false,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
       {
         id: "glm-4.7-flash",
         label: "GLM-4.7-Flash ($0 Tier)",
