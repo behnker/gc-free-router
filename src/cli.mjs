@@ -531,6 +531,137 @@ async function runSyncModels() {
   }
 }
 
+async function runAddModel() {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const os = await import("node:os");
+  const cfgDir =
+    process.env.GC_FREEROUTER_CONFIG_DIR ||
+    path.join(os.homedir(), ".config", "kilo");
+  const customFile =
+    process.env.GC_FREEROUTER_CUSTOM_MODELS_FILE ||
+    path.join(cfgDir, "freerouter-custom-models.json");
+
+  const readCustom = () => {
+    try {
+      if (fs.existsSync(customFile)) {
+        const parsed = JSON.parse(fs.readFileSync(customFile, "utf8"));
+        if (Array.isArray(parsed.models)) return parsed.models;
+      }
+    } catch {}
+    return [];
+  };
+
+  const arg0 = (rest[0] || "").trim();
+  if (!arg0 || arg0 === "list") {
+    const custom = readCustom();
+    if (wantJson) {
+      console.log(JSON.stringify({ customModelsFile: customFile, models: custom }, null, 2));
+      return;
+    }
+    console.log(`=== User-Provisioned Custom Models (${customFile}) ===`);
+    if (custom.length === 0) {
+      console.log("  (none added yet — built-in catalog already includes nvidia/z-ai/glm-5.3-flash, moonshotai/kimi-k3.1-pro, nvidia/nemotron-3-ultra-550b-a55b, qwen/qwen4-35b-a3b)");
+    } else {
+      for (const m of custom) {
+        console.log(`  • ${m.providerId}/${m.id}  [rings=${(m.rings || []).join(",")}, critical=${Boolean(m.criticalEligible)}]`);
+      }
+    }
+    return;
+  }
+
+  let providerId = arg0.toLowerCase();
+  if (providerId === "nim") providerId = "nvidia";
+  if (providerId === "gemini") providerId = "google";
+  if (providerId === "ovh") providerId = "ovhcloud";
+  if (providerId === "zhipu") providerId = "zai";
+
+  const provider = PROVIDERS[providerId];
+  if (!provider) {
+    console.error(`ERROR: Unknown provider '${providerId}'. Supported: ${Object.keys(PROVIDERS).join(", ")}`);
+    process.exit(2);
+  }
+
+  let rawModel = (rest[1] || "").trim();
+  if (!rawModel || rawModel.startsWith("-")) {
+    console.error("Usage: freerouter add-model <provider> <model-id-or-url> [--ring coding|patrol] [--critical]");
+    process.exit(2);
+  }
+
+  let slugAlias = null;
+  if (/^https?:\/\//i.test(rawModel)) {
+    try {
+      const u = new URL(rawModel);
+      rawModel = u.pathname.replace(/^\/+|\/+$/g, "");
+      slugAlias = rawModel;
+    } catch {}
+  }
+
+  // Auto-resolve URL slug hyphens vs dots against upstream /models when available (e.g. z-ai/glm-5-3-flash -> z-ai/glm-5.3-flash)
+  let resolvedId = rawModel;
+  let verifiedUpstream = false;
+  try {
+    const env = loadEnv(DEFAULT_ENV_FILE);
+    const baseUrl = provider.buildDirectBaseUrl(env);
+    const headers = {};
+    const key = (env[provider.envKey] || "").trim();
+    if (key) headers.Authorization = `Bearer ${key}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const resp = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, { headers, signal: ctrl.signal });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const data = await resp.json();
+      const upstreamIds = (data.data || []).map((x) => String(x.id || "")).filter(Boolean);
+      const norm = (s) => s.toLowerCase().replace(/[._-]+/g, "-");
+      const exact = upstreamIds.find((id) => id.toLowerCase() === rawModel.toLowerCase());
+      const fuzzy = upstreamIds.find((id) => norm(id) === norm(rawModel));
+      if (exact) {
+        resolvedId = exact;
+        verifiedUpstream = true;
+      } else if (fuzzy) {
+        slugAlias = rawModel;
+        resolvedId = fuzzy;
+        verifiedUpstream = true;
+      }
+    }
+  } catch {}
+
+  const ringIdx = rest.indexOf("--ring");
+  const ring = ringIdx >= 0 && rest[ringIdx + 1] ? rest[ringIdx + 1] : "coding";
+  const isCritical = rest.includes("--critical");
+
+  fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  const existing = readCustom().filter(
+    (m) => !(m.providerId === providerId && m.id === resolvedId)
+  );
+  const entry = {
+    providerId,
+    id: resolvedId,
+    aliases: slugAlias && slugAlias !== resolvedId ? [slugAlias] : [],
+    label: `${resolvedId} (${provider.name} Provisioned)`,
+    rings: ring === "patrol" ? ["patrol", "coding"] : ["coding"],
+    tierClass: isCritical ? "frontier" : "standard",
+    criticalEligible: isCritical || undefined,
+    contextWindow: 128000,
+    inputCostUsd: 0,
+    outputCostUsd: 0,
+    addedAt: new Date().toISOString(),
+  };
+  existing.push(entry);
+  fs.writeFileSync(customFile, JSON.stringify({ models: existing }, null, 2) + "\n", { mode: 0o600 });
+
+  if (wantJson) {
+    console.log(JSON.stringify({ ok: true, verifiedUpstream, entry, customModelsFile: customFile }, null, 2));
+    return;
+  }
+  console.log(`PASS: Provisioned '${providerId}/${resolvedId}'${verifiedUpstream ? " (verified live on upstream /models!)" : ""} into ${customFile}`);
+  if (slugAlias && slugAlias !== resolvedId) {
+    console.log(`  Auto-resolved URL slug '${slugAlias}' -> exact API model ID '${resolvedId}'`);
+  }
+  console.log(`  Gas City virtual waterfall rings: ${entry.rings.join(", ")} | Direct model ID: ${providerId}/${resolvedId}`);
+}
+
 if (subcmd === "status") {
   await runStatus();
 } else if (subcmd === "models") {
@@ -545,9 +676,11 @@ if (subcmd === "status") {
   await runProjectPolicy();
 } else if (subcmd === "sync-models") {
   await runSyncModels();
+} else if (subcmd === "add-model") {
+  await runAddModel();
 } else {
   console.error(
-    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models> [--json]"
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model> [--json]"
   );
   process.exit(2);
 }

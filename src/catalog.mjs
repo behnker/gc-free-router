@@ -1,4 +1,8 @@
-// src/catalog.mjs — Verified 10-Provider $0-Only Model Catalog & Capability Ring Policy
+// src/catalog.mjs — Verified 11-Provider $0-Only Model Catalog & Capability Ring Policy
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 export const CF_NEURON_DAILY_FREE_LIMIT = 10000;
 export const DEFAULT_CF_NEURON_WATERMARK = 9500; // 95% cutoff prevents Workers Paid overage billing
 
@@ -203,8 +207,59 @@ export const PROVIDERS = {
     },
     models: [
       {
+        id: "z-ai/glm-5.3-flash",
+        aliases: ["z-ai/glm-5-3-flash"],
+        label: "GLM 5.3 Flash (NVIDIA NIM Zero-Train)",
+        rings: ["coding", "patrol"],
+        tierClass: "standard",
+        criticalEligible: false,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "moonshotai/kimi-k3.1-pro",
+        label: "Kimi K3.1 Pro (NVIDIA NIM Frontier)",
+        rings: ["coding"],
+        tierClass: "frontier",
+        criticalEligible: true,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "nvidia/nemotron-3-ultra-550b-a55b",
+        label: "Nemotron 3 Ultra 550B (NVIDIA NIM Frontier)",
+        rings: ["coding"],
+        tierClass: "frontier",
+        criticalEligible: true,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "qwen/qwen4-35b-a3b",
+        label: "Qwen 4 35B MoE (NVIDIA NIM)",
+        rings: ["coding", "patrol"],
+        tierClass: "standard",
+        criticalEligible: false,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "minimaxai/minimax-m3.1-flash",
+        label: "MiniMax M3.1 Flash (NVIDIA NIM Fast Patrol)",
+        rings: ["patrol", "coding"],
+        tierClass: "fast",
+        criticalEligible: false,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
         id: "qwen/qwen2.5-coder-32b-instruct",
-        label: "Qwen 2.5 Coder 32B (NVIDIA NIM)",
+        label: "Qwen 2.5 Coder 32B (NVIDIA NIM Legacy)",
         rings: ["coding"],
         tierClass: "standard",
         criticalEligible: false,
@@ -214,7 +269,7 @@ export const PROVIDERS = {
       },
       {
         id: "meta/llama-3.3-70b-instruct",
-        label: "Llama 3.3 70B Instruct (NVIDIA NIM)",
+        label: "Llama 3.3 70B Instruct (NVIDIA NIM Legacy)",
         rings: ["coding", "patrol"],
         tierClass: "frontier",
         criticalEligible: true,
@@ -513,6 +568,10 @@ export const RING_PRIORITIES = {
     ["google", "gemini-2.5-flash"],
     ["groq", "openai/gpt-oss-120b"],
     ["groq", "qwen/qwen3.8-27b"],
+    ["nvidia", "moonshotai/kimi-k3.1-pro"],
+    ["nvidia", "nvidia/nemotron-3-ultra-550b-a55b"],
+    ["nvidia", "z-ai/glm-5.3-flash"],
+    ["nvidia", "qwen/qwen4-35b-a3b"],
     ["nvidia", "qwen/qwen2.5-coder-32b-instruct"],
     ["cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"],
     ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
@@ -532,6 +591,8 @@ export const RING_PRIORITIES = {
   patrol: [
     ["cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"],
     ["groq", "openai/gpt-oss-20b"],
+    ["nvidia", "z-ai/glm-5.3-flash"],
+    ["nvidia", "minimaxai/minimax-m3.1-flash"],
     ["google", "gemini-2.5-flash-lite"],
     ["openrouter", "deepseek/deepseek-chat-v3-0324:free"],
     ["tokenrouter", "deepseek/deepseek-chat-free"],
@@ -539,6 +600,7 @@ export const RING_PRIORITIES = {
     ["kilo", "kilo/auto:free"],
     ["opencode", "big-pickle"],
     ["zai", "glm-4.7-flash"],
+    ["nvidia", "qwen/qwen4-35b-a3b"],
     ["nvidia", "meta/llama-3.3-70b-instruct"],
     ["ovhcloud", "Mistral-Small-3.2-24B-Instruct-2506"],
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
@@ -555,7 +617,7 @@ export const VIRTUAL_MODELS = {
 };
 
 const CRITICAL_CAPABLE_ID_RE =
-  /(120b|70b|405b|\br1\b|opus|sonnet|gpt-5|gemini-2\.5-pro|deepseek-v4(?!.*flash)|deepseek-chat|qwen3-coder)/i;
+  /(120b|550b|70b|405b|\br1\b|kimi-k3|opus|sonnet|gpt-5|gemini-2\.5-pro|deepseek-v4(?!.*flash)|deepseek-chat|qwen3-coder)/i;
 
 export function inferCriticalEligibility(modelId, explicitFlag) {
   if (typeof explicitFlag === "boolean") return explicitFlag;
@@ -571,7 +633,48 @@ export class PolicyError extends Error {
   }
 }
 
+export function syncCustomModelsIntoCatalog() {
+  try {
+    const cfgDir =
+      process.env.GC_FREEROUTER_CONFIG_DIR ||
+      path.join(os.homedir(), ".config", "kilo");
+    const customFile =
+      process.env.GC_FREEROUTER_CUSTOM_MODELS_FILE ||
+      path.join(cfgDir, "freerouter-custom-models.json");
+    if (!fs.existsSync(customFile)) return;
+    const parsed = JSON.parse(fs.readFileSync(customFile, "utf8"));
+    if (!Array.isArray(parsed.models)) return;
+    for (const item of parsed.models) {
+      const prov = PROVIDERS[item.providerId];
+      if (!prov || !item.id) continue;
+      if (!prov.models.some((m) => m.id === item.id)) {
+        prov.models.unshift({
+          id: item.id,
+          aliases: Array.isArray(item.aliases) ? item.aliases : [],
+          label: item.label || `${item.id} (${prov.name} Custom)`,
+          rings: Array.isArray(item.rings) && item.rings.length > 0 ? item.rings : ["coding"],
+          tierClass: item.tierClass || (inferCriticalEligibility(item.id, item.criticalEligible) ? "frontier" : "standard"),
+          criticalEligible: inferCriticalEligibility(item.id, item.criticalEligible),
+          contextWindow: Number(item.contextWindow || 128000),
+          inputCostUsd: 0,
+          outputCostUsd: 0,
+        });
+      }
+      for (const ring of item.rings || ["coding"]) {
+        if (Array.isArray(RING_PRIORITIES[ring])) {
+          if (!RING_PRIORITIES[ring].some(([p, m]) => p === prov.id && m === item.id)) {
+            RING_PRIORITIES[ring].splice(Math.min(3, RING_PRIORITIES[ring].length), 0, [prov.id, item.id]);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed custom catalog
+  }
+}
+
 export function listAllAllowlistedModels() {
+  syncCustomModelsIntoCatalog();
   const entries = [];
   for (const provider of Object.values(PROVIDERS)) {
     for (const model of provider.models) {
@@ -622,6 +725,7 @@ export function estimatePaidCostUsd(paidModelDef, inputTokens, outputTokens) {
 }
 
 export function resolveCandidates(requestedModel, options = {}) {
+  syncCustomModelsIntoCatalog();
   const modelKey = (requestedModel || "gc-free-coding").trim();
   const requestedPrivacy = options.privacy || "oss";
   const requestedRing = options.ring || null;
@@ -688,7 +792,9 @@ export function resolveCandidates(requestedModel, options = {}) {
     const modId = modelKey.slice(slashIdx + 1);
     const provider = PROVIDERS[provId];
     if (provider) {
-      const model = provider.models.find((m) => m.id === modId);
+      const model = provider.models.find(
+        (m) => m.id === modId || (Array.isArray(m.aliases) && m.aliases.includes(modId))
+      );
       if (model && model.inputCostUsd === 0 && model.outputCostUsd === 0) {
         if (requestedPrivacy === "private" && provider.privacyTier !== "private-safe") {
           throw new PolicyError(
