@@ -191,7 +191,7 @@ export const PROVIDERS = {
   nvidia: {
     id: "nvidia",
     name: "NVIDIA NIM Build",
-    signupUrl: "https://build.nvidia.com/",
+    signupUrl: "https://build.nvidia.com/settings/api-keys",
     envKey: "NVIDIA_API_KEY",
     keylessAllowed: false,
     privacyTier: "private-safe",

@@ -103,7 +103,7 @@ case "$PROVIDER" in
     ;;
   nvidia|nim)
     ENV_VAR="NVIDIA_API_KEY"
-    SIGNUP_URL="https://build.nvidia.com/"
+    SIGNUP_URL="https://build.nvidia.com/settings/api-keys"
     VERIFY_URL="https://integrate.api.nvidia.com/v1/models"
     ;;
   zai|zhipu)
