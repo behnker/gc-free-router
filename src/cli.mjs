@@ -148,12 +148,16 @@ async function runStatus() {
     const or = output.accounts.openrouter;
     if (or && or.configured) {
       const bal = or.accountCredits
-        ? `balance=$${or.accountCredits.remainingUsd.toFixed(4)}`
+        ? `wallet=$${or.accountCredits.remainingUsd.toFixed(2)} [$${or.accountCredits.totalCreditsUsd.toFixed(2)} bought - $${or.accountCredits.totalUsageUsd.toFixed(2)} acct used]`
         : "key-scoped";
+      const kl =
+        or.keyScoped && or.keyScoped.limitUsd != null
+          ? ` | keyLimit=$${Number(or.keyScoped.limitRemainingUsd || 0).toFixed(2)}/$${Number(or.keyScoped.limitUsd).toFixed(2)} left`
+          : "";
       const ks = or.keyScoped
-        ? `today=$${or.keyScoped.usageDailyUsd.toFixed(4)} month=$${or.keyScoped.usageMonthlyUsd.toFixed(4)}`
+        ? ` | today=$${or.keyScoped.usageDailyUsd.toFixed(4)} month=$${or.keyScoped.usageMonthlyUsd.toFixed(4)}`
         : "";
-      console.log(`  • OpenRouter API:       CONNECTED (${bal} ${ks})`);
+      console.log(`  • OpenRouter API:       CONNECTED (${bal}${kl}${ks})`);
     } else {
       console.log(
         `  • OpenRouter API:       NOT CONFIGURED (run: gc freerouter add-key openrouter)`

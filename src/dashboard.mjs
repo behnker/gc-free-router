@@ -994,10 +994,13 @@ export function renderDashboardHtml() {
             '<div class="reset-sub">Purchased: $' + esc(acct.totalCreditsUsd.toFixed(2)) + ' • Used: $' + esc(acct.totalUsageUsd.toFixed(4)) + '</div></div>';
         }
         if (ks) {
+          const limitInfo = ks.limitUsd != null
+            ? 'Key Limit: $' + esc(Number(ks.limitRemainingUsd || 0).toFixed(2)) + ' / $' + esc(Number(ks.limitUsd).toFixed(2)) + ' left • '
+            : '';
           orHtml +=
-            '<div class="sub-box"><div class="row-between"><strong>Key Spend</strong><span class="badge info">Today $' +
+            '<div class="sub-box"><div class="row-between"><strong>Key Allowance &amp; Spend</strong><span class="badge info">Today $' +
             esc(ks.usageDailyUsd.toFixed(4)) + '</span></div>' +
-            '<div class="reset-sub">7d: $' + esc(ks.usageWeeklyUsd.toFixed(4)) + ' • Month: $' + esc(ks.usageMonthlyUsd.toFixed(4)) + '</div></div>';
+            '<div class="reset-sub">' + limitInfo + '7d: $' + esc(ks.usageWeeklyUsd.toFixed(4)) + ' • Month: $' + esc(ks.usageMonthlyUsd.toFixed(4)) + '</div></div>';
         }
         orBody.innerHTML = orHtml || "OpenRouter key active.";
       } else {
