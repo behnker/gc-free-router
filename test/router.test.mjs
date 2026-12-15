@@ -1,5 +1,6 @@
 // test/router.test.mjs — Automated test suite for gc-free-router
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -532,5 +533,49 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     await stopServer(lockedServer);
     await stopServer(cappedServer);
     await stopServer(mockOr);
+  }
+});
+
+test("9. Active model & trainsOnData telemetry populated AND repo contains zero leaked keys or personal account IDs", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v12-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/status`);
+    const json = await resp.json();
+    const groq = json.providers.find((p) => p.id === "groq");
+    const google = json.providers.find((p) => p.id === "google");
+    assert.equal(groq.trainsOnData, false);
+    assert.equal(groq.activeCodingModel, "openai/gpt-oss-120b");
+    assert.equal(google.trainsOnData, true);
+    assert.equal(google.activeCodingModel, "gemini-2.5-flash");
+  } finally {
+    await stopServer(server);
+  }
+
+  // Scan all git-tracked files in repo for accidental secret patterns or personal 32-hex Cloudflare Account IDs
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const tracked = execFileSync("git", ["ls-files"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  })
+    .split(/\r?\n/)
+    .filter(Boolean);
+
+  const secretRe =
+    /(gsk_[A-Za-z0-9]{20,}|cfut_[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{25,}|96a3412f01850608c2fdde5be3f51e61)/;
+  for (const rel of tracked) {
+    if (rel === "test/router.test.mjs") continue;
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.equal(
+      secretRe.test(content),
+      false,
+      `Tracked file '${rel}' failed zero-secret/zero-account-ID portability audit`
+    );
   }
 });

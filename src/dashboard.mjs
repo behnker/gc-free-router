@@ -170,7 +170,7 @@ export function renderDashboardHtml() {
     <header>
       <div>
         <h1>
-          gc-free-router v1.1
+          gc-free-router v1.2
           <span class="badge" id="policy-badge">ONLINE • FREE RINGS $0.00 LOCKED</span>
         </h1>
         <div class="card-sub">OpenAI Proxy: <code>http://127.0.0.1:4010/v1</code> • Subscriptions + OpenRouter Spend + 11-Vendor Free Waterfall</div>
@@ -245,13 +245,12 @@ export function renderDashboardHtml() {
           <thead>
             <tr>
               <th>Provider</th>
-              <th>Auth</th>
-              <th>Privacy</th>
+              <th>Active / Ring Model(s)</th>
+              <th>Trains on Data?</th>
               <th>State</th>
               <th>Next Quota Reset</th>
               <th>Reqs</th>
               <th>Tokens (In/Out)</th>
-              <th>Free Quota / Guardrail</th>
             </tr>
           </thead>
           <tbody id="providers-tbody"></tbody>
@@ -569,9 +568,35 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
             badge = '<span class="badge">READY</span>';
           }
         }
-        const privBadge = p.privacyTier === "private-safe"
-          ? '<span class="badge info">private-safe</span>'
-          : '<span class="badge warn">oss-only</span>';
+        const trainBadge = p.trainsOnData
+          ? '<span class="badge warn">' + esc(p.trainsOnDataBadge || "YES (Free Tier)") + '</span>'
+          : '<span class="badge info">' + esc(p.trainsOnDataBadge || "NO (Zero-Train)") + '</span>';
+        const trainCell =
+          trainBadge +
+          '<div class="reset-sub" style="margin-top:4px;max-width:210px;">' +
+          esc(p.dataPolicyNote || "") +
+          '</div>';
+
+        let modelCell = "";
+        if (p.lastUsedModel) {
+          modelCell +=
+            '<div><span class="badge" style="margin-right:5px;">LIVE</span><code>' +
+            esc(p.lastUsedModel) +
+            '</code></div>';
+        }
+        const sameRingModel = p.activeCodingModel === p.activePatrolModel;
+        if (sameRingModel && p.activeCodingModel) {
+          modelCell +=
+            '<div class="reset-sub" style="margin-top:4px;">Default: <code>' +
+            esc(p.activeCodingModel) +
+            '</code></div>';
+        } else {
+          modelCell +=
+            '<div class="reset-sub" style="margin-top:4px;">' +
+            (p.activeCodingModel ? 'Code: <code>' + esc(p.activeCodingModel) + '</code><br/>' : '') +
+            (p.activePatrolModel ? 'Patrol: <code>' + esc(p.activePatrolModel) + '</code>' : '') +
+            '</div>';
+        }
 
         let resetCell = "";
         if (p.nextResetAtMs) {
@@ -587,14 +612,16 @@ gc freerouter add-key groq         # Add free Groq LPU tier</pre>
         }
 
         return "<tr>" +
-          "<td><a href=\\"" + esc(p.signupUrl) + "\\" target=\\"_blank\\" rel=\\"noopener\\"><strong>" + esc(p.name) + "</strong></a></td>" +
-          "<td><code>" + esc(p.authMode) + "</code></td>" +
-          "<td>" + privBadge + "</td>" +
+          "<td>" +
+            "<a href=\\"" + esc(p.signupUrl) + "\\" target=\\"_blank\\" rel=\\"noopener\\"><strong>" + esc(p.name) + "</strong></a>" +
+            "<div class=\\"reset-sub\\" style=\\"margin-top:3px;\\"><code>" + esc(p.authMode) + "</code> • " + esc(p.freeQuotaSummary) + "</div>" +
+          "</td>" +
+          "<td>" + modelCell + "</td>" +
+          "<td>" + trainCell + "</td>" +
           "<td>" + badge + "</td>" +
           "<td>" + resetCell + "</td>" +
           "<td>" + esc(p.requestsToday) + "</td>" +
           "<td>" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
-          "<td style=\\"color:var(--muted);font-size:0.79rem\\">" + esc(p.freeQuotaSummary) + "</td>" +
           "</tr>";
       }).join("");
       document.getElementById("providers-tbody").innerHTML = rows;

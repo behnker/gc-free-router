@@ -10,6 +10,9 @@ export const PROVIDERS = {
     envKey: "CLOUDFLARE_API_TOKEN",
     keylessAllowed: false,
     privacyTier: "private-safe",
+    trainsOnData: false,
+    trainsOnDataBadge: "NO (Zero-Train)",
+    dataPolicyNote: "Cloudflare Workers AI does not train on customer prompts or outputs",
     maxConcurrency: 8,
     freeQuotaSummary: "10,000 Neurons/day (hard-capped at 9,500 Neurons locally)",
     resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC" },
@@ -17,15 +20,15 @@ export const PROVIDERS = {
     cfGatewaySlug: "workers-ai",
     buildDirectBaseUrl(env) {
       if (env.GC_MOCK_CLOUDFLARE_BASE_URL) return env.GC_MOCK_CLOUDFLARE_BASE_URL;
-      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
+      const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
       return `https://api.cloudflare.com/client/v4/accounts/${acct}/ai/v1`;
     },
     buildGatewayBaseUrl(env) {
       if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
         return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/workers-ai/v1`;
       }
-      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
-      const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
+      const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+      const gw = (env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw").trim();
       return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/workers-ai/v1`;
     },
     models: [
@@ -69,6 +72,9 @@ export const PROVIDERS = {
     envKey: "GROQ_API_KEY",
     keylessAllowed: false,
     privacyTier: "private-safe",
+    trainsOnData: false,
+    trainsOnDataBadge: "NO (Zero-Train)",
+    dataPolicyNote: "Groq Developer API does not train models on API inputs/outputs",
     maxConcurrency: 6,
     freeQuotaSummary: "Free Developer RPM/RPD & TPD per model",
     resetPolicy: { type: "headers-or-rolling", label: "60s TPM / 24h RPD (live headers)" },
@@ -81,8 +87,8 @@ export const PROVIDERS = {
       if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
         return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/groq/openai/v1`;
       }
-      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
-      const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
+      const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+      const gw = (env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw").trim();
       return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/groq/openai/v1`;
     },
     models: [
@@ -120,6 +126,9 @@ export const PROVIDERS = {
     envKey: "GEMINI_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only", // Free tier trains/logs in non-EEA regions
+    trainsOnData: true,
+    trainsOnDataBadge: "YES (Free Tier)",
+    dataPolicyNote: "Unpaid AI Studio tier logs/trains outside EEA (auto-blocked on gc-free-private)",
     maxConcurrency: 6,
     freeQuotaSummary: "Free RPD/RPM tier on Gemini 2.5 Flash & Flash-Lite (1M ctx)",
     resetPolicy: { type: "daily-pt", label: "Daily 00:00 PT (Midnight Pacific)" },
@@ -135,8 +144,8 @@ export const PROVIDERS = {
       if (env.GC_MOCK_CF_GATEWAY_BASE_URL) {
         return `${env.GC_MOCK_CF_GATEWAY_BASE_URL}/google-ai-studio/v1beta/openai`;
       }
-      const acct = env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61";
-      const gw = env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw";
+      const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+      const gw = (env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw").trim();
       return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/google-ai-studio/v1beta/openai`;
     },
     models: [
@@ -166,6 +175,9 @@ export const PROVIDERS = {
     envKey: "NVIDIA_API_KEY",
     keylessAllowed: false,
     privacyTier: "private-safe",
+    trainsOnData: false,
+    trainsOnDataBadge: "NO (Zero-Train)",
+    dataPolicyNote: "NVIDIA NIM API endpoints do not train on developer prompts",
     maxConcurrency: 4,
     freeQuotaSummary: "Free developer prototyping tier (~40 RPM cap)",
     resetPolicy: { type: "rpm-60s", label: "Rolling 60s RPM window" },
@@ -200,6 +212,9 @@ export const PROVIDERS = {
     envKey: "ZAI_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
+    trainsOnData: true,
+    trainsOnDataBadge: "YES (Free Tier)",
+    dataPolicyNote: "Free flash tier may retain prompts (auto-blocked on gc-free-private)",
     maxConcurrency: 1, // Strict free-tier concurrency guardrail
     freeQuotaSummary: "Free GLM Flash models (concurrency=1 guardrail enforced)",
     resetPolicy: { type: "concurrency", label: "Instant (1 inflight) / Daily 00:00 UTC" },
@@ -226,6 +241,9 @@ export const PROVIDERS = {
     envKey: "KILO_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
+    trainsOnData: true,
+    trainsOnDataBadge: "YES (:free Tier)",
+    dataPolicyNote: "Upstream :free providers may log/train (auto-blocked on gc-free-private)",
     maxConcurrency: 4,
     freeQuotaSummary: "Curated $0 :free coding models on app.kilo.ai",
     resetPolicy: { type: "daily-utc", label: "Rolling 60s RPM / Daily 00:00 UTC" },
@@ -252,6 +270,9 @@ export const PROVIDERS = {
     envKey: "OPENCODE_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
+    trainsOnData: true,
+    trainsOnDataBadge: "YES (Free Tier)",
+    dataPolicyNote: "Free rotating evaluation models may log prompts (auto-blocked on gc-free-private)",
     maxConcurrency: 4,
     freeQuotaSummary: "Rotating $0 free models in OpenCode Console",
     resetPolicy: { type: "daily-utc", label: "Rolling 60s RPM / Daily 00:00 UTC" },
@@ -278,6 +299,9 @@ export const PROVIDERS = {
     envKey: "TOKENROUTER_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
+    trainsOnData: true,
+    trainsOnDataBadge: "YES (-free Tier)",
+    dataPolicyNote: "Upstream -free providers may retain prompts (auto-blocked on gc-free-private)",
     maxConcurrency: 4,
     freeQuotaSummary: "Dedicated -free models ($0/M input & output)",
     resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC + live headers" },
@@ -304,6 +328,9 @@ export const PROVIDERS = {
     envKey: "BLOCKRUN_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
+    trainsOnData: true,
+    trainsOnDataBadge: "YES (:free Tier)",
+    dataPolicyNote: "Zero-cost community endpoints may retain prompts (auto-blocked on gc-free-private)",
     maxConcurrency: 4,
     freeQuotaSummary: "$0 open-weight flash models (paid x402 disabled)",
     resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC + 60s RPM" },
@@ -330,6 +357,9 @@ export const PROVIDERS = {
     envKey: "OVHCLOUD_API_KEY",
     keylessAllowed: true, // Anonymous "" free sandbox tier works with zero signup!
     privacyTier: "private-safe",
+    trainsOnData: false,
+    trainsOnDataBadge: "NO (EU Zero-Retain)",
+    dataPolicyNote: "OVHcloud EU serverless endpoints enforce zero prompt retention/training",
     maxConcurrency: 2,
     freeQuotaSummary: "Keyless anonymous EU sandbox tier (strict low-RPM circuit breaker)",
     resetPolicy: { type: "headers-or-rolling", label: "60s RPM / 24h Retry-After" },
@@ -375,6 +405,9 @@ export const PROVIDERS = {
     envKey: "OPENROUTER_API_KEY",
     keylessAllowed: false,
     privacyTier: "oss-only",
+    trainsOnData: true,
+    trainsOnDataBadge: "YES on :free (Opt-Out in Settings)",
+    dataPolicyNote: "Free :free models log unless data-training opt-out is enabled in OpenRouter Privacy settings",
     maxConcurrency: 6,
     freeQuotaSummary: "$0 :free models + live credit balance & daily USD cap",
     resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC + /api/v1/key" },
@@ -502,6 +535,14 @@ export function listAllAllowlistedModels() {
 }
 
 export function isProviderConfigured(provider, env) {
+  if (provider.id === "cloudflare") {
+    const key = (env.CLOUDFLARE_API_TOKEN || "").trim();
+    const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+    if (key.length > 0 && (acct.length > 0 || env.GC_MOCK_CLOUDFLARE_BASE_URL)) {
+      return { configured: true, mode: "api-key" };
+    }
+    return { configured: false, mode: key.length > 0 ? "missing-acct-id" : "missing" };
+  }
   const key = (env[provider.envKey] || "").trim();
   if (key.length > 0) return { configured: true, mode: "api-key" };
   if (provider.keylessAllowed) return { configured: true, mode: "keyless" };

@@ -63,6 +63,21 @@ gc freerouter add-key nvidia
 
 ## Virtual Smart Model IDs (for `kilo-gc` / `opencode` / `city.toml`)
 
-- `gc-free-coding` *(alias: `auto`)* — Heavy coding & review waterfall for Polecats and Refinery
-- `gc-free-patrol` — Ultra-fast, low-Neuron waterfall for Witness, Deacon, and Dogs
-- `gc-free-private` — Proprietary-code waterfall restricted to `private-safe` providers only
+- `gc-free-coding` *(alias: `auto`)* — Heavy coding & review waterfall for Polecats and Refinery (`$0.00`)
+- `gc-free-patrol` — Ultra-fast, low-Neuron waterfall for Witness, Deacon, and Dogs (`$0.00`)
+- `gc-free-private` — Proprietary-code waterfall restricted strictly to `trainsOnData: false` (`NO (Zero-Train)`) providers (`$0.00`)
+- `gc-paid-budget` — Opt-in budgeted OpenRouter tier (locked at `$0.00` until enabled via `gc freerouter set-budget <usd>`)
+
+---
+
+## Safe Public Sharing & Zero-Secret Architecture
+
+`gc-free-router` is designed to be shared and cloned safely across teams and GitHub:
+
+1. **Provider Catalog Ships in Code (`src/catalog.mjs`), Keys Live Outside the Repo (`~/.config/kilo/.env`):**
+   - Every user who imports or clones `gc-free-router` gets the full 11-provider catalog, active model table, `"Trains on Data?"` badges, and keyless OVHcloud EU fallback immediately — with **zero API keys or personal Cloudflare Account IDs** in the codebase.
+   - Each user populates *their own* local `~/.config/kilo/.env` (`chmod 600`) via `gc freerouter add-key <provider>` (which auto-discovers their own Cloudflare Account ID and provisions `gas-city-gw` on their own Cloudflare account).
+2. **Never Expose `127.0.0.1:4010` Publicly:**
+   - Each user runs `gc freerouter serve --daemon` on their own loopback (`127.0.0.1:4010`) using their own local keys.
+3. **Mechanical Secret-Leak Protection:**
+   - Install the bundled pre-commit guard (`cp scripts/pre-commit-secret-guard.sh .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`), and `npm test` (`gc freerouter test`) scans all tracked files on every run to guarantee zero leaked keys.

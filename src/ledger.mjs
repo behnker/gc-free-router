@@ -128,6 +128,7 @@ export class QuotaLedger {
         remainingTokensHeader: null,
         resetRequestsAtMs: null,
         resetTokensAtMs: null,
+        lastUsedModel: null,
         lastUsedAt: null,
       };
     }
@@ -351,6 +352,7 @@ export class QuotaLedger {
       pState.tokensInToday += Math.max(0, tokensIn || 0);
       pState.tokensOutToday += Math.max(0, tokensOut || 0);
       if (cacheHit) pState.cacheHitsToday += 1;
+      pState.lastUsedModel = modelId;
       pState.lastUsedAt = new Date(nowMs).toISOString();
     }
 

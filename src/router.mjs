@@ -37,8 +37,9 @@ function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
     return Boolean((env.CLOUDFLARE_API_TOKEN || "").trim());
   }
   const hasToken = Boolean((env.CLOUDFLARE_API_TOKEN || "").trim());
+  const hasAcct = Boolean((env.CLOUDFLARE_ACCOUNT_ID || "").trim());
   const hasGwId = Boolean((env.CLOUDFLARE_AI_GATEWAY_ID || "").trim());
-  return hasToken && hasGwId;
+  return hasToken && hasAcct && hasGwId;
 }
 
 function buildUpstreamHeaders(provider, env, useGateway) {
@@ -210,6 +211,13 @@ export function buildStatusPayload(
       cfCapReached,
       nowMs
     );
+    const codingModel =
+      p.models.find((m) => m.rings.includes("coding"))?.id ||
+      p.models[0]?.id ||
+      null;
+    const patrolModel =
+      p.models.find((m) => m.rings.includes("patrol"))?.id ||
+      codingModel;
     return {
       id: p.id,
       name: p.name,
@@ -217,6 +225,14 @@ export function buildStatusPayload(
       configured: cfg.configured,
       authMode: cfg.mode,
       privacyTier: p.privacyTier,
+      trainsOnData: Boolean(p.trainsOnData),
+      trainsOnDataBadge:
+        p.trainsOnDataBadge ||
+        (p.trainsOnData ? "YES (Free Tier)" : "NO (Zero-Train)"),
+      dataPolicyNote: p.dataPolicyNote || "",
+      activeCodingModel: codingModel,
+      activePatrolModel: patrolModel,
+      lastUsedModel: pState.lastUsedModel || null,
       maxConcurrency: p.maxConcurrency,
       inflight: ledger.inflight.get(p.id) || 0,
       supportsCfGateway: p.supportsCfGateway,
@@ -238,6 +254,7 @@ export function buildStatusPayload(
   });
 
   const cfTokenPresent = Boolean((env.CLOUDFLARE_API_TOKEN || "").trim());
+  const cfAcctId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim() || null;
   const gwId = (env.CLOUDFLARE_AI_GATEWAY_ID || "").trim() || null;
 
   return {
@@ -259,9 +276,11 @@ export function buildStatusPayload(
       remainingTodayUsd: Number(Math.max(0, dailyPaidCap - paidSpentToday).toFixed(6)),
     },
     cloudflare: {
-      accountId: env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61",
+      accountId: cfAcctId ? `${cfAcctId.slice(0, 6)}...${cfAcctId.slice(-4)}` : null,
+      accountConfigured: Boolean(cfAcctId),
       gatewayId: gwId,
-      gatewayRoutingReady: cfTokenPresent && Boolean(gwId) && env.CF_GATEWAY_ENABLED !== "0",
+      gatewayRoutingReady:
+        cfTokenPresent && Boolean(cfAcctId) && Boolean(gwId) && env.CF_GATEWAY_ENABLED !== "0",
       neuronsUsedToday: Number(ledger.state.cloudflareNeuronsUsed.toFixed(2)),
       neuronWatermarkCap: watermark,
       neuronDailyFreeLimit: 10000,

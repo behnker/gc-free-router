@@ -67,7 +67,7 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Free-Token & Subscriptions Cockpit (gc-free-router v1.1) ===");
+  console.log("=== Gas City Free-Token & Subscriptions Cockpit (gc-free-router v1.2) ===");
   console.log(
     `Daemon:       ${
       daemon.running
@@ -152,15 +152,19 @@ async function runStatus() {
   }
   console.log("");
   console.log(
-    "PROVIDER                 AUTH       PRIVACY       STATE           NEXT RESET         REQS   TOKENS(IN/OUT)"
+    "PROVIDER               ACTIVE / DEFAULT MODEL           TRAINS?      STATE           NEXT RESET       REQS"
   );
   console.log(
-    "----------------------------------------------------------------------------------------------------------"
+    "-----------------------------------------------------------------------------------------------------------"
   );
   for (const p of output.providers) {
-    const nameCol = p.name.padEnd(24).slice(0, 24);
-    const authCol = p.authMode.padEnd(10).slice(0, 10);
-    const privCol = p.privacyTier.padEnd(13).slice(0, 13);
+    const nameCol = p.name.padEnd(22).slice(0, 22);
+    const chosenModel = p.lastUsedModel
+      ? `*${p.lastUsedModel}`
+      : p.activeCodingModel || p.activePatrolModel || "-";
+    const modCol = chosenModel.padEnd(32).slice(0, 32);
+    const trainStr = p.trainsOnData ? "YES (free)" : "NO";
+    const trainCol = trainStr.padEnd(12).slice(0, 12);
     let stateStr = "MISSING KEY";
     if (p.configured) {
       if (p.quotaExhaustedUntilReset) {
@@ -174,14 +178,14 @@ async function runStatus() {
     const stateCol = stateStr.padEnd(15).slice(0, 15);
     const resetStr = p.nextResetAtMs
       ? `in ${p.nextResetHuman}`
-      : p.resetScheduleLabel || "rolling";
-    const resetCol = resetStr.padEnd(18).slice(0, 18);
+      : (p.resetScheduleLabel || "rolling").slice(0, 16);
+    const resetCol = resetStr.padEnd(16).slice(0, 16);
     const reqCol = String(p.requestsToday).padStart(4);
-    const tokCol = `${p.tokensInToday}/${p.tokensOutToday}`;
     console.log(
-      `${nameCol} ${authCol} ${privCol} ${stateCol} ${resetCol} ${reqCol}   ${tokCol}`
+      `${nameCol} ${modCol} ${trainCol} ${stateCol} ${resetCol} ${reqCol}`
     );
   }
+  console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
 }
 
 async function runModels() {

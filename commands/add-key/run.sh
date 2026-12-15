@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# gc freerouter add-key <provider> — Hidden-input secret saver for all 10 free providers.
+# gc freerouter add-key <provider> — Portable hidden-input secret saver for all 11 providers.
+# Keys are stored OUTSIDE the repo in ~/.config/kilo/.env (chmod 600) so public clones never touch git.
 
 set -euo pipefail
 
@@ -14,8 +15,75 @@ fi
 
 PROVIDER="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
 
-if [ "$PROVIDER" = "cloudflare" ] && [ -x "${HOME}/.local/bin/save-cloudflare-key" ]; then
-  exec "${HOME}/.local/bin/save-cloudflare-key"
+mkdir -p "$CFG_DIR"
+chmod 700 "$CFG_DIR"
+
+# Portable multi-user Cloudflare setup: auto-discovers user's own Account ID & provisions gas-city-gw
+if [ "$PROVIDER" = "cloudflare" ]; then
+  echo "Provider: Cloudflare Workers AI + AI Gateway (gas-city-gw)"
+  echo "Create a Custom API Token at: https://dash.cloudflare.com/profile/api-tokens"
+  echo "  Permissions: Account -> Workers AI (Edit), AI Gateway (Edit/Run), Workers Scripts (Edit)"
+  printf "Paste your CLOUDFLARE_API_TOKEN (input is hidden) and press Enter: "
+  read -r -s RAW_CF_TOK
+  echo ""
+  CF_TOK="$(printf '%s' "$RAW_CF_TOK" | tr -d '\000-\037\177[:space:]"'\''')"
+  if [ "${#CF_TOK}" -eq 0 ]; then
+    echo "ERROR: Empty token entered." >&2
+    exit 1
+  fi
+
+  # Auto-discover user's Cloudflare Account ID via API (or prompt if token lacks account-list scope)
+  ACCTS_JSON="$(curl -sS --max-time 6 -H "Authorization: Bearer ${CF_TOK}" "https://api.cloudflare.com/client/v4/accounts?per_page=5" || true)"
+  ACCT_ID="$(printf '%s' "$ACCTS_JSON" | node -e '
+    let d=""; process.stdin.on("data",c=>d+=c).on("end",()=>{
+      try { const j=JSON.parse(d); console.log((j.result && j.result[0] && j.result[0].id) || ""); }
+      catch { console.log(""); }
+    });
+  ')"
+
+  if [ -z "$ACCT_ID" ] && [ -f "$ENV_FILE" ]; then
+    ACCT_ID="$(grep -E '^CLOUDFLARE_ACCOUNT_ID=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '"'\''' || true)"
+  fi
+  if [ -z "$ACCT_ID" ]; then
+    printf "Enter your 32-char Cloudflare Account ID (from Cloudflare Dashboard URL): "
+    read -r RAW_ACCT
+    ACCT_ID="$(printf '%s' "$RAW_ACCT" | tr -d '[:space:]"'\''')"
+  fi
+
+  if [ -n "$ACCT_ID" ]; then
+    echo "PASS: Using Cloudflare Account ID ${ACCT_ID:0:6}...${ACCT_ID: -4}"
+    GW_ID="gas-city-gw"
+    GW_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 \
+      -H "Authorization: Bearer ${CF_TOK}" \
+      "https://api.cloudflare.com/client/v4/accounts/${ACCT_ID}/ai-gateway/gateways/${GW_ID}" || echo "000")"
+    if [ "$GW_CODE" = "200" ]; then
+      echo "PASS: AI Gateway '${GW_ID}' verified active."
+    else
+      CREATE_RESP="$(curl -sS --max-time 8 -X POST \
+        "https://api.cloudflare.com/client/v4/accounts/${ACCT_ID}/ai-gateway/gateways" \
+        -H "Authorization: Bearer ${CF_TOK}" \
+        -H "Content-Type: application/json" \
+        --data "{\"id\":\"${GW_ID}\",\"cache_invalidate_on_update\":true,\"cache_ttl\":3600,\"collect_logs\":true,\"rate_limiting_technique\":\"sliding\",\"rate_limiting_interval\":60,\"rate_limiting_limit\":120,\"authentication\":true}" || true)"
+      if printf '%s' "$CREATE_RESP" | grep -q '"success":true'; then
+        echo "PASS: Auto-provisioned Cloudflare AI Gateway '${GW_ID}'!"
+      fi
+    fi
+  fi
+
+  TMP_ENV="${ENV_FILE}.tmp.$$"
+  umask 077
+  if [ -f "$ENV_FILE" ]; then
+    grep -v -E '^(CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|CLOUDFLARE_AI_GATEWAY_ID)=' "$ENV_FILE" > "$TMP_ENV" || true
+  fi
+  {
+    [ -n "$ACCT_ID" ] && printf 'CLOUDFLARE_ACCOUNT_ID="%s"\n' "$ACCT_ID"
+    printf 'CLOUDFLARE_AI_GATEWAY_ID="gas-city-gw"\n'
+    printf 'CLOUDFLARE_API_TOKEN="%s"\n' "$CF_TOK"
+  } >> "$TMP_ENV"
+  chmod 600 "$TMP_ENV"
+  mv -f "$TMP_ENV" "$ENV_FILE"
+  echo "PASS: Saved Cloudflare credentials to ${ENV_FILE} (chmod 600)."
+  exit 0
 fi
 
 ENV_VAR=""
@@ -23,11 +91,6 @@ SIGNUP_URL=""
 VERIFY_URL=""
 
 case "$PROVIDER" in
-  cloudflare)
-    ENV_VAR="CLOUDFLARE_API_TOKEN"
-    SIGNUP_URL="https://dash.cloudflare.com/profile/api-tokens"
-    VERIFY_URL="https://api.cloudflare.com/client/v4/user/tokens/verify"
-    ;;
   groq)
     ENV_VAR="GROQ_API_KEY"
     SIGNUP_URL="https://console.groq.com/keys"
@@ -85,16 +148,13 @@ case "$PROVIDER" in
     ;;
   *)
     echo "ERROR: Unknown provider '${PROVIDER}'." >&2
-    echo "Run 'gc freerouter add-key --help' for the 10 supported providers." >&2
+    echo "Run 'gc freerouter add-key --help' for supported providers." >&2
     exit 2
     ;;
 esac
 
-mkdir -p "$CFG_DIR"
-chmod 700 "$CFG_DIR"
-
 echo "Provider: ${PROVIDER} (${ENV_VAR})"
-echo "Get a free key at: ${SIGNUP_URL}"
+echo "Get a key at: ${SIGNUP_URL}"
 printf "Paste your %s (input is hidden) and press Enter: " "$ENV_VAR"
 read -r -s RAW_KEY
 echo ""
