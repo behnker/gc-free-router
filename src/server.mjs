@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/server.mjs — Local Zero-Dependency OpenAI-Compatible HTTP Server (default 127.0.0.1:4010)
 import http from "node:http";
+import { renderDashboardHtml } from "./dashboard.mjs";
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
 import {
@@ -37,6 +38,24 @@ export function createRouterServer(options = {}) {
     }
 
     try {
+      if (
+        req.method === "GET" &&
+        (pathname === "/" ||
+          (pathname === "/v1" &&
+            String(req.headers.accept || "").includes("text/html")))
+      ) {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(renderDashboardHtml());
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1") {
+        const payload = buildStatusPayload(env, ledger);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload, null, 2));
+        return;
+      }
+
       if (
         req.method === "GET" &&
         (pathname === "/health" || pathname === "/v1/status" || pathname === "/status")
