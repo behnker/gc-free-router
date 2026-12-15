@@ -650,6 +650,7 @@ export async function handleChatCompletions({
         };
         if (
           provider.id === "nvidia" &&
+          !model.id.startsWith("thinkingmachines/") &&
           payloadObj.chat_template_kwargs === undefined &&
           !payloadObj.reasoning_effort
         ) {
