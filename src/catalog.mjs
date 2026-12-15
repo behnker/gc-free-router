@@ -359,7 +359,66 @@ export const PROVIDERS = {
       },
     ],
   },
+
+  openrouter: {
+    id: "openrouter",
+    name: "OpenRouter (:free + Budgeted API)",
+    signupUrl: "https://openrouter.ai/settings/keys",
+    envKey: "OPENROUTER_API_KEY",
+    keylessAllowed: false,
+    privacyTier: "oss-only",
+    maxConcurrency: 6,
+    freeQuotaSummary: "$0 :free models + live credit balance & daily USD cap",
+    resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC + /api/v1/key" },
+    supportsCfGateway: false,
+    buildDirectBaseUrl(env) {
+      return env.GC_MOCK_OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1";
+    },
+    models: [
+      {
+        id: "qwen/qwen3-coder:free",
+        label: "Qwen3 Coder (:free $0 OpenRouter Tier)",
+        rings: ["coding"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+      {
+        id: "deepseek/deepseek-chat-v3-0324:free",
+        label: "DeepSeek V3 (:free $0 OpenRouter Tier)",
+        rings: ["coding", "patrol"],
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+      },
+    ],
+  },
 };
+
+// Opt-in paid OpenRouter models (ONLY unlocked when GC_PAID_DAILY_CAP_USD > 0)
+export const PAID_OPENROUTER_MODELS = [
+  {
+    id: "deepseek/deepseek-chat",
+    label: "DeepSeek V3 (Paid OpenRouter Budget Tier)",
+    contextWindow: 128000,
+    inputCostPer1MUsd: 0.27,
+    outputCostPer1MUsd: 1.10,
+  },
+  {
+    id: "openai/gpt-4.1-mini",
+    label: "GPT-4.1 Mini (Paid OpenRouter Budget Tier)",
+    contextWindow: 1000000,
+    inputCostPer1MUsd: 0.40,
+    outputCostPer1MUsd: 1.60,
+  },
+  {
+    id: "anthropic/claude-sonnet-4",
+    label: "Claude Sonnet 4 (Paid OpenRouter Budget Tier)",
+    contextWindow: 200000,
+    inputCostPer1MUsd: 3.00,
+    outputCostPer1MUsd: 15.00,
+  },
+];
 
 // Ordered waterfall sequences per capability ring
 export const RING_PRIORITIES = {
@@ -372,6 +431,8 @@ export const RING_PRIORITIES = {
     ["nvidia", "meta/llama-3.3-70b-instruct"],
     ["zai", "glm-4.7-flash"],
     ["kilo", "kilo/auto:free"],
+    ["openrouter", "qwen/qwen3-coder:free"],
+    ["openrouter", "deepseek/deepseek-chat-v3-0324:free"],
     ["tokenrouter", "deepseek/deepseek-chat-free"],
     ["blockrun", "meta-llama/llama-3.3-70b-instruct:free"],
     ["opencode", "big-pickle"],
@@ -384,6 +445,7 @@ export const RING_PRIORITIES = {
     ["cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"],
     ["groq", "llama-3.1-8b-instant"],
     ["google", "gemini-2.5-flash-lite"],
+    ["openrouter", "deepseek/deepseek-chat-v3-0324:free"],
     ["tokenrouter", "deepseek/deepseek-chat-free"],
     ["blockrun", "meta-llama/llama-3.3-70b-instruct:free"],
     ["kilo", "kilo/auto:free"],
@@ -445,10 +507,20 @@ export function estimateCloudflareNeurons(modelDef, inputTokens, outputTokens) {
   return Number((inN + outN).toFixed(4));
 }
 
+export function estimatePaidCostUsd(paidModelDef, inputTokens, outputTokens) {
+  const inRate = paidModelDef.inputCostPer1MUsd ?? 1.0;
+  const outRate = paidModelDef.outputCostPer1MUsd ?? 3.0;
+  const cost =
+    (Math.max(1, inputTokens) / 1_000_000) * inRate +
+    (Math.max(1, outputTokens) / 1_000_000) * outRate;
+  return Number(cost.toFixed(6));
+}
+
 export function resolveCandidates(requestedModel, options = {}) {
   const modelKey = (requestedModel || "gc-free-coding").trim();
   const requestedPrivacy = options.privacy || "oss";
   const requestedRing = options.ring || null;
+  const dailyPaidCapUsd = Number(options.dailyPaidCapUsd || 0);
 
   if (VIRTUAL_MODELS[modelKey]) {
     const vm = VIRTUAL_MODELS[modelKey];
@@ -468,18 +540,43 @@ export function resolveCandidates(requestedModel, options = {}) {
       const model = provider.models.find((m) => m.id === modId);
       if (!model) continue;
       if (model.inputCostUsd !== 0 || model.outputCostUsd !== 0) continue;
-      candidates.push({ provider, model });
+      candidates.push({ provider, model, isPaid: false });
     }
     return {
       isVirtual: true,
       virtualName: modelKey,
       effectivePrivacy,
       ring,
+      allowPaid: false,
       candidates,
     };
   }
 
-  // Explicit provider/model check against strict $0 allowlist
+  // Opt-in Budgeted Paid Virtual Ring: gc-paid-budget
+  if (modelKey === "gc-paid-budget") {
+    if (!(dailyPaidCapUsd > 0)) {
+      throw new PolicyError(
+        "gc-paid-budget is locked ($0.00 strict mode). Run 'gc freerouter set-budget <usd>' (e.g. 2.00) to unlock budgeted paid OpenRouter calls.",
+        "PAID_MODEL_BLOCKED",
+        403
+      );
+    }
+    const provider = PROVIDERS.openrouter;
+    return {
+      isVirtual: true,
+      virtualName: "gc-paid-budget",
+      effectivePrivacy: requestedPrivacy,
+      ring: "paid-budget",
+      allowPaid: true,
+      candidates: PAID_OPENROUTER_MODELS.map((m) => ({
+        provider,
+        model: m,
+        isPaid: true,
+      })),
+    };
+  }
+
+  // Explicit provider/model check
   const slashIdx = modelKey.indexOf("/");
   if (slashIdx > 0) {
     const provId = modelKey.slice(0, slashIdx);
@@ -500,7 +597,34 @@ export function resolveCandidates(requestedModel, options = {}) {
           virtualName: null,
           effectivePrivacy: requestedPrivacy,
           ring: model.rings[0] || "coding",
-          candidates: [{ provider, model }],
+          allowPaid: false,
+          candidates: [{ provider, model, isPaid: false }],
+        };
+      }
+
+      // Check opt-in paid OpenRouter model when dailyPaidCapUsd > 0
+      if (provId === "openrouter" && !modId.endsWith(":free")) {
+        if (!(dailyPaidCapUsd > 0)) {
+          throw new PolicyError(
+            `Paid OpenRouter model '${modelKey}' is blocked ($0.00 strict mode). Run 'gc freerouter set-budget <usd>' to allow budgeted paid spend.`,
+            "PAID_MODEL_BLOCKED",
+            403
+          );
+        }
+        const knownPaid = PAID_OPENROUTER_MODELS.find((m) => m.id === modId) || {
+          id: modId,
+          label: `${modId} (OpenRouter Paid Budgeted)`,
+          contextWindow: 128000,
+          inputCostPer1MUsd: 2.0,
+          outputCostPer1MUsd: 8.0,
+        };
+        return {
+          isVirtual: false,
+          virtualName: null,
+          effectivePrivacy: requestedPrivacy,
+          ring: "paid-budget",
+          allowPaid: true,
+          candidates: [{ provider, model: knownPaid, isPaid: true }],
         };
       }
     }

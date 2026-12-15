@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
+import { AccountsTelemetryCache } from "./accounts.mjs";
 import {
   PROVIDERS,
   VIRTUAL_MODELS,
@@ -45,7 +46,13 @@ async function runStatus() {
   const daemon = await fetchDaemonStatus(daemonPort);
   const env = loadEnv(DEFAULT_ENV_FILE);
   const ledger = new QuotaLedger(DEFAULT_LEDGER_FILE);
-  const payload = daemon.payload || buildStatusPayload(env, ledger);
+  let payload = daemon.payload;
+  if (!payload || !payload.accounts) {
+    const accountsSnap = await new AccountsTelemetryCache().getSnapshot(env);
+    payload = payload
+      ? { ...payload, accounts: accountsSnap }
+      : buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+  }
   const output = {
     daemon: {
       running: daemon.running,
@@ -59,16 +66,21 @@ async function runStatus() {
     return;
   }
 
-  console.log("=== Gas City Free-Token Router (gc-free-router v1.0) ===");
+  const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
+  console.log("=== Gas City Free-Token & Subscriptions Cockpit (gc-free-router v1.1) ===");
   console.log(
     `Daemon:       ${
       daemon.running
-        ? `ONLINE (http://127.0.0.1:${daemon.port}/v1)`
+        ? `ONLINE (http://127.0.0.1:${daemon.port}/)`
         : `STOPPED (start with: gc freerouter serve --daemon)`
     }`
   );
   console.log(
-    `Policy:       STRICT $0.00 ONLY (paid models blocked) | UTC Day: ${output.policy.utcDate} (00:00 UTC reset in ${output.policy.nextUtcResetHuman})`
+    `Policy:       ${
+      pb.enabled
+        ? `FREE RINGS $0.00 + PAID CAP $${pb.dailyCapUsd.toFixed(2)}/day ($${pb.spentTodayUsd.toFixed(4)} spent)`
+        : `STRICT $0.00 ONLY (paid models blocked)`
+    } | UTC Day: ${output.policy.utcDate} (reset in ${output.policy.nextUtcResetHuman})`
   );
   console.log(
     `CF Neurons:   ${output.cloudflare.neuronsUsedToday} / ${output.cloudflare.neuronWatermarkCap} cap (10,000 daily free limit • resets in ${output.cloudflare.resetsInHuman})`
@@ -81,8 +93,63 @@ async function runStatus() {
     }`
   );
   console.log(
-    `Today Totals: ${output.totalsToday.requests} reqs | ${output.totalsToday.failovers} auto-failovers | ${output.totalsToday.cacheHits} cache hits | $0.000000 spend`
+    `Today Totals: ${output.totalsToday.requests} reqs | ${output.totalsToday.failovers} auto-failovers | ${output.totalsToday.cacheHits} cache hits | $${Number(output.totalsToday.costUsd || 0).toFixed(6)} paid spend`
   );
+
+  if (output.accounts) {
+    console.log("");
+    console.log("SUBSCRIPTIONS & PAID CREDITS:");
+    for (const sub of output.accounts.subscriptions || []) {
+      if (sub.provider === "antigravity" && sub.loggedIn) {
+        const parts = [];
+        for (const g of sub.groups || []) {
+          for (const b of g.buckets || []) {
+            if (b.disabled) continue;
+            parts.push(
+              `${g.name.split(" ")[0]} ${b.window}: ${b.remainingPct}% left${
+                b.resetInHuman ? ` (resets in ${b.resetInHuman})` : ""
+              }`
+            );
+          }
+        }
+        console.log(`  • Antigravity (agy):    ${parts.join(" | ")}`);
+      } else if (sub.provider === "claude") {
+        const b = sub.localBurn || {};
+        console.log(
+          `  • Claude Code:          ${
+            sub.loggedIn ? `ACTIVE (${sub.planTier || sub.subscriptionType})` : "LOGGED OUT"
+          } | 5h: ${b.turns5h || 0} turns (${(b.tokensIn5h || 0) + (b.tokensOut5h || 0)} tok) | 7d: ${b.turns7d || 0} turns`
+        );
+      } else if (sub.provider === "codex") {
+        const cb = sub.localBurn || {};
+        console.log(
+          `  • Codex (ChatGPT):      ${
+            sub.loggedIn ? `ACTIVE (${sub.authMode || "ChatGPT"})` : "LOGGED OUT"
+          } | 5h: ${cb.sessions5h || 0} sess | 7d: ${cb.sessions7d || 0} sess`
+        );
+      }
+    }
+    const or = output.accounts.openrouter;
+    if (or && or.configured) {
+      const bal = or.accountCredits
+        ? `balance=$${or.accountCredits.remainingUsd.toFixed(4)}`
+        : "key-scoped";
+      const ks = or.keyScoped
+        ? `today=$${or.keyScoped.usageDailyUsd.toFixed(4)} month=$${or.keyScoped.usageMonthlyUsd.toFixed(4)}`
+        : "";
+      console.log(`  • OpenRouter API:       CONNECTED (${bal} ${ks})`);
+    } else {
+      console.log(
+        `  • OpenRouter API:       NOT CONFIGURED (run: gc freerouter add-key openrouter)`
+      );
+    }
+    const gcl = output.accounts.gasCityLedger;
+    if (gcl && gcl.available) {
+      console.log(
+        `  • Gas City Ledger:      $${gcl.totalEstListValueUsd.toFixed(2)} list-price value covered ($${gcl.estListValueUsd24h.toFixed(2)} last 24h across ${gcl.totalInvocations} runs)`
+      );
+    }
+  }
   console.log("");
   console.log(
     "PROVIDER                 AUTH       PRIVACY       STATE           NEXT RESET         REQS   TOKENS(IN/OUT)"

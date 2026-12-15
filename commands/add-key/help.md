@@ -14,6 +14,8 @@ Providers:
   tokenrouter   TokenRouter (https://tokenrouter.com/)
   blockrun      BlockRun (https://blockrun.ai/)
   ovhcloud      OVHcloud AI Endpoints (optional; keyless "" sandbox works without a key)
+  openrouter    OpenRouter API Key — tracks usage/limits + :free & budgeted paid models (https://openrouter.ai/settings/keys)
+  openrouter-mgmt OpenRouter Management Key — unlocks account-wide /api/v1/credits remaining balance
 
 Examples:
   gc freerouter add-key cloudflare

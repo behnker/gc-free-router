@@ -5,6 +5,7 @@ import {
   PROVIDERS,
   VIRTUAL_MODELS,
   estimateCloudflareNeurons,
+  estimatePaidCostUsd,
   isProviderConfigured,
   listAllAllowlistedModels,
   resolveCandidates,
@@ -172,9 +173,16 @@ function computeProviderReset(p, pState, activeCooldownMin, cfCapReached, nowMs)
   };
 }
 
-export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
+export function buildStatusPayload(
+  env,
+  ledger,
+  nowMs = Date.now(),
+  accountsSnapshot = null
+) {
   ledger.ensureCurrentUtcDay(nowMs);
   const watermark = ledger.getNeuronWatermark(env);
+  const dailyPaidCap = ledger.getDailyPaidCapUsd(env);
+  const paidSpentToday = Number((ledger.state.paidCostUsdToday || 0).toFixed(6));
   const utcResetMs = nextUtcMidnightMs(nowMs);
   const utcResetSec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
   const cfCapReached = ledger.state.cloudflareNeuronsUsed >= watermark;
@@ -235,13 +243,20 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
   return {
     status: "ok",
     policy: {
-      zeroCostGuaranteed: true,
-      paidModelsBlocked: true,
+      zeroCostGuaranteed: dailyPaidCap === 0,
+      freeRingsZeroCostLocked: true,
+      paidModelsBlocked: dailyPaidCap === 0,
       utcDate: ledger.state.utcDate,
       nextUtcResetAtMs: utcResetMs,
       nextUtcResetAtIso: new Date(utcResetMs).toISOString(),
       nextUtcResetInSec: utcResetSec,
       nextUtcResetHuman: formatCountdown(utcResetSec),
+    },
+    paidBudget: {
+      enabled: dailyPaidCap > 0,
+      dailyCapUsd: dailyPaidCap,
+      spentTodayUsd: paidSpentToday,
+      remainingTodayUsd: Number(Math.max(0, dailyPaidCap - paidSpentToday).toFixed(6)),
     },
     cloudflare: {
       accountId: env.CLOUDFLARE_ACCOUNT_ID || "96a3412f01850608c2fdde5be3f51e61",
@@ -259,8 +274,9 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
       requests: ledger.state.totalRequestsToday,
       failovers: ledger.state.totalFailoversToday,
       cacheHits: ledger.state.totalCacheHitsToday,
-      costUsd: 0,
+      costUsd: paidSpentToday,
     },
+    accounts: accountsSnapshot,
     providers,
     recentEvents: ledger.state.recentEvents.slice(-15),
   };
@@ -281,6 +297,7 @@ export async function handleChatCompletions({
   const resolved = resolveCandidates(requestedModel, {
     privacy: headerPrivacy === "private" ? "private" : "oss",
     ring: headerRing === "patrol" || headerRing === "coding" ? headerRing : null,
+    dailyPaidCapUsd: ledger.getDailyPaidCapUsd(env),
   });
 
   const estInTokens = estimateInputTokens(body.messages);
@@ -289,7 +306,7 @@ export async function handleChatCompletions({
   const failoverTrail = [];
   let networkAttempts = 0;
 
-  for (const { provider, model } of resolved.candidates) {
+  for (const { provider, model, isPaid } of resolved.candidates) {
     const nowMs = Date.now();
     const cfg = isProviderConfigured(provider, env);
     if (!cfg.configured) {
@@ -301,6 +318,18 @@ export async function handleChatCompletions({
     if (cdSec > 0) {
       failoverTrail.push(`${provider.id}/${model.id}:skipped(cooldown-${cdSec}s)`);
       continue;
+    }
+
+    if (isPaid) {
+      const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
+      const paidCheck = ledger.canSpendPaidUsd(estPaidUsd, env, nowMs);
+      if (!paidCheck.allowed) {
+        throw new PolicyError(
+          `Daily paid USD cap reached ($${paidCheck.used.toFixed(4)} spent / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)}). Free $0 rings remain available.`,
+          "PAID_BUDGET_CAP_REACHED",
+          402
+        );
+      }
     }
 
     let estNeurons = 0;
@@ -491,6 +520,9 @@ export async function handleChatCompletions({
             provider.id === "cloudflare"
               ? estimateCloudflareNeurons(model, estInTokens, approxOutTokens)
               : 0;
+          const streamCostUsd = isPaid
+            ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
+            : 0;
           ledger.recordSuccess({
             providerId: provider.id,
             modelId: model.id,
@@ -500,6 +532,7 @@ export async function handleChatCompletions({
             tokensIn: estInTokens,
             tokensOut: approxOutTokens,
             neuronsDelta: actualNeurons,
+            costUsd: streamCostUsd,
             viaCfGateway: useGateway,
             cacheHit,
           });
@@ -510,15 +543,26 @@ export async function handleChatCompletions({
         const rawText = await upstreamResp.text();
         let tokensIn = estInTokens;
         let tokensOut = estOutTokens;
+        let reportedCostUsd = null;
         try {
           const parsed = JSON.parse(rawText);
           if (parsed && parsed.usage) {
             tokensIn = Number(parsed.usage.prompt_tokens) || tokensIn;
             tokensOut = Number(parsed.usage.completion_tokens) || tokensOut;
+            if (typeof parsed.usage.cost === "number" && parsed.usage.cost >= 0) {
+              reportedCostUsd = parsed.usage.cost;
+            }
           }
         } catch {
           // Keep estimates if non-JSON body
         }
+
+        const actualCostUsd = isPaid
+          ? reportedCostUsd !== null
+            ? reportedCostUsd
+            : estimatePaidCostUsd(model, tokensIn, tokensOut)
+          : 0;
+        commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
 
         const actualNeurons =
           provider.id === "cloudflare"
@@ -533,6 +577,7 @@ export async function handleChatCompletions({
           tokensIn,
           tokensOut,
           neuronsDelta: actualNeurons,
+          costUsd: actualCostUsd,
           viaCfGateway: useGateway,
           cacheHit,
         });

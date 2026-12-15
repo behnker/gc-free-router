@@ -73,6 +73,16 @@ case "$PROVIDER" in
     SIGNUP_URL="https://endpoints.ai.cloud.ovh.net/"
     VERIFY_URL="https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models"
     ;;
+  openrouter)
+    ENV_VAR="OPENROUTER_API_KEY"
+    SIGNUP_URL="https://openrouter.ai/settings/keys"
+    VERIFY_URL="https://openrouter.ai/api/v1/key"
+    ;;
+  openrouter-mgmt)
+    ENV_VAR="OPENROUTER_MGMT_KEY"
+    SIGNUP_URL="https://openrouter.ai/settings/management-keys"
+    VERIFY_URL="https://openrouter.ai/api/v1/credits"
+    ;;
   *)
     echo "ERROR: Unknown provider '${PROVIDER}'." >&2
     echo "Run 'gc freerouter add-key --help' for the 10 supported providers." >&2

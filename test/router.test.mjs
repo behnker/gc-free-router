@@ -80,6 +80,7 @@ test("2. Zero-key setup falls through cleanly to OVHcloud keyless anonymous sand
       OPENCODE_API_KEY: "",
       TOKENROUTER_API_KEY: "",
       BLOCKRUN_API_KEY: "",
+      OPENROUTER_API_KEY: "",
       OVHCLOUD_API_KEY: "",
       GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
     },
@@ -413,4 +414,123 @@ test("7. Quota reset parser handles Go durations, epoch timestamps, 00:00 UTC, a
   assert.equal(nextUtcMidnightMs(baseMs), Date.parse("2026-12-16T00:00:00Z"));
   // Next 00:00 America/Los_Angeles (in Dec PST = UTC-8, so 08:00 UTC next day)
   assert.equal(nextPacificMidnightMs(baseMs), Date.parse("2026-12-16T08:00:00Z"));
+});
+
+test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 when locked and 402 at budget cap", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-or-"));
+  const mockOr = http.createServer((req, res) => {
+    if (req.url === "/api/v1/credits") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: { total_credits: 10.0, total_usage: 2.35 } }));
+      return;
+    }
+    if (req.url === "/api/v1/key") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: {
+            label: "gas-city-key",
+            usage: 2.35,
+            usage_daily: 0.12,
+            usage_weekly: 0.85,
+            usage_monthly: 2.35,
+            limit: 5.0,
+            limit_remaining: 2.65,
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "paid-or-ok" } }],
+        usage: { prompt_tokens: 500, completion_tokens: 200, cost: 0.045 },
+      })
+    );
+  });
+  const orPort = await startServer(mockOr);
+
+  // 8a. Locked when GC_PAID_DAILY_CAP_USD=0
+  const { server: lockedServer } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger1.json"),
+    accountsCache: null,
+    envOverrides: {
+      OPENROUTER_API_KEY: "or-key",
+      GC_PAID_DAILY_CAP_USD: "0",
+      GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
+    },
+  });
+  const lockedPort = await startServer(lockedServer);
+
+  // 8b. Unlocked with $0.05 daily cap
+  const { server: cappedServer } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger2.json"),
+    envOverrides: {
+      OPENROUTER_API_KEY: "or-key",
+      GC_PAID_DAILY_CAP_USD: "0.05",
+      GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
+      GC_MOCK_OPENROUTER_API_BASE: `http://127.0.0.1:${orPort}/api/v1`,
+    },
+  });
+  const cappedPort = await startServer(cappedServer);
+
+  try {
+    const blockedResp = await fetch(
+      `http://127.0.0.1:${lockedPort}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gc-paid-budget",
+          messages: [{ role: "user", content: "test" }],
+        }),
+      }
+    );
+    assert.equal(blockedResp.status, 403);
+
+    // First budgeted call costs $0.045 (under $0.05 cap) -> 200 OK
+    const okResp = await fetch(
+      `http://127.0.0.1:${cappedPort}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gc-paid-budget",
+          messages: [{ role: "user", content: "test" }],
+        }),
+      }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(okResp.headers.get("x-gc-cost-usd"), "0.045000");
+
+    // Check /v1/accounts balance telemetry
+    const acctResp = await fetch(`http://127.0.0.1:${cappedPort}/v1/accounts`);
+    const acctJson = await acctResp.json();
+    assert.equal(acctJson.openrouter.accountCredits.remainingUsd, 7.65);
+    assert.equal(acctJson.openrouter.keyScoped.usageDailyUsd, 0.12);
+
+    // Second budgeted call with large max_tokens would exceed remaining $0.005 -> 402 PAID_BUDGET_CAP_REACHED!
+    const capHitResp = await fetch(
+      `http://127.0.0.1:${cappedPort}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "openrouter/anthropic/claude-sonnet-4",
+          max_tokens: 2000,
+          messages: [{ role: "user", content: "large request" }],
+        }),
+      }
+    );
+    assert.equal(capHitResp.status, 402);
+    const capErr = await capHitResp.json();
+    assert.equal(capErr.error.code, "PAID_BUDGET_CAP_REACHED");
+  } finally {
+    await stopServer(lockedServer);
+    await stopServer(cappedServer);
+    await stopServer(mockOr);
+  }
 });

@@ -138,6 +138,7 @@ export class QuotaLedger {
       totalFailoversToday: 0,
       totalCacheHitsToday: 0,
       guaranteedCostUsdToday: 0,
+      paidCostUsdToday: 0,
       cloudflareNeuronsUsed: 0,
       providers,
       modelCooldowns: {},
@@ -200,6 +201,27 @@ export class QuotaLedger {
       return raw;
     }
     return DEFAULT_CF_NEURON_WATERMARK;
+  }
+
+  getDailyPaidCapUsd(env = {}) {
+    const raw = Number(env.GC_PAID_DAILY_CAP_USD);
+    if (Number.isFinite(raw) && raw > 0) {
+      return Number(raw.toFixed(4));
+    }
+    return 0;
+  }
+
+  canSpendPaidUsd(estimatedCostUsd, env = {}, nowMs = Date.now()) {
+    this.ensureCurrentUtcDay(nowMs);
+    const cap = this.getDailyPaidCapUsd(env);
+    const used = Number((this.state.paidCostUsdToday || 0).toFixed(6));
+    const projected = Number((used + Math.max(0, estimatedCostUsd || 0)).toFixed(6));
+    return {
+      allowed: cap > 0 && projected <= cap,
+      used,
+      projected,
+      cap,
+    };
   }
 
   canSpendCloudflareNeurons(estimatedNeurons, env = {}, nowMs = Date.now()) {
@@ -299,6 +321,7 @@ export class QuotaLedger {
     tokensIn,
     tokensOut,
     neuronsDelta = 0,
+    costUsd = 0,
     viaCfGateway = false,
     cacheHit = false,
     nowMs = Date.now(),
@@ -310,6 +333,11 @@ export class QuotaLedger {
     }
     if (cacheHit) {
       this.state.totalCacheHitsToday += 1;
+    }
+    if (costUsd > 0) {
+      this.state.paidCostUsdToday = Number(
+        ((this.state.paidCostUsdToday || 0) + costUsd).toFixed(6)
+      );
     }
     if (providerId === "cloudflare" && !cacheHit && neuronsDelta > 0) {
       this.state.cloudflareNeuronsUsed = Number(
@@ -337,7 +365,7 @@ export class QuotaLedger {
       neuronsDelta: providerId === "cloudflare" ? neuronsDelta : 0,
       viaCfGateway,
       cacheHit,
-      costUsd: 0,
+      costUsd: Number((costUsd || 0).toFixed(6)),
     });
     if (this.state.recentEvents.length > 40) {
       this.state.recentEvents = this.state.recentEvents.slice(-40);

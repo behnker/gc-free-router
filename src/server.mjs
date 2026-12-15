@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/server.mjs — Local Zero-Dependency OpenAI-Compatible HTTP Server (default 127.0.0.1:4010)
 import http from "node:http";
+import { AccountsTelemetryCache } from "./accounts.mjs";
 import { renderDashboardHtml } from "./dashboard.mjs";
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
@@ -17,6 +18,10 @@ export function createRouterServer(options = {}) {
   const envOverrides = options.envOverrides || {};
   const timeoutMs = options.timeoutMs || 30000;
   const ledger = options.ledger || new QuotaLedger(ledgerFilePath);
+  const accountsCache =
+    options.accountsCache !== undefined
+      ? options.accountsCache
+      : new AccountsTelemetryCache(options.accountsTtlMs || 45000);
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -49,7 +54,7 @@ export function createRouterServer(options = {}) {
         return;
       }
 
-      if (req.method === "GET" && pathname === "/v1") {
+      if (req.method === "GET" && pathname === "/health") {
         const payload = buildStatusPayload(env, ledger);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
@@ -58,9 +63,21 @@ export function createRouterServer(options = {}) {
 
       if (
         req.method === "GET" &&
-        (pathname === "/health" || pathname === "/v1/status" || pathname === "/status")
+        (pathname === "/v1" ||
+          pathname === "/v1/status" ||
+          pathname === "/status" ||
+          pathname === "/v1/accounts")
       ) {
-        const payload = buildStatusPayload(env, ledger);
+        const forceRefresh = url.searchParams.get("refresh") === "1";
+        const accountsSnap = accountsCache
+          ? await accountsCache.getSnapshot(env, forceRefresh)
+          : null;
+        if (pathname === "/v1/accounts") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(accountsSnap, null, 2));
+          return;
+        }
+        const payload = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
         return;
