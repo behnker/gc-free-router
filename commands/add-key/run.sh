@@ -154,6 +154,11 @@ case "$PROVIDER" in
     SIGNUP_URL="https://openrouter.ai/settings/management-keys"
     VERIFY_URL="https://openrouter.ai/api/v1/credits"
     ;;
+  elevenlabs|11labs)
+    ENV_VAR="ELEVENLABS_API_KEY"
+    SIGNUP_URL="https://elevenlabs.io/app/settings/api-keys"
+    VERIFY_URL="https://api.elevenlabs.io/v1/user"
+    ;;
   *)
     echo "ERROR: Unknown provider '${PROVIDER}'." >&2
     echo "Run 'gc freerouter add-key --help' for supported providers." >&2
@@ -184,9 +189,15 @@ if [ "$ENV_VAR" = "GEMINI_API_KEY" ]; then
 fi
 
 if [ -n "$VERIFY_URL" ] && [ -n "$CLEAN_KEY" ]; then
-  HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 \
-    -H "Authorization: Bearer ${CLEAN_KEY}" \
-    "$VERIFY_URL" || echo "000")"
+  if [ "$ENV_VAR" = "ELEVENLABS_API_KEY" ]; then
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 \
+      -H "xi-api-key: ${CLEAN_KEY}" \
+      "$VERIFY_URL" || echo "000")"
+  else
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 \
+      -H "Authorization: Bearer ${CLEAN_KEY}" \
+      "$VERIFY_URL" || echo "000")"
+  fi
   if [ "$HTTP_CODE" = "200" ]; then
     echo "PASS: Verified ${ENV_VAR} against ${VERIFY_URL} (HTTP 200)."
   else
