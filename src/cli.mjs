@@ -552,7 +552,21 @@ async function runAddModel() {
     return [];
   };
 
-  const arg0 = (rest[0] || "").trim();
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    if (tok === "--city" || tok === "--rig" || tok === "--ring" || tok === "--port") {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--city=") || tok.startsWith("--rig=") || tok.startsWith("--ring=") || tok.startsWith("--port=")) {
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    positional.push(tok);
+  }
+
+  const arg0 = (positional[0] || "").trim();
   if (!arg0 || arg0 === "list") {
     const custom = readCustom();
     if (wantJson) {
@@ -582,8 +596,8 @@ async function runAddModel() {
     process.exit(2);
   }
 
-  let rawModel = (rest[1] || "").trim();
-  if (!rawModel || rawModel.startsWith("-")) {
+  let rawModel = (positional[1] || "").trim();
+  if (!rawModel) {
     console.error("Usage: freerouter add-model <provider> <model-id-or-url> [--ring coding|patrol] [--critical]");
     process.exit(2);
   }
