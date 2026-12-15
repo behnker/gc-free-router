@@ -98,7 +98,10 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
       rings: m.rings,
       cooldownSec: ledger.getCooldownRemainingSec(p.id, m.id, nowMs),
     }));
-    const activeCooldownMax = Math.max(0, ...modelStatuses.map((m) => m.cooldownSec));
+    const activeCooldownMin =
+      modelStatuses.length > 0
+        ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
+        : 0;
     return {
       id: p.id,
       name: p.name,
@@ -116,7 +119,7 @@ export function buildStatusPayload(env, ledger, nowMs = Date.now()) {
       tokensOutToday: pState.tokensOutToday || 0,
       rateLimitsToday: pState.rateLimitsToday || 0,
       cacheHitsToday: pState.cacheHitsToday || 0,
-      cooldownRemainingSec: activeCooldownMax,
+      cooldownRemainingSec: activeCooldownMin,
       lastCooldownReason: pState.lastCooldownReason || null,
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
