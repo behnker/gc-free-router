@@ -1,11 +1,11 @@
-// src/dashboard.mjs — Gas City Steampunk-Glassmorphic + Burnished-Gold Live Cockpit for gc-free-router v2.1.0
+// src/dashboard.mjs — Gas City Steampunk-Glassmorphic Calm + Operator Cockpit for gc-free-router v2.2.0
 export function renderDashboardHtml() {
   return `<!doctype html>
 <html lang="en" data-theme="night">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>gc-free-router v2.1.0 • Gas City Model, Spend &amp; Policy Cockpit</title>
+  <title>gc-free-router v2.2.0 • Calm Cockpit, Activity Packs, Model Encyclopedia &amp; Dream Teams</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Saira:wght@500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -475,46 +475,92 @@ export function renderDashboardHtml() {
     .reset-sub { font-size: 0.74rem; color: var(--gc-text-muted); }
     a { color: var(--gc-sky); text-decoration: none; }
     a:hover { text-decoration: underline; }
-  </style>
+  
+    /* v2.2.0 — Calm Simple View vs Operator Telemetry View, 6 Tabs, Activity Packs, Encyclopedia, Dream Team & Standalone */
+    .version-pill { font-family: var(--gc-font-mono); font-size: 0.72rem; color: var(--gc-gold-300); border: 1px solid rgba(215,179,93,0.45); background: rgba(215,179,93,0.12); padding: 3px 10px; border-radius: 999px; letter-spacing: 0.08em; }
+    .seg-switch { display: inline-flex; border: 1px solid var(--gc-panel-border); border-radius: 10px; overflow: hidden; background: var(--gc-input-bg); }
+    .seg-switch button { border: none; background: transparent; color: var(--gc-text-muted); font: 600 0.8rem var(--gc-font-sans); padding: 8px 14px; cursor: pointer; transition: background .15s ease, color .15s ease; }
+    .seg-switch button.active { background: var(--gc-gradient-gold); color: #141007; }
+    .tabs-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+    .tab-btn { font: 600 0.83rem var(--gc-font-display); letter-spacing: 0.02em; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--gc-panel-border-subtle); background: rgba(10,18,32,0.52); color: var(--gc-text-secondary); cursor: pointer; transition: all .15s ease; }
+    html[data-theme="daylight"] .tab-btn { background: rgba(252,248,239,0.72); }
+    .tab-btn:hover { color: var(--gc-gold-300); border-color: rgba(215,179,93,0.45); }
+    .tab-btn.active { color: var(--gc-gold-300); border-color: var(--gc-gold-400); background: rgba(215,179,93,0.14); box-shadow: 0 -2px 0 var(--gc-gold-400) inset; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    body.calm-view .operator-only { display: none !important; }
+    .hero-spend { padding: 22px 26px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; }
+    .hero-spend .hero-val { font-family: var(--gc-font-display); font-size: 2.7rem; font-weight: 700; color: var(--gc-emerald); font-variant-numeric: tabular-nums; line-height: 1.05; }
+    .ready-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+    .ready-chip { font: 600 0.73rem var(--gc-font-mono); padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(109,181,138,0.45); background: rgba(109,181,138,0.13); color: var(--gc-emerald); }
+    .ready-chip.off { border-color: var(--gc-panel-border); background: rgba(206,215,226,0.06); color: var(--gc-text-muted); }
+    .pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+    .pack-card { padding: 18px 20px; }
+    .pack-stack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 12px 0; }
+    .stack-box { background: var(--gc-subbox-bg); border: 1px solid var(--gc-panel-border-subtle); border-radius: 10px; padding: 10px 12px; font-size: 0.8rem; }
+    .stack-box .stack-title { font-family: var(--gc-font-display); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--gc-gold-300); margin-bottom: 6px; }
+    .model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+    .model-card { padding: 16px 18px; }
+    .filter-pill { font: 600 0.75rem var(--gc-font-sans); padding: 6px 13px; border-radius: 999px; border: 1px solid var(--gc-panel-border); background: var(--gc-input-bg); color: var(--gc-text-secondary); cursor: pointer; }
+    .filter-pill.active { background: var(--gc-gradient-gold); color: #141007; border-color: #f2d995; }
+    .dream-slot { padding: 11px 13px; border: 1px dashed var(--gc-panel-border); border-radius: 10px; background: var(--gc-subbox-bg); margin-bottom: 9px; }
+    .dream-slot label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--gc-gold-300); display: block; margin-bottom: 5px; font-weight: 600; }
+    .dream-slot select, .dream-slot input { width: 100%; }
+    .svg-card-preview { border-radius: 14px; overflow: hidden; border: 1px solid var(--gc-gold-400); background: #050912; box-shadow: 0 18px 42px rgba(0,0,0,0.45); }
+    .svg-card-preview img { width: 100%; height: auto; display: block; }
+    .standalone-card { padding: 18px 20px; }
+    .standalone-card pre { background: var(--gc-code-bg); border: 1px solid var(--gc-panel-border-subtle); border-radius: 8px; padding: 11px 13px; overflow-x: auto; font-family: var(--gc-font-mono); font-size: 0.76rem; color: var(--gc-text-primary); margin: 10px 0; }
+</style>
 </head>
-<body>
+<body class="calm-view">
   <div class="wrap">
     <header class="glass-panel cockpit-header">
       <div>
-        <div class="brand-eyebrow">Gas City Token Foundry &amp; Quality-Gate Router</div>
+        <div class="brand-eyebrow">Gas City &amp; Universal Standalone AI Dispatch Cockpit</div>
         <h1>
-          gc-free-router v2.1.0
-          <span class="badge" id="policy-badge">ONLINE • FREE RINGS $0.00 LOCKED</span>
+          gc-free-router v2.2.0 <span class="version-pill">CALM + OPERATOR UX</span>
+          <span class="badge" id="policy-badge">ONLINE • STRICT $0.00 ONLY</span>
         </h1>
         <div class="card-sub">
-          Steampunk-Glassmorphic Cockpit •
+          Calm Simple View by default • Switch to Operator Telemetry anytime •
           <button type="button" class="jargon-term" onclick="showJargon('Waterfall', this)">11-Provider Waterfall</button> •
-          <button type="button" class="jargon-term" onclick="showJargon('Critical τ=0', this)">CC-TS Quality Gates (Critical τ=0)</button> •
-          <button type="button" class="jargon-term" onclick="showJargon('Zero-Train', this)">Zero-Train Privacy Seals</button>
+          <button type="button" class="jargon-term" onclick="showJargon('Critical τ=0', this)">Quality Gate (Critical τ=0)</button> •
+          <button type="button" class="jargon-term" onclick="showJargon('Zero-Train', this)">Zero-Train Privacy</button>
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <div id="utc-pill" class="badge info">Loading...</div>
-        <button class="btn" id="theme-toggle-btn" onclick="toggleGcTheme()" title="Switch between Steampunk Night and Daylight Paper">Daylight Paper</button>
-        <button class="btn" id="sync-models-btn" onclick="syncUpstreamModels()">Sync Provider Models</button>
-        <button class="btn primary" id="refresh-btn" onclick="refresh(true)">Refresh Quotas</button>
+        <div class="seg-switch" role="group" aria-label="Experience Density">
+          <button id="view-calm-btn" class="active" type="button" onclick="setViewMode('calm')">Calm Simple View</button>
+          <button id="view-operator-btn" type="button" onclick="setViewMode('operator')">Operator Telemetry</button>
+        </div>
+        <button class="btn" id="theme-toggle-btn" type="button" onclick="toggleGcTheme()">Daylight Paper</button>
+        <button class="btn operator-only" id="sync-models-btn" type="button" onclick="syncUpstreamModels()">Sync Models</button>
+        <button class="btn primary" id="refresh-btn" type="button" onclick="refresh(true)">Refresh Quotas</button>
       </div>
     </header>
 
-    <!-- Plain-English Clickable Jargon Field Guide -->
+    <nav class="tabs-nav" role="tablist" aria-label="FreeRouter Sections">
+      <button class="tab-btn active" id="tab-btn-overview" type="button" onclick="switchTab('overview')">1. Calm Overview</button>
+      <button class="tab-btn" id="tab-btn-packs" type="button" onclick="switchTab('packs')">2. Activity Packs (7)</button>
+      <button class="tab-btn" id="tab-btn-encyclopedia" type="button" onclick="switchTab('encyclopedia')">3. Model Encyclopedia &amp; Benchmark</button>
+      <button class="tab-btn" id="tab-btn-dreamteam" type="button" onclick="switchTab('dreamteam')">4. Viral Dream Team &amp; Share</button>
+      <button class="tab-btn" id="tab-btn-standalone" type="button" onclick="switchTab('standalone')">5. Use Outside Gas City</button>
+      <button class="tab-btn" id="tab-btn-live" type="button" onclick="switchTab('live')">6. Live In-Flight &amp; Audit</button>
+    </nav>
+
     <div class="glass-panel glossary-bar" role="region" aria-label="Plain-English Jargon Guide">
       <span class="reset-sub" style="font-weight:600;color:var(--gc-text-secondary);">Plain-English Guide (click any term):</span>
       <div style="display:flex;flex-wrap:wrap;gap:6px;">
-        <button type="button" class="jargon-chip" data-jargon="Zero-Train" onclick="showJargon('Zero-Train', this)">Zero-Train ?</button>
-        <button type="button" class="jargon-chip" data-jargon="Neurons" onclick="showJargon('Neurons', this)">Neurons ?</button>
-        <button type="button" class="jargon-chip" data-jargon="Critical τ=0" onclick="showJargon('Critical τ=0', this)">Critical τ=0 ?</button>
-        <button type="button" class="jargon-chip" data-jargon="5h Window" onclick="showJargon('5h Window', this)">5h Window ?</button>
-        <button type="button" class="jargon-chip" data-jargon="Waterfall" onclick="showJargon('Waterfall', this)">Waterfall ?</button>
-        <button type="button" class="jargon-chip" data-jargon="Project Policy" onclick="showJargon('Project Policy', this)">Project Policy ?</button>
+        <button type="button" class="jargon-chip" onclick="showJargon('Zero-Train', this)">Zero-Train ?</button>
+        <button type="button" class="jargon-chip" onclick="showJargon('Neurons', this)">Neurons ?</button>
+        <button type="button" class="jargon-chip" onclick="showJargon('Critical τ=0', this)">Critical τ=0 ?</button>
+        <button type="button" class="jargon-chip" onclick="showJargon('5h Window', this)">5h Window ?</button>
+        <button type="button" class="jargon-chip" onclick="showJargon('Waterfall', this)">Waterfall ?</button>
+        <button type="button" class="jargon-chip" onclick="showJargon('Project Policy', this)">Project Policy ?</button>
       </div>
     </div>
 
-    <!-- Frosted Jargon Popover Banner -->
     <div class="glass-panel jargon-popover" id="jargon-popover" role="status" aria-live="polite">
       <div class="row-between">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -527,201 +573,297 @@ export function renderDashboardHtml() {
       <div id="jargon-popover-tip" class="reset-sub" style="margin-top:5px;"></div>
     </div>
 
-    <!-- Live In-Flight Active Calls Bar -->
-    <div class="glass-panel inflight-bar" id="inflight-panel">
-      <div class="row-between">
+    <!-- TAB 1: CALM OVERVIEW -->
+    <section class="tab-panel active" id="tab-overview">
+      <div class="glass-panel hero-spend">
         <div>
-          <span class="dot" id="inflight-dot"></span>
-          <strong id="inflight-title">Live In-Flight Model Calls: 0 active</strong>
+          <div class="card-label">Today's Paid API Spend Guarantee</div>
+          <div class="hero-val" id="paid-spend-val">$0.0000</div>
+          <div class="bar" style="max-width:260px;"><div class="bar-fill" id="paid-bar"></div></div>
+          <div class="card-sub" id="paid-spend-sub">All paid API models blocked pre-flight (HTTP 403)</div>
         </div>
-        <span class="reset-sub" id="discovery-sub">Auto-tagged by Project (Rig), Job (Bead ID), Quality Gate &amp; Plain-English Rationale</span>
+        <div style="flex:1;min-width:280px;">
+          <div class="card-label">Provider Health At-A-Glance</div>
+          <div class="ready-chips" id="ready-chips"></div>
+          <div class="card-sub" id="req-summary-inline" style="margin-top:8px;"></div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <button class="btn primary" type="button" onclick="switchTab('packs')">Pick an Activity Pack →</button>
+          <button class="btn" type="button" onclick="switchTab('dreamteam')">Build &amp; Share Dream Team →</button>
+        </div>
       </div>
-      <div id="inflight-list"></div>
-    </div>
 
-    <!-- Top KPI Row -->
-    <div class="grid">
-      <div class="glass-panel card">
-        <div class="card-label">Router Paid API Spend Today</div>
-        <div class="card-val" id="paid-spend-val" style="color: var(--gc-emerald)">$0.0000</div>
-        <div class="bar"><div class="bar-fill" id="paid-bar"></div></div>
-        <div class="card-sub" id="paid-spend-sub">$0.00 strict mode (paid models locked)</div>
+      <div class="grid">
+        <div class="glass-panel card">
+          <div class="card-label">Cloudflare Free <button type="button" class="jargon-term" onclick="showJargon('Neurons', this)">Neurons</button></div>
+          <div class="card-val" id="cf-neurons">0 / 9,500</div>
+          <div class="bar"><div class="bar-fill" id="cf-bar"></div></div>
+          <div class="card-sub" id="cf-reset-sub">Resets at 00:00 UTC</div>
+        </div>
+        <div class="glass-panel card">
+          <div class="card-label">Cloudflare AI Gateway Cache</div>
+          <div class="card-val" id="cf-gw">Checking...</div>
+          <div class="card-sub" id="cf-gw-sub">1h edge prompt cache + unified analytics</div>
+        </div>
+        <div class="glass-panel card">
+          <div class="card-label">Subscription List-Value Covered</div>
+          <div class="card-val" id="gc-ledger-val" style="color: var(--gc-sky)">$0.00</div>
+          <div class="card-sub" id="gc-ledger-sub">From .gc/usage.jsonl list-price equivalent</div>
+        </div>
       </div>
-      <div class="glass-panel card">
-        <div class="card-label">Cloudflare Free <button type="button" class="jargon-term" onclick="showJargon('Neurons', this)">Neurons</button> (UTC Day)</div>
-        <div class="card-val" id="cf-neurons">0 / 9,500</div>
-        <div class="bar"><div class="bar-fill" id="cf-bar"></div></div>
-        <div class="card-sub" id="cf-reset-sub">Resets at 00:00 UTC</div>
-      </div>
-      <div class="glass-panel card">
-        <div class="card-label">Cloudflare AI Gateway</div>
-        <div class="card-val" id="cf-gw">Checking...</div>
-        <div class="card-sub" id="cf-gw-sub">1h edge prompt cache + unified analytics</div>
-      </div>
-      <div class="glass-panel card">
-        <div class="card-label">Gas City Subscription Value Covered</div>
-        <div class="card-val" id="gc-ledger-val" style="color: var(--gc-sky)">$0.00</div>
-        <div class="card-sub" id="gc-ledger-sub">From .gc/usage.jsonl list-price equivalent</div>
-      </div>
-    </div>
 
-    <!-- Subscriptions & OpenRouter Cockpit -->
-    <div class="grid-3">
-      <div class="glass-panel card">
-        <h2>
-          <span>Gemini / Antigravity (<button type="button" class="jargon-term" onclick="showJargon('5h Window', this)">5h Window</button>)</span>
-          <span class="badge info" id="agy-badge">agy</span>
-        </h2>
-        <div id="agy-body" class="card-sub">Polling <code>agy usage --json</code>...</div>
+      <div class="grid-3">
+        <div class="glass-panel card">
+          <h2><span>Gemini / Antigravity (<button type="button" class="jargon-term" onclick="showJargon('5h Window', this)">5h Window</button>)</span><span class="badge info" id="agy-badge">agy</span></h2>
+          <div id="agy-body" class="card-sub">Polling <code>agy usage --json</code>...</div>
+        </div>
+        <div class="glass-panel card">
+          <h2><span>Claude &amp; ChatGPT Subscriptions</span><span class="badge slate">CLI Plans</span></h2>
+          <div id="cli-subs-body" class="card-sub">Polling <code>claude</code> &amp; <code>codex</code>...</div>
+        </div>
+        <div class="glass-panel card">
+          <h2><span>OpenRouter &amp; Paid Token Credits</span><span class="badge warn" id="or-badge">Checking</span></h2>
+          <div id="or-body" class="card-sub">Checking OpenRouter key &amp; credit balance...</div>
+        </div>
       </div>
-      <div class="glass-panel card">
-        <h2><span>Claude &amp; ChatGPT Subscriptions</span><span class="badge slate">CLI Plans</span></h2>
-        <div id="cli-subs-body" class="card-sub">Polling <code>claude</code> &amp; <code>codex</code>...</div>
-      </div>
-      <div class="glass-panel card">
-        <h2><span>OpenRouter &amp; Paid Token Credits</span><span class="badge warn" id="or-badge">Checking</span></h2>
-        <div id="or-body" class="card-sub">Checking OpenRouter key &amp; credit balance...</div>
-      </div>
-    </div>
 
-    <!-- Role & Task Recommender (with CC-TS Tolerance + Formula Metadata) + Per-Project Policy Manager -->
-    <div class="grid-2">
-      <div class="glass-panel card">
-        <h2>
-          <span>Role, Task &amp; <button type="button" class="jargon-term" onclick="showJargon('Critical τ=0', this)">Quality Gate</button> Recommender</span>
-          <span class="badge info">CC-TS + provider-forge</span>
-        </h2>
+      <div class="glass-panel card operator-only" style="margin-top:14px;">
+        <h2><span>Full 11-Provider Free-Token Waterfall Telemetry</span><span class="badge slate">Operator View</span></h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Provider</th><th>Active / Ring Model(s)</th><th>Trains on Data?</th><th>State</th><th>Next Quota Reset</th><th>Reqs</th><th>Tokens (In/Out)</th></tr></thead>
+            <tbody id="providers-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: ACTIVITY PACKS -->
+    <section class="tab-panel" id="tab-packs">
+      <div class="glass-panel card" style="margin-bottom:14px;">
+        <h2><span>7 Templated Activity Packs — Curated Specialist Model Stacks</span><span class="badge info">$0 Free • Paid API • Subscription</span></h2>
+        <div class="card-sub">Stop guessing which single model fits every job. Select a curated Activity Pack for Research, Coding, UI &amp; UX, Frontend, Backend, Video, or Illustration — with side-by-side $0 Free, Paid API, and Subscription stacks.</div>
+      </div>
+      <div class="pack-grid" id="packs-wrap"><div class="glass-panel card">Loading 7 Activity Packs...</div></div>
+    </section>
+
+    <!-- TAB 3: MODEL ENCYCLOPEDIA & BENCHMARK -->
+    <section class="tab-panel" id="tab-encyclopedia">
+      <div class="glass-panel card" style="margin-bottom:14px;">
+        <h2><span>Head-to-Head Model Selector Benchmark (6 Workloads • 120 Simulated Requests)</span><span class="badge critical">Verified v2.2</span></h2>
+        <div class="card-sub" style="margin-bottom:10px;">Benchmarked deterministically across Mayor Critical ADRs, Proprietary Zero-Train Refactors, 3-Polecat 429 Burst Storms, 1M-Token Repo Synthesis, Witness Patrols, and 9,500-Neuron Cap Protection.</div>
+        <div id="benchmark-wrap" style="overflow-x:auto;">Running head-to-head selector benchmark...</div>
+      </div>
+
+      <div class="glass-panel card" style="margin-bottom:14px;">
+        <h2><span>Model Capability &amp; Unsuitability Encyclopedia</span><span class="badge info" id="enc-count-badge">All Models</span></h2>
         <div class="controls">
-          <select class="inp" id="rec-role" onchange="loadRecommendation()">
-            <option value="polecat">Role: Polecat (Feature/Bug Worker)</option>
-            <option value="mayor">Role: Mayor (Global Coordinator)</option>
-            <option value="refinery">Role: Refinery (PR Review &amp; Merge)</option>
-            <option value="witness">Role: Witness (Rig Health Patrol)</option>
-            <option value="deacon">Role: Deacon (Town Watchdog)</option>
-            <option value="dog">Role: Dog (Utility/Cleanup Runner)</option>
-          </select>
-          <select class="inp" id="rec-task" onchange="loadRecommendation()">
-            <option value="">Task: Role Default</option>
-            <option value="feature-coding">Task: Feature Coding</option>
-            <option value="deep-architecture">Task: Deep Architecture</option>
-            <option value="code-review">Task: Code Review &amp; Security</option>
-            <option value="long-context-research">Task: Long-Context Repo Scan</option>
-            <option value="fast-patrol">Task: Fast Patrol / Triage</option>
-          </select>
-          <select class="inp" id="rec-tolerance" onchange="loadRecommendation()">
-            <option value="moderate">Gate: Moderate (τ &lt; 0.05 • Default)</option>
-            <option value="critical">Gate: Critical (τ = 0 • Never Downgrade)</option>
-            <option value="strict">Gate: Strict (τ &lt; 0.02 • ≥30B/70B+)</option>
-            <option value="lenient">Gate: Lenient (τ &lt; 0.10 • Fast Patrols)</option>
-          </select>
-          <label style="font-size:0.79rem;color:var(--gc-text-muted);display:flex;align-items:center;gap:5px;">
-            <input type="checkbox" id="rec-notrain" onchange="loadRecommendation()" />
-            Zero-Train Only
-          </label>
+          <input class="inp" id="encyclopedia-search" placeholder="Search model, capability, role, or unsuitability..." oninput="renderEncyclopedia()" style="min-width:240px;flex:1;" />
+          <div style="display:flex;flex-wrap:wrap;gap:6px;" id="encyclopedia-pills">
+            <button class="filter-pill active" type="button" data-filter="all" onclick="setEncyclopediaFilter('all')">All Tiers</button>
+            <button class="filter-pill" type="button" data-filter="free" onclick="setEncyclopediaFilter('free')">$0 Free Pool</button>
+            <button class="filter-pill" type="button" data-filter="zero-train" onclick="setEncyclopediaFilter('zero-train')">Zero-Train Only</button>
+            <button class="filter-pill" type="button" data-filter="critical" onclick="setEncyclopediaFilter('critical')">Critical τ=0 Frontier</button>
+            <button class="filter-pill" type="button" data-filter="subscription" onclick="setEncyclopediaFilter('subscription')">Subscriptions</button>
+            <button class="filter-pill" type="button" data-filter="paid-api" onclick="setEncyclopediaFilter('paid-api')">Paid API</button>
+          </div>
         </div>
-        <div id="rec-output" class="card-sub">Computing live suitability scores &amp; formula bead metadata...</div>
+      </div>
+      <div class="model-grid" id="encyclopedia-wrap"></div>
+    </section>
+
+    <!-- TAB 4: VIRAL DREAM TEAM & SHARE -->
+    <section class="tab-panel" id="tab-dreamteam">
+      <div class="grid-2">
+        <div class="glass-panel card">
+          <h2><span>Build &amp; Share Your LLM Dream Team</span><span class="badge critical">Zero-Secret Sanitized</span></h2>
+          <div class="card-sub" style="margin-bottom:10px;">Assemble your 5-role AI roster, preview a 1200×630 Steampunk-Glassmorphic trading card, and share a URL or social card — API keys are never included.</div>
+          <div class="controls">
+            <button class="btn" type="button" onclick="loadDreamPreset('zero-dollar-steampunk')">Preset: $0 Steampunk Town</button>
+            <button class="btn" type="button" onclick="loadDreamPreset('hybrid-zero-train-architect')">Preset: 100% Zero-Train</button>
+            <button class="btn" type="button" onclick="loadDreamPreset('creative-video-studio')">Preset: Video &amp; Design Studio</button>
+          </div>
+          <div class="dream-slot"><label>Team Name &amp; Handle</label>
+            <div style="display:flex;gap:8px;">
+              <input class="inp" id="dream-name" value="Zero-Dollar Steampunk Town" oninput="refreshDreamTeam()" />
+              <input class="inp" id="dream-handle" value="@SteampunkZero" oninput="refreshDreamTeam()" style="max-width:170px;" />
+            </div>
+          </div>
+          <div class="dream-slot"><label>1. Architect (Strategy &amp; ADRs)</label><input class="inp" id="dream-architect" value="Gemini 4 Carbon (agy)" oninput="refreshDreamTeam()" /></div>
+          <div class="dream-slot"><label>2. Sprinter (Fast Multi-File Coding)</label><input class="inp" id="dream-sprinter" value="thinkingmachines/inkling-2-mini ($0 NIM)" oninput="refreshDreamTeam()" /></div>
+          <div class="dream-slot"><label>3. Heavy Lifter (Refinery &amp; Critical τ=0)</label><input class="inp" id="dream-heavy" value="nvidia/nemotron-3-ultra-550b-a55b ($0 NIM)" oninput="refreshDreamTeam()" /></div>
+          <div class="dream-slot"><label>4. High-RPM Scout (Patrol &amp; Triage)</label><input class="inp" id="dream-scout" value="openai/gpt-oss-20b ($0 Groq + CF Cache)" oninput="refreshDreamTeam()" /></div>
+          <div class="dream-slot"><label>5. Creative &amp; 1M Researcher (Video &amp; Docs)</label><input class="inp" id="dream-creative" value="gemini-3.5-flash (1M Context $0)" oninput="refreshDreamTeam()" /></div>
+          <div class="controls" style="margin-top:12px;">
+            <button class="btn primary" type="button" onclick="downloadDreamSvg()">Download 1200×630 SVG Card</button>
+            <button class="btn" type="button" onclick="copyDreamUrl(this)">Copy Share URL</button>
+            <button class="btn" type="button" onclick="copyDreamSocial(this)">Copy X / LinkedIn / Discord Post</button>
+          </div>
+        </div>
+        <div class="glass-panel card">
+          <h2><span>Steampunk-Glassmorphic Trading Card Preview</span><span class="badge info">1200 × 630 SVG</span></h2>
+          <div class="svg-card-preview" id="dream-svg-box"><img id="dream-svg-img" src="/v1/dream-team/card.svg" alt="LLM Dream Team SVG Trading Card" /></div>
+          <div class="sub-box" style="margin-top:12px;">
+            <div class="card-label">Shareable Post Preview</div>
+            <pre id="dream-post-preview" style="white-space:pre-wrap;font-family:var(--gc-font-mono);font-size:0.76rem;margin:6px 0 0;color:var(--gc-text-primary);"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: STANDALONE UNIVERSAL PROXY -->
+    <section class="tab-panel" id="tab-standalone">
+      <div class="glass-panel card" style="margin-bottom:14px;">
+        <h2><span>Works Outside Gas City — Zero-Dependency Universal OpenAI Proxy</span><span class="badge">Node &ge; 20 • 0 npm deps</span></h2>
+        <div class="card-sub">FreeRouter works standalone with <strong>any OpenAI-compatible IDE, CLI, or SDK</strong> — no Gas City installation required. Every client gets the 11-provider $0 waterfall, Critical τ=0 gate, Zero-Train privacy shield, and live :4010 audit ledger.</div>
+      </div>
+      <div class="grid-2">
+        <div class="glass-panel standalone-card">
+          <h3>Cursor &amp; Continue.dev</h3>
+          <pre id="snip-cursor">OPENAI_BASE_URL=http://127.0.0.1:4010/v1
+OPENAI_API_KEY=gcctx|project=my-app|tolerance=moderate
+Model: gc-free-private  (or gc-free-coding / gc-critical)</pre>
+          <button class="btn" type="button" onclick="copyTextEl('snip-cursor', this)">Copy Cursor / Continue Config</button>
+        </div>
+        <div class="glass-panel standalone-card">
+          <h3>Aider, OpenCode &amp; CLI Agents</h3>
+          <pre id="snip-aider">export OPENAI_API_BASE="http://127.0.0.1:4010/v1"
+export OPENAI_API_KEY="gcctx|project=my-app|tolerance=critical"
+aider --model openai/gc-critical</pre>
+          <button class="btn" type="button" onclick="copyTextEl('snip-aider', this)">Copy Aider / CLI Snippet</button>
+        </div>
+        <div class="glass-panel standalone-card">
+          <h3>Python (openai / LangChain / CrewAI)</h3>
+          <pre id="snip-py">from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:4010/v1",
+                api_key="gcctx|project=my-app|tolerance=strict")
+res = client.chat.completions.create(
+    model="gc-free-private",
+    messages=[{"role": "user", "content": "Review auth.py"}])</pre>
+          <button class="btn" type="button" onclick="copyTextEl('snip-py', this)">Copy Python Snippet</button>
+        </div>
+        <div class="glass-panel standalone-card">
+          <h3>TypeScript / Vercel AI SDK</h3>
+          <pre id="snip-ts">import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+const freerouter = createOpenAICompatible({
+  name: "freerouter",
+  baseURL: "http://127.0.0.1:4010/v1",
+  apiKey: "gcctx|project=my-app|tolerance=moderate"
+});</pre>
+          <button class="btn" type="button" onclick="copyTextEl('snip-ts', this)">Copy TypeScript Snippet</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: LIVE IN-FLIGHT, RECOMMENDER, POLICIES & AUDIT -->
+    <section class="tab-panel" id="tab-live">
+      <div class="glass-panel inflight-bar" id="inflight-panel">
+        <div class="row-between">
+          <div>
+            <span class="dot" id="inflight-dot"></span>
+            <strong id="inflight-title">Live In-Flight Model Calls: 0 active</strong>
+          </div>
+          <span class="reset-sub" id="discovery-sub">Auto-tagged by Project (Rig), Job (Bead ID), Quality Gate &amp; Plain-English Rationale</span>
+        </div>
+        <div id="inflight-list"></div>
       </div>
 
-      <div class="glass-panel card">
+      <div class="grid-2">
+        <div class="glass-panel card">
+          <h2>
+            <span>Role, Task &amp; <button type="button" class="jargon-term" onclick="showJargon('Critical τ=0', this)">Quality Gate</button> Recommender</span>
+            <span class="badge info">CC-TS + provider-forge</span>
+          </h2>
+          <div class="controls">
+            <select class="inp" id="rec-role" onchange="loadRecommendation()">
+              <option value="polecat">Role: Polecat (Feature/Bug Worker)</option>
+              <option value="mayor">Role: Mayor (Global Coordinator)</option>
+              <option value="refinery">Role: Refinery (PR Review &amp; Merge)</option>
+              <option value="witness">Role: Witness (Rig Health Patrol)</option>
+              <option value="deacon">Role: Deacon (Town Watchdog)</option>
+              <option value="dog">Role: Dog (Utility/Cleanup Runner)</option>
+            </select>
+            <select class="inp" id="rec-task" onchange="loadRecommendation()">
+              <option value="">Task: Role Default</option>
+              <option value="feature-coding">Task: Feature Coding</option>
+              <option value="deep-architecture">Task: Deep Architecture</option>
+              <option value="code-review">Task: Code Review &amp; Security</option>
+              <option value="long-context-research">Task: Long-Context Repo Scan</option>
+              <option value="fast-patrol">Task: Fast Patrol / Triage</option>
+            </select>
+            <select class="inp" id="rec-tolerance" onchange="loadRecommendation()">
+              <option value="moderate">Gate: Moderate (τ &lt; 0.05 • Default)</option>
+              <option value="critical">Gate: Critical (τ = 0 • Never Downgrade)</option>
+              <option value="strict">Gate: Strict (τ &lt; 0.02 • ≥30B/70B+)</option>
+              <option value="lenient">Gate: Lenient (τ &lt; 0.10 • Fast Patrols)</option>
+            </select>
+            <label style="font-size:0.79rem;color:var(--gc-text-muted);display:flex;align-items:center;gap:5px;">
+              <input type="checkbox" id="rec-notrain" onchange="loadRecommendation()" />
+              Zero-Train Only
+            </label>
+          </div>
+          <div id="rec-output" class="card-sub">Computing live suitability scores &amp; formula bead metadata...</div>
+        </div>
+
+        <div class="glass-panel card">
+          <h2>
+            <span>Per-Project Exclusive Tier &amp; <button type="button" class="jargon-term" onclick="showJargon('Project Policy', this)">Project Policy</button></span>
+            <span class="badge slate">Rig Guardrails</span>
+          </h2>
+          <div class="controls">
+            <input class="inp" id="pol-project" placeholder="Project / Rig (e.g. Gas_City_Tutor)" style="min-width:175px;" />
+            <select class="inp" id="pol-mode">
+              <option value="optimum-mix">Mode: Optimum Mix (Free + Budgeted)</option>
+              <option value="free-only">Mode: Free Allowance Only ($0)</option>
+              <option value="subscription-only">Mode: Subscription Only (agy/claude/codex)</option>
+              <option value="paid-api-only">Mode: Paid Commercial API Only</option>
+            </select>
+            <select class="inp" id="pol-sub">
+              <option value="agy">Sub: agy (Gemini)</option>
+              <option value="claude">Sub: claude (Max)</option>
+              <option value="codex">Sub: codex (ChatGPT)</option>
+            </select>
+            <label style="font-size:0.79rem;color:var(--gc-text-muted);display:flex;align-items:center;gap:5px;">
+              <input type="checkbox" id="pol-notrain" />
+              Block Data-Training
+            </label>
+            <button class="btn primary" type="button" onclick="saveProjectPolicy()">Save Policy</button>
+          </div>
+          <div id="policies-output" class="card-sub">No custom project overrides yet.</div>
+        </div>
+      </div>
+
+      <div class="glass-panel card" style="margin-bottom: 16px;">
         <h2>
-          <span>Per-Project Exclusive Tier &amp; <button type="button" class="jargon-term" onclick="showJargon('Project Policy', this)">Project Policy</button></span>
-          <span class="badge slate">Rig Guardrails</span>
+          <span>Live In-Flight &amp; Audit History by Project, Job (Bead ID), Quality Gate &amp; Plain-English Rationale</span>
+          <span class="badge info" id="audit-count-badge">0 logged calls</span>
         </h2>
+        <div id="audit-projects-wrap" style="margin-bottom: 14px;"></div>
         <div class="controls">
-          <input class="inp" id="pol-project" placeholder="Project / Rig (e.g. Gas_City_Tutor)" style="min-width:175px;" />
-          <select class="inp" id="pol-mode">
-            <option value="optimum-mix">Mode: Optimum Mix (Free + Budgeted)</option>
-            <option value="free-only">Mode: Free Allowance Only ($0)</option>
-            <option value="subscription-only">Mode: Subscription Only (agy/claude/codex)</option>
-            <option value="paid-api-only">Mode: Paid Commercial API Only</option>
+          <input class="inp" id="aud-filter-project" placeholder="Filter by Project (e.g. Gas_City_Tutor)" oninput="loadAuditLog()" />
+          <input class="inp" id="aud-filter-job" placeholder="Filter by Job / Bead (e.g. gct-429)" oninput="loadAuditLog()" />
+          <input class="inp" id="aud-filter-model" placeholder="Filter by Provider/Model" oninput="loadAuditLog()" />
+          <select class="inp" id="aud-filter-tolerance" onchange="loadAuditLog()">
+            <option value="">All Quality Gates</option>
+            <option value="critical">Gate: Critical (τ = 0)</option>
+            <option value="strict">Gate: Strict (τ &lt; 0.02)</option>
+            <option value="moderate">Gate: Moderate (τ &lt; 0.05)</option>
+            <option value="lenient">Gate: Lenient (τ &lt; 0.10)</option>
           </select>
-          <select class="inp" id="pol-sub">
-            <option value="agy">Sub: agy (Gemini)</option>
-            <option value="claude">Sub: claude (Max)</option>
-            <option value="codex">Sub: codex (ChatGPT)</option>
-          </select>
-          <label style="font-size:0.79rem;color:var(--gc-text-muted);display:flex;align-items:center;gap:5px;">
-            <input type="checkbox" id="pol-notrain" />
-            Block Data-Training
-          </label>
-          <button class="btn primary" onclick="saveProjectPolicy()">Save Policy</button>
+          <button class="btn" type="button" onclick="clearAuditFilters()">Clear Filters</button>
         </div>
-        <div id="policies-output" class="card-sub">No custom project overrides yet (all projects using Optimum Mix).</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Time (Local)</th><th>Project / Rig</th><th>Job / Bead</th><th>Agent Role</th><th>Provider / Model Used</th><th>Quality Gate</th><th>Plain-English Rationale</th><th>Tier &amp; Privacy</th><th>Latency</th><th>Tokens</th><th>Cost</th></tr></thead>
+            <tbody id="audit-tbody"><tr><td colspan="11" style="color:var(--gc-text-muted);">No audited model calls yet.</td></tr></tbody>
+          </table>
+        </div>
       </div>
-    </div>
-
-    <!-- 11-Provider Free-Token Waterfall Table -->
-    <div class="glass-panel card" style="margin-bottom: 16px;">
-      <h2>
-        <span>11-Provider Free-Token <button type="button" class="jargon-term" onclick="showJargon('Waterfall', this)">Waterfall</button>, Active Models &amp; <button type="button" class="jargon-term" onclick="showJargon('Zero-Train', this)">Zero-Train</button> Seals</span>
-        <span class="card-sub" id="req-summary-inline" style="margin:0;"></span>
-      </h2>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead>
-            <tr>
-              <th>Provider</th>
-              <th>Active / Ring Model(s)</th>
-              <th>Trains on Data?</th>
-              <th>State</th>
-              <th>Next Quota Reset</th>
-              <th>Reqs</th>
-              <th>Tokens (In/Out)</th>
-            </tr>
-          </thead>
-          <tbody id="providers-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Per-Project & Per-Job Audit Rollups + Filterable History with Quality Gate & Plain-English Rationale -->
-    <div class="glass-panel card" style="margin-bottom: 16px;">
-      <h2>
-        <span>Live In-Flight &amp; Audit History by Project, Job (Bead ID), Quality Gate &amp; Rationale</span>
-        <span class="badge info" id="audit-count-badge">0 logged calls</span>
-      </h2>
-      <div id="audit-projects-wrap" style="margin-bottom: 14px;"></div>
-
-      <div class="controls">
-        <input class="inp" id="aud-filter-project" placeholder="Filter by Project (e.g. Gas_City_Tutor)" oninput="loadAuditLog()" />
-        <input class="inp" id="aud-filter-job" placeholder="Filter by Job / Bead (e.g. gct-429)" oninput="loadAuditLog()" />
-        <input class="inp" id="aud-filter-model" placeholder="Filter by Provider/Model" oninput="loadAuditLog()" />
-        <select class="inp" id="aud-filter-tolerance" onchange="loadAuditLog()">
-          <option value="">All Quality Gates</option>
-          <option value="critical">Gate: Critical (τ = 0)</option>
-          <option value="strict">Gate: Strict (τ &lt; 0.02)</option>
-          <option value="moderate">Gate: Moderate (τ &lt; 0.05)</option>
-          <option value="lenient">Gate: Lenient (τ &lt; 0.10)</option>
-        </select>
-        <button class="btn" onclick="clearAuditFilters()">Clear Filters</button>
-      </div>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead>
-            <tr>
-              <th>Time (Local)</th>
-              <th>Project / Rig</th>
-              <th>Job / Bead</th>
-              <th>Agent Role</th>
-              <th>Provider / Model Used</th>
-              <th>Quality Gate</th>
-              <th>Plain-English Rationale</th>
-              <th>Tier &amp; Privacy</th>
-              <th>Latency</th>
-              <th>Tokens</th>
-              <th>Cost</th>
-            </tr>
-          </thead>
-          <tbody id="audit-tbody">
-            <tr><td colspan="11" style="color:var(--gc-text-muted);">No audited model calls yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+    </section>
   </div>
 
   <script>
-    let latestData = null;
+let latestData = null;
 
     const JARGON_DICTIONARY = {
       "Zero-Train": {
@@ -1272,13 +1414,13 @@ export function renderDashboardHtml() {
         policyBadge.textContent = "OPTIMUM MIX • PAID CAP $" + pb.dailyCapUsd.toFixed(2) + "/DAY";
         policyBadge.className = "badge info";
         paidVal.textContent = "$" + pb.spentTodayUsd.toFixed(4) + " / $" + pb.dailyCapUsd.toFixed(2);
-        paidBar.style.width = Math.min(100, (pb.spentTodayUsd / pb.dailyCapUsd) * 100).toFixed(1) + "%";
+        if (paidBar) paidBar.style.width = Math.min(100, (pb.spentTodayUsd / pb.dailyCapUsd) * 100).toFixed(1) + "%";
         paidSub.textContent = "$" + pb.remainingTodayUsd.toFixed(4) + " remaining today before auto-cutoff";
       } else {
         policyBadge.textContent = "ONLINE • STRICT $0.00 ONLY";
         policyBadge.className = "badge";
         paidVal.textContent = "$0.0000";
-        paidBar.style.width = "0%";
+        if (paidBar) paidBar.style.width = "0%";
         paidSub.textContent = "All paid API models blocked pre-flight (HTTP 403)";
       }
 
@@ -1389,7 +1531,14 @@ export function renderDashboardHtml() {
           "<td style=\\"font-family:var(--gc-font-mono);\\">" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
           "</tr>";
       }).join("");
-      document.getElementById("providers-tbody").innerHTML = rows;
+      const pt1 = document.getElementById("providers-tbody"); if (pt1) pt1.innerHTML = rows;
+      const chipsEl = document.getElementById("ready-chips");
+      if (chipsEl) {
+        chipsEl.innerHTML = d.providers.map((p) => {
+          const ok = p.configured && p.cooldownRemainingSec === 0 && !p.quotaExhaustedUntilReset;
+          return '<span class="ready-chip ' + (ok ? "" : "off") + '">' + esc(p.id) + (ok ? " • READY" : (p.configured ? " • WAIT" : " • NO KEY")) + "</span>";
+        }).join("");
+      }
     }
 
     async function refresh(force) {
@@ -1416,8 +1565,218 @@ export function renderDashboardHtml() {
         }
       } catch (e) {}
     }
+    let encyclopediaData = [];
+    let encyclopediaFilter = "all";
+    let currentDreamState = null;
+
+    function setViewMode(mode) {
+      const isOp = mode === "operator";
+      document.body.classList.toggle("operator-view", isOp);
+      document.body.classList.toggle("calm-view", !isOp);
+      document.getElementById("view-calm-btn").classList.toggle("active", !isOp);
+      document.getElementById("view-operator-btn").classList.toggle("active", isOp);
+      try { localStorage.setItem("gascity:view", mode); } catch (e) {}
+    }
+
+    function switchTab(tabId) {
+      ["overview", "packs", "encyclopedia", "dreamteam", "standalone", "live"].forEach((id) => {
+        const panel = document.getElementById("tab-" + id);
+        const btn = document.getElementById("tab-btn-" + id);
+        if (panel) panel.classList.toggle("active", id === tabId);
+        if (btn) btn.classList.toggle("active", id === tabId);
+      });
+    }
+
+    function copyRawText(txt, btn) {
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(txt).then(() => {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      }).catch(() => {});
+    }
+
+    function copyTextEl(elId, btn) {
+      const el = document.getElementById(elId);
+      if (el) copyRawText(el.textContent || "", btn);
+    }
+
+    async function loadActivityPacks() {
+      try {
+        const r = await fetch("/v1/collections");
+        const d = await r.json();
+        const wrap = document.getElementById("packs-wrap");
+        wrap.innerHTML = (d.packs || []).map((p) => {
+          const freeRows = (p.freeTierStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.modelId) + '</code> ' + (s.zeroTrain ? '<span class="badge">Zero-Train</span>' : '<span class="badge copper">OSS</span>') + '</div>').join("");
+          const paidRows = (p.paidApiStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.modelId) + '</code> (' + esc(s.estCostPerTask || "") + ')</div>').join("");
+          const subRows = (p.subscriptionStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.tool) + '</code> (' + esc(s.model) + ')</div>').join("");
+          return '<div class="glass-panel pack-card">' +
+            '<div class="row-between"><h3>' + esc(p.icon) + ' ' + esc(p.title) + '</h3>' + renderToleranceBadge(p.recommendedTolerance) + '</div>' +
+            '<div class="card-sub">' + esc(p.tagline) + '</div>' +
+            '<div class="reset-sub" style="margin-top:6px;"><strong>Why they pair well:</strong> ' + esc(p.whyTheseWorkTogether) + '</div>' +
+            '<div class="pack-stack-grid">' +
+              '<div class="stack-box"><div class="stack-title">$0.00 Free Tier Stack</div>' + freeRows + '</div>' +
+              '<div class="stack-box"><div class="stack-title">Paid API Stack</div>' + paidRows + '</div>' +
+              '<div class="stack-box"><div class="stack-title">Subscription Stack</div>' + subRows + '</div>' +
+            '</div>' +
+            '<div class="row-between" style="margin-top:8px;">' +
+              '<code>model = "' + esc(p.recommendedVirtualModel) + '"</code>' +
+              '<button class="btn" type="button" onclick="copyRawText(' + JSON.stringify(p.applySnippet || "") + ', this)">Copy Config Snippet</button>' +
+            '</div>' +
+          '</div>';
+        }).join("");
+      } catch (e) {}
+    }
+
+    async function loadEncyclopediaAndBenchmark() {
+      try {
+        const [gResp, bResp] = await Promise.all([fetch("/v1/model-guide"), fetch("/v1/benchmark-selector")]);
+        const g = await gResp.json();
+        const b = await bResp.json();
+        encyclopediaData = g.models || [];
+        renderEncyclopedia();
+
+        const bRows = Object.values(b.results || {}).map((r) => {
+          const isFr = /FreeRouter/i.test(r.label);
+          return '<tr' + (isFr ? ' style="background:rgba(215,179,93,0.10);"' : '') + '>' +
+            '<td><strong>' + esc(r.label) + '</strong>' + (isFr ? ' <span class="badge critical">WINNER</span>' : '') + '</td>' +
+            '<td>' + r.qualityGatePassPct.toFixed(1) + '%</td>' +
+            '<td>' + r.privacyCompliancePct.toFixed(1) + '%</td>' +
+            '<td>' + r.availabilityUnder429Pct.toFixed(1) + '%</td>' +
+            '<td style="font-family:var(--gc-font-mono);color:var(--gc-emerald);">$' + r.simulatedDailyCostUsd.toFixed(2) + '</td>' +
+            '<td><strong>' + r.overallCompositeScore.toFixed(1) + ' / 100</strong></td>' +
+          '</tr>';
+        }).join("");
+        document.getElementById("benchmark-wrap").innerHTML =
+          '<table><thead><tr><th>Selector Strategy</th><th>Critical Quality Gate</th><th>Zero-Train Privacy</th><th>429 Storm Availability</th><th>Sim Cost/Day</th><th>Composite Score</th></tr></thead><tbody>' + bRows + '</tbody></table>';
+      } catch (e) {}
+    }
+
+    function setEncyclopediaFilter(f) {
+      encyclopediaFilter = f;
+      document.querySelectorAll("#encyclopedia-pills .filter-pill").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-filter") === f);
+      });
+      renderEncyclopedia();
+    }
+
+    function renderEncyclopedia() {
+      const q = (document.getElementById("encyclopedia-search").value || "").toLowerCase().trim();
+      const filtered = encyclopediaData.filter((m) => {
+        if (encyclopediaFilter === "free" && m.tierType !== "free") return false;
+        if (encyclopediaFilter === "zero-train" && m.trainsOnData) return false;
+        if (encyclopediaFilter === "critical" && !m.criticalEligible) return false;
+        if (encyclopediaFilter === "subscription" && m.tierType !== "subscription") return false;
+        if (encyclopediaFilter === "paid-api" && m.tierType !== "paid-api") return false;
+        if (!q) return true;
+        const hay = [m.id, m.label, m.providerName, m.overview, ...(m.bestFor || []), ...(m.notSuitableFor || []), ...(m.recommendedRoles || [])].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+      const badgeEl = document.getElementById("enc-count-badge");
+      if (badgeEl) badgeEl.textContent = filtered.length + " of " + encyclopediaData.length + " models";
+      document.getElementById("encyclopedia-wrap").innerHTML = filtered.map((m) => {
+        const perf = m.measuredPerf && m.measuredPerf.benchmarkScore
+          ? '<span class="badge info">' + esc(m.measuredPerf.benchmarkScore) + ' • ' + esc(m.measuredPerf.speedTokPerSec || "-") + ' tok/s</span>'
+          : '';
+        return '<div class="glass-panel model-card">' +
+          '<div class="row-between"><strong><code>' + esc(m.providerId + "/" + m.id) + '</code></strong>' +
+            '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+              perf +
+              (m.criticalEligible ? '<span class="badge critical">τ=0 Frontier</span>' : '') +
+              '<span class="badge ' + (m.trainsOnData ? "copper" : "") + '">' + esc(m.privacyBadge) + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="card-sub" style="margin-top:6px;">' + esc(m.overview) + '</div>' +
+          '<div class="sub-box" style="margin-top:8px;"><strong>Capable Of (Best For):</strong><br/>• ' + (m.bestFor || []).map(esc).join("<br/>• ") + '</div>' +
+          '<div class="sub-box" style="margin-top:6px;border-color:rgba(229,107,111,0.35);"><strong>Not Suitable For:</strong><br/>• ' + (m.notSuitableFor || []).map(esc).join("<br/>• ") + '</div>' +
+          '<div class="reset-sub" style="margin-top:6px;">Context: ' + fmtNum(m.contextWindow) + ' tok • Best GC Roles: ' + (m.recommendedRoles || []).map((r) => '<code>' + esc(r) + '</code>').join(" ") + '</div>' +
+        '</div>';
+      }).join("");
+    }
+
+    async function loadDreamPreset(presetId) {
+      const r = await fetch("/v1/dream-team?presetId=" + encodeURIComponent(presetId));
+      const d = await r.json();
+      applyDreamTeamToInputs(d.team);
+      updateDreamPreview(d);
+    }
+
+    function applyDreamTeamToInputs(t) {
+      if (!t) return;
+      document.getElementById("dream-name").value = t.teamName || "";
+      document.getElementById("dream-handle").value = t.handle || "";
+      document.getElementById("dream-architect").value = (t.architect && (t.architect.model || t.architect.modelId)) || "";
+      document.getElementById("dream-sprinter").value = (t.sprinter && (t.sprinter.model || t.sprinter.modelId)) || "";
+      document.getElementById("dream-heavy").value = (t.heavyLifter && (t.heavyLifter.model || t.heavyLifter.modelId)) || "";
+      document.getElementById("dream-scout").value = (t.scout && (t.scout.model || t.scout.modelId)) || "";
+      document.getElementById("dream-creative").value = (t.creative && (t.creative.model || t.creative.modelId)) || "";
+    }
+
+    async function refreshDreamTeam() {
+      const payload = {
+        teamName: document.getElementById("dream-name").value,
+        handle: document.getElementById("dream-handle").value,
+        dailyCostLabel: "$0.00/day",
+        zeroTrainOnly: true,
+        architect: { role: "architect", model: document.getElementById("dream-architect").value, note: "Strategy & Critical ADRs" },
+        sprinter: { role: "sprinter", model: document.getElementById("dream-sprinter").value, note: "Parallel Builder" },
+        heavyLifter: { role: "heavyLifter", model: document.getElementById("dream-heavy").value, note: "Refinery & Verification" },
+        scout: { role: "scout", model: document.getElementById("dream-scout").value, note: "High-RPM Patrol" },
+        creative: { role: "creative", model: document.getElementById("dream-creative").value, note: "1M Research & Video" }
+      };
+      const r = await fetch("/v1/dream-team", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const d = await r.json();
+      updateDreamPreview(d);
+    }
+
+    function updateDreamPreview(d) {
+      currentDreamState = d;
+      document.getElementById("dream-svg-img").src = d.svgCardEndpoint;
+      document.getElementById("dream-post-preview").textContent = d.shareText || "";
+    }
+
+    function downloadDreamSvg() {
+      const url = currentDreamState ? currentDreamState.svgCardEndpoint : "/v1/dream-team/card.svg";
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "freerouter-dream-team.svg";
+      a.click();
+    }
+
+    function copyDreamUrl(btn) {
+      if (currentDreamState) copyRawText(currentDreamState.shareUrl, btn);
+    }
+
+    function copyDreamSocial(btn) {
+      if (currentDreamState) copyRawText(currentDreamState.shareText, btn);
+    }
+
+    (function initViewAndUrlDreamTeam() {
+      try {
+        const savedView = localStorage.getItem("gascity:view");
+        if (savedView === "operator") setViewMode("operator");
+      } catch (e) {}
+      const params = new URLSearchParams(window.location.search);
+      const dtCode = params.get("dreamteam");
+      if (dtCode) {
+        switchTab("dreamteam");
+        fetch("/v1/dream-team?code=" + encodeURIComponent(dtCode))
+          .then((r) => r.json())
+          .then((d) => { applyDreamTeamToInputs(d.team); updateDreamPreview(d); })
+          .catch(() => {});
+      } else {
+        loadDreamPreset("zero-dollar-steampunk");
+      }
+    })();
 
     syncThemeButtonLabel();
+    loadActivityPacks();
+    loadEncyclopediaAndBenchmark();
     refresh(false).then(() => {
       loadRecommendation();
       loadAuditLog();
