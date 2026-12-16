@@ -587,6 +587,28 @@ export async function handleChatCompletions({
     }
 
     let estNeurons = 0;
+    const hasMultiTurnToolHistory =
+      Array.isArray(body.messages) &&
+      body.messages.some(
+        (m) =>
+          m &&
+          typeof m === "object" &&
+          (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
+      );
+
+    // Google AI Studio thinking models require proprietary thought_signature echoed back on Turn 2+ tool_calls,
+    // which generic OpenAI-compatible clients (Kilo/Aider/Continue) do not store; skip Google on multi-turn tool histories.
+    if (resolved.isVirtual && provider.id === "google" && hasMultiTurnToolHistory) {
+      failoverTrail.push(`${provider.id}/${model.id}:skipped(openai-tool-thought-signature-incompat)`);
+      continue;
+    }
+
+    // Groq Free Developer Tier enforces a 12k TPM window per model; route 11k+ token prompts straight to 128k+ providers.
+    if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
+      failoverTrail.push(`${provider.id}/${model.id}:skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`);
+      continue;
+    }
+
     if (provider.id === "cloudflare") {
       estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
       const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, nowMs);
@@ -648,10 +670,11 @@ export async function handleChatCompletions({
           ? body.messages.map((m) => {
               if (!m || typeof m !== "object") return m;
               if (
-                provider.id === "nvidia" &&
-                (model.id.startsWith("moonshotai/") ||
-                  model.id.startsWith("z-ai/") ||
-                  model.id.startsWith("thinkingmachines/"))
+                provider.id === "google" ||
+                (provider.id === "nvidia" &&
+                  (model.id.startsWith("moonshotai/") ||
+                    model.id.startsWith("z-ai/") ||
+                    model.id.startsWith("thinkingmachines/")))
               ) {
                 return m;
               }
@@ -813,6 +836,23 @@ export async function handleChatCompletions({
           ) {
             ledger.markCooldown(provider.id, model.id, 300, "http-400-invalid-key");
             failoverTrail.push(`${provider.id}/${model.id}:http-400-invalid-key`);
+            break;
+          }
+          if (
+            resolved.isVirtual &&
+            (upstreamResp.status === 400 ||
+              upstreamResp.status === 413 ||
+              upstreamResp.status === 422)
+          ) {
+            ledger.markCooldown(
+              provider.id,
+              model.id,
+              45,
+              `http-${upstreamResp.status}-compat-failover`
+            );
+            failoverTrail.push(
+              `${provider.id}/${model.id}:http-${upstreamResp.status}-compat-failover`
+            );
             break;
           }
           res.writeHead(upstreamResp.status, {
