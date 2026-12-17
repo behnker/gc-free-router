@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // src/server.mjs — Local Zero-Dependency Gas City Model, Spend & Policy Router (default 127.0.0.1:4010)
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { Readable } from "node:stream";
 import { AccountsTelemetryCache } from "./accounts.mjs";
 import {
@@ -96,6 +99,28 @@ export function createRouterServer(options = {}) {
       lockDir: customDir ? `${customDir}/heavy-locks` : undefined,
       supervisor: localAiSupervisor,
     });
+  const offlinePinFiles = options.offlinePinFile
+    ? [options.offlinePinFile]
+    : customDir
+      ? [path.join(customDir, "offline-pin.json")]
+      : [
+          "/var/lib/gc-broker/cityhall/offline-pin.json",
+          path.join(os.userInfo().homedir, ".local", "share", "gc-cityhall", "offline-pin.json"),
+        ];
+
+  function isCityHallOfflinePinned() {
+    for (const p of offlinePinFiles) {
+      try {
+        if (!fs.existsSync(p)) continue;
+        const j = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (j && j.offline_pinned === true) return true;
+      } catch {
+        // Malformed pin file in production fails closed (pinned)
+        if (!customDir && !options.offlinePinFile) return true;
+      }
+    }
+    return false;
+  }
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -520,6 +545,21 @@ export function createRouterServer(options = {}) {
               })
             );
           }
+          return;
+        }
+
+        if (isCityHallOfflinePinned()) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "offline_pinned",
+                type: "offline_egress_guard",
+                message:
+                  "Work Offline is pinned in Gas City Hall; outbound cloud provider egress is blocked (use gc-local ring).",
+              },
+            })
+          );
           return;
         }
 

@@ -221,6 +221,21 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
     assert.equal(jBusy.error.code, "local_ai_paused_for_heavy_slot");
 
     await renderPromise;
+
+    // BUILD-AUDIT-3 MF-6: City Hall offline-pin.json blocks outbound cloud completion egress (503 offline_pinned)
+    const pinFile = path.join(tmpDir, "offline-pin.json");
+    fs.writeFileSync(pinFile, JSON.stringify({ offline_pinned: true }), { mode: 0o644 });
+    const rPinned = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "coding",
+        messages: [{ role: "user", content: "Cloud call while offline pinned" }],
+      }),
+    });
+    assert.equal(rPinned.status, 503);
+    const jPinned = await rPinned.json();
+    assert.equal(jPinned.error.code, "offline_pinned");
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });

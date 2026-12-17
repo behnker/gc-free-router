@@ -871,6 +871,15 @@ export class HeavySlotCoordinator {
         }
       }
 
+      if (process.platform === "linux" && fs.existsSync("/usr/bin/python3")) {
+        // Kernel PR_SET_PDEATHSIG=SIGKILL wrapper so even `kill -9` on heavy-run reaps the workload immediately!
+        const pdeathScript =
+          'import ctypes,os,signal,sys; pp=int(sys.argv[1]); ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL); ' +
+          "(os.kill(0, signal.SIGKILL) if os.getppid()!=pp else None); os.execvp(sys.argv[2], sys.argv[2:])";
+        execArgs = ["-I", "-c", pdeathScript, String(process.pid), execCmd, ...execArgs];
+        execCmd = "/usr/bin/python3";
+      }
+
       return await new Promise((resolve, reject) => {
         // Spawn child in its own process group (`detached: true`) so timeout kills entire subtree (-child.pid)!
         const child = spawn(execCmd, execArgs, {
