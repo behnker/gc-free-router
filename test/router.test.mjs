@@ -1204,3 +1204,67 @@ test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and p
     assert.ok(guide.includes(clientName), `STANDALONE_GUIDE.md must cover ${clientName}`);
   }
 });
+
+test("21. Per-tool subscription quota telemetry strictly separates Anthropic Claude (Ultra & Fable) from OpenAI ChatGPT/Codex (5h & Weekly) and rolls past reset", async () => {
+  const { parseClaudeUsageText, parseCodexUsageText, hydrateCalibratedBuckets, saveSubscriptionCalibration } = await import("../src/accounts.mjs");
+  const nowMs = new Date("2026-12-17T10:30:00+01:00").getTime();
+  const claudeText = [
+    "Your usage",
+    "Ultra",
+    "On track. You should reach today’s reset with room to spare.",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "72%",
+    "Fable",
+    "Up to 50% of your weekly limit",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "20% of Fable limit",
+  ].join("\n");
+  const codexText = [
+    "Shared across all of ChatGPT and Codex. For more usage, .",
+    "5-hour limit",
+    "Resets in 5h 1m",
+    "100% left",
+    "",
+    "Weekly limit",
+    "Resets in 7d 0h",
+    "100% left",
+  ].join("\n");
+
+  const claude = parseClaudeUsageText(claudeText, nowMs);
+  assert.equal(claude.toolScope, "anthropic-claude");
+  assert.equal(claude.buckets.length, 2);
+  assert.equal(claude.buckets[0].name, "Ultra Weekly Limit");
+  assert.equal(claude.buckets[0].usedPct, 72);
+  assert.equal(claude.buckets[0].remainingPct, 28);
+  assert.equal(claude.buckets[1].name, "Fable Limit");
+  assert.equal(claude.buckets[1].usedPct, 20);
+  assert.equal(claude.buckets[1].remainingPct, 80);
+
+  const codex = parseCodexUsageText(codexText, nowMs);
+  assert.equal(codex.toolScope, "openai-chatgpt-codex");
+  assert.equal(codex.buckets.length, 2);
+  assert.equal(codex.buckets[0].name, "5-Hour Limit");
+  assert.equal(codex.buckets[0].remainingPct, 100);
+  assert.equal(codex.buckets[1].name, "Weekly Limit");
+  assert.equal(codex.buckets[1].remainingPct, 100);
+
+  // Hard non-mixing rejection
+  assert.throws(() => parseClaudeUsageText(codexText, nowMs), /Tool mismatch/);
+  assert.throws(() => parseCodexUsageText(claudeText, nowMs), /Tool mismatch/);
+
+  // Auto roll-forward after reset time passes
+  const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
+  assert.equal(afterReset[0].remainingPct, 100);
+  assert.equal(afterReset[0].rolledAfterReset, true);
+
+  // Separate keys in calibration store
+  const tmpCal = path.join(os.tmpdir(), `gc-cal-${Date.now()}.json`);
+  saveSubscriptionCalibration("claude", claudeText, tmpCal, nowMs);
+  saveSubscriptionCalibration("codex", codexText, tmpCal, nowMs);
+  const saved = JSON.parse(fs.readFileSync(tmpCal, "utf8"));
+  assert.equal(saved.claude.buckets[0].usedPct, 72);
+  assert.equal(saved.codex.buckets[0].remainingPct, 100);
+  fs.rmSync(tmpCal, { force: true });
+});

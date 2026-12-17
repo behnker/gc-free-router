@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { AccountsTelemetryCache } from "./accounts.mjs";
+import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
 import {
   AuditStore,
   DEFAULT_AUDIT_FILE,
@@ -159,7 +159,7 @@ export function createRouterServer(options = {}) {
       if (req.method === "GET" && pathname === "/health") {
         const payload = {
           ...buildStatusPayload(env, ledger),
-          version: "2.3.0",
+          version: "2.3.1",
           localAi: localAiSupervisor.getStatus(),
         };
         res.writeHead(200, { "content-type": "application/json" });
@@ -333,6 +333,28 @@ export function createRouterServer(options = {}) {
         const syncReport = await discoveryStore.syncAll(env);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(syncReport, null, 2));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/accounts/calibrate") {
+        const remote = req.socket?.remoteAddress || "";
+        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+        if (!isLoopback) {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "loopback_only", message: "Calibration is loopback-only." } }));
+          return;
+        }
+        try {
+          const body = await readJsonBody(req);
+          const cal = saveSubscriptionCalibration(body.provider, body.text, accountsCache?.calibrationFile);
+          accountsCache?.invalidate();
+          const accounts = accountsCache ? await accountsCache.getSnapshot(env, true) : null;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, provider: cal.provider, calibration: cal, accounts }, null, 2));
+        } catch (err) {
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: { code: "calibration_invalid", message: err.message } }, null, 2));
+        }
         return;
       }
 

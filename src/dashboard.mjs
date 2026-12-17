@@ -612,14 +612,20 @@ export function renderDashboardHtml() {
         </div>
       </div>
 
-      <div class="grid-3">
+      <div class="grid">
         <div class="glass-panel card">
-          <h2><span>Gemini / Antigravity (<button type="button" class="jargon-term" onclick="showJargon('5h Window', this)">5h Window</button>)</span><span class="badge info" id="agy-badge">agy</span></h2>
+          <h2><span>Google Antigravity (<button type="button" class="jargon-term" onclick="showJargon('5h Window', this)">agy</button>)</span><span class="badge info" id="agy-badge">agy</span></h2>
           <div id="agy-body" class="card-sub">Polling <code>agy usage --json</code>...</div>
         </div>
         <div class="glass-panel card">
-          <h2><span>Claude &amp; ChatGPT Subscriptions</span><span class="badge slate">CLI Plans</span></h2>
-          <div id="cli-subs-body" class="card-sub">Polling <code>claude</code> &amp; <code>codex</code>...</div>
+          <h2><span>Anthropic Claude (Ultra &amp; Fable)</span><span class="badge slate" id="claude-badge">Claude</span></h2>
+          <div id="claude-body" class="card-sub">Polling <code>claude</code> telemetry...</div>
+          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('claude')">Sync Claude Usage</button></div>
+        </div>
+        <div class="glass-panel card">
+          <h2><span>OpenAI ChatGPT &amp; Codex</span><span class="badge slate" id="codex-badge">ChatGPT/Codex</span></h2>
+          <div id="codex-body" class="card-sub">Polling <code>codex</code> telemetry...</div>
+          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('codex')">Sync ChatGPT/Codex Usage</button></div>
         </div>
         <div class="glass-panel card">
           <h2><span>OpenRouter &amp; Paid Token Credits</span><span class="badge warn" id="or-badge">Checking</span></h2>
@@ -912,7 +918,30 @@ let latestData = null;
       try {
         localStorage.setItem("gascity:theme", next);
       } catch (e) {}
-      syncThemeButtonLabel();
+      async function calibrateTool(provider) {
+      const label = provider === "claude"
+        ? "Paste your Anthropic Claude usage block (Ultra / Fable % from claude.ai Settings -> Usage):"
+        : "Paste your OpenAI ChatGPT / Codex usage block (5-hour limit / Weekly limit %):";
+      const text = window.prompt(label, "");
+      if (!text || !text.trim()) return;
+      try {
+        const resp = await fetch("/v1/accounts/calibrate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider, text }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          window.alert("Calibration rejected: " + (data?.error?.message || resp.status));
+          return;
+        }
+        await refresh(true);
+      } catch (err) {
+        window.alert("Calibration failed: " + err.message);
+      }
+    }
+
+    syncThemeButtonLabel();
     }
 
     function showJargon(termKey, triggerEl) {
@@ -1055,6 +1084,7 @@ let latestData = null;
         agyBadge.className = "badge";
         const boxes = [];
         for (const g of agy.groups || []) {
+          const gLabel = g.displayName || g.name;
           for (const b of g.buckets || []) {
             if (b.disabled) continue;
             const pct = b.remainingPct != null ? b.remainingPct : 0;
@@ -1064,7 +1094,7 @@ let latestData = null;
             boxes.push(
               '<div class="sub-box">' +
                 '<div class="row-between">' +
-                  '<strong>' + esc(g.name) + ' • ' + esc(b.name.replace(" Limit Remaining", "")) + '</strong>' +
+                  '<strong>' + esc(gLabel) + ' • ' + esc(b.name.replace(" Limit Remaining", "")) + '</strong>' +
                   '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left</span>' +
                 '</div>' +
                 '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
@@ -1082,43 +1112,66 @@ let latestData = null;
         agyBody.innerHTML = "Run <code>agy login</code> to view live Gemini &amp; AGY quota bars.";
       }
 
-      const cliBody = document.getElementById("cli-subs-body");
-      let cliHtml = "";
-      if (claude) {
+      function renderBucketList(buckets) {
+        return (buckets || []).map((bk) => {
+          const pct = bk.remainingPct != null ? bk.remainingPct : 0;
+          const cd = fmtCountdownMs(bk.resetAtMs, nowMs);
+          const loc = fmtLocalClock(bk.resetAtMs);
+          const lowClass = pct <= 15 ? "low" : "";
+          return (
+            '<div class="sub-box">' +
+              '<div class="row-between">' +
+                '<strong>' + esc(bk.name) + '</strong>' +
+                '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left (' + esc(bk.usedPct) + '% used)</span>' +
+              '</div>' +
+              '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
+              '<div class="reset-sub" style="margin-top:5px;">' +
+                (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : '') +
+                (bk.dayOfCycle ? (cd ? ' • ' : '') + esc(bk.dayOfCycle) : '') +
+                (bk.note ? ' • ' + esc(bk.note) : '') +
+              '</div>' +
+            '</div>'
+          );
+        }).join("");
+      }
+
+      const claudeBadge = document.getElementById("claude-badge");
+      const claudeBody = document.getElementById("claude-body");
+      if (claude && claudeBody) {
         const plan = claude.planTier
           ? claude.planTier.toUpperCase().replace("_", " ")
           : (claude.subscriptionType || "Not signed in");
+        if (claudeBadge) {
+          claudeBadge.textContent = claude.loggedIn ? "ACTIVE • " + plan + " • ZERO-TRAIN" : "LOGGED OUT";
+          claudeBadge.className = "badge " + (claude.loggedIn ? "" : "warn");
+        }
         const b = claude.localBurn || {};
-        cliHtml +=
-          '<div class="sub-box">' +
-            '<div class="row-between">' +
-              '<strong>Claude Code</strong>' +
-              '<span class="badge ' + (claude.loggedIn ? "" : "warn") + '">' +
-                esc(claude.loggedIn ? "ACTIVE • " + plan + " • ZERO-TRAIN" : "LOGGED OUT") +
-              '</span>' +
-            '</div>' +
-            '<div class="reset-sub" style="margin-top:5px;">' +
-              '<strong>5h:</strong> ' + fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' tok) • ' +
-              '<strong>7d:</strong> ' + fmtNum(b.turns7d) + ' turns (' + fmtNum((b.tokensIn7d || 0) + (b.tokensOut7d || 0)) + ' tok)' +
-            '</div>' +
+        const claudeBars = renderBucketList(claude.buckets);
+        claudeBody.innerHTML =
+          (claudeBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Sync Claude Usage</strong> to paste your claude.ai Ultra &amp; Fable % bars.</div></div>') +
+          '<div class="reset-sub" style="margin-top:6px;">Anthropic Claude CLI only • <strong>5h:</strong> ' +
+          fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' tok) • <strong>7d:</strong> ' +
+          fmtNum(b.turns7d) + ' turns' +
+          (b.turnsSinceSync ? ' • <strong>Since sync:</strong> +' + fmtNum(b.turnsSinceSync) + ' turns' : '') +
           '</div>';
       }
-      if (codex) {
+
+      const codexBadge = document.getElementById("codex-badge");
+      const codexBody = document.getElementById("codex-body");
+      if (codex && codexBody) {
+        if (codexBadge) {
+          codexBadge.textContent = codex.loggedIn ? (codex.authMode || "ChatGPT Active") : "LOGGED OUT";
+          codexBadge.className = "badge " + (codex.loggedIn ? "" : "warn");
+        }
         const cb = codex.localBurn || {};
-        cliHtml +=
-          '<div class="sub-box">' +
-            '<div class="row-between">' +
-              '<strong>Codex CLI (ChatGPT)</strong>' +
-              '<span class="badge ' + (codex.loggedIn ? "" : "warn") + '">' +
-                esc(codex.loggedIn ? (codex.authMode || "LOGGED IN") : "LOGGED OUT") +
-              '</span>' +
-            '</div>' +
-            '<div class="reset-sub" style="margin-top:5px;">' +
-              '<strong>5h:</strong> ' + fmtNum(cb.sessions5h) + ' sess • <strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sess' +
-            '</div>' +
+        const codexBars = renderBucketList(codex.buckets);
+        codexBody.innerHTML =
+          (codexBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Sync ChatGPT/Codex Usage</strong> to paste your 5-hour &amp; Weekly % bars.</div></div>') +
+          '<div class="reset-sub" style="margin-top:6px;">Shared across ChatGPT &amp; Codex (OpenAI only) • <strong>5h:</strong> ' +
+          fmtNum(cb.sessions5h) + ' sess • <strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sess' +
+          (cb.sessionsSinceSync ? ' • <strong>Since sync:</strong> +' + fmtNum(cb.sessionsSinceSync) + ' sess' : '') +
           '</div>';
       }
-      cliBody.innerHTML = cliHtml || "No local subscription CLIs detected.";
 
       const or = accounts.openrouter || {};
       const orBadge = document.getElementById("or-badge");
@@ -1773,6 +1826,29 @@ let latestData = null;
         loadDreamPreset("zero-dollar-steampunk");
       }
     })();
+
+    async function calibrateTool(provider) {
+      const label = provider === "claude"
+        ? "Paste your Anthropic Claude usage block (Ultra / Fable % from claude.ai Settings -> Usage):"
+        : "Paste your OpenAI ChatGPT / Codex usage block (5-hour limit / Weekly limit %):";
+      const text = window.prompt(label, "");
+      if (!text || !text.trim()) return;
+      try {
+        const resp = await fetch("/v1/accounts/calibrate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider, text }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          window.alert("Calibration rejected: " + (data?.error?.message || resp.status));
+          return;
+        }
+        await refresh(true);
+      } catch (err) {
+        window.alert("Calibration failed: " + err.message);
+      }
+    }
 
     syncThemeButtonLabel();
     loadActivityPacks();

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
-import { AccountsTelemetryCache } from "./accounts.mjs";
+import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
 import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
   PROVIDERS,
@@ -93,7 +93,7 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.2.0) ===");
+  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.3.1) ===");
   console.log(
     `Daemon:       ${
       daemon.running
@@ -129,10 +129,11 @@ async function runStatus() {
       if (sub.provider === "antigravity" && sub.loggedIn) {
         const parts = [];
         for (const g of sub.groups || []) {
+          const gPrefix = g.toolScope === "antigravity-internal-3p" ? "AGY-hosted-3P" : g.name.split(" ")[0];
           for (const b of g.buckets || []) {
             if (b.disabled) continue;
             parts.push(
-              `${g.name.split(" ")[0]} ${b.window}: ${b.remainingPct}% left${
+              `${gPrefix} ${b.window}: ${b.remainingPct}% left${
                 b.resetInHuman ? ` (resets in ${b.resetInHuman})` : ""
               }`
             );
@@ -141,17 +142,33 @@ async function runStatus() {
         console.log(`  • Antigravity (agy):    ${parts.join(" | ")}`);
       } else if (sub.provider === "claude") {
         const b = sub.localBurn || {};
+        const bk = (sub.buckets || [])
+          .map(
+            (w) =>
+              `${w.name}: ${w.remainingPct}% left (${w.usedPct}% used${
+                w.resetInHuman ? `, resets in ${w.resetInHuman}` : ""
+              })`
+          )
+          .join(" | ");
         console.log(
-          `  • Claude Code:          ${
+          `  • Anthropic Claude:     ${
             sub.loggedIn ? `ACTIVE (${sub.planTier || sub.subscriptionType})` : "LOGGED OUT"
-          } | 5h: ${b.turns5h || 0} turns (${(b.tokensIn5h || 0) + (b.tokensOut5h || 0)} tok) | 7d: ${b.turns7d || 0} turns`
+          }${bk ? ` | ${bk}` : ""} | CLI 7d: ${b.turns7d || 0} turns`
         );
       } else if (sub.provider === "codex") {
         const cb = sub.localBurn || {};
+        const bk = (sub.buckets || [])
+          .map(
+            (w) =>
+              `${w.name}: ${w.remainingPct}% left${
+                w.resetInHuman ? ` (resets in ${w.resetInHuman})` : ""
+              }`
+          )
+          .join(" | ");
         console.log(
-          `  • Codex (ChatGPT):      ${
+          `  • ChatGPT + Codex:      ${
             sub.loggedIn ? `ACTIVE (${sub.authMode || "ChatGPT"})` : "LOGGED OUT"
-          } | 5h: ${cb.sessions5h || 0} sess | 7d: ${cb.sessions7d || 0} sess`
+          }${bk ? ` | ${bk}` : ""} | CLI 7d: ${cb.sessions7d || 0} sess`
         );
       }
     }
@@ -761,6 +778,47 @@ async function runBenchmark() {
   }
 }
 
+async function runCalibrate() {
+  const fsMod = await import("node:fs");
+  const provider = (rest[0] || "").toLowerCase();
+  if (provider !== "claude" && provider !== "codex") {
+    console.error("Usage: gc freerouter calibrate <claude|codex> --text \"<usage text>\"");
+    process.exit(2);
+  }
+  const textIdx = rest.indexOf("--text");
+  let text = textIdx >= 0 && rest[textIdx + 1] ? rest[textIdx + 1] : "";
+  if (!text && !process.stdin.isTTY) {
+    text = fsMod.default.readFileSync(0, "utf8");
+  }
+  if (!text.trim()) {
+    console.error("error: provide --text \"...\" or pipe usage text on stdin");
+    process.exit(2);
+  }
+  try {
+    const resp = await fetch(`http://127.0.0.1:${daemonPort}/v1/accounts/calibrate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider, text }),
+    });
+    if (resp.ok) {
+      const json = await resp.json();
+      if (wantJson) console.log(JSON.stringify(json.calibration, null, 2));
+      else console.log(`Calibrated ${provider} (${json.calibration.buckets.map((b) => `${b.name}: ${b.remainingPct}% left`).join(" | ")})`);
+      return;
+    }
+    if (resp.status === 422) {
+      const json = await resp.json();
+      console.error(`error: ${json?.error?.message || "invalid usage text"}`);
+      process.exit(1);
+    }
+  } catch {
+    // Daemon offline: write directly to calibration store
+  }
+  const cal = saveSubscriptionCalibration(provider, text);
+  if (wantJson) console.log(JSON.stringify(cal, null, 2));
+  else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.remainingPct}% left`).join(" | ")})`);
+}
+
 if (subcmd === "status") {
   await runStatus();
 } else if (subcmd === "models") {
@@ -785,9 +843,11 @@ if (subcmd === "status") {
   await runDreamTeam();
 } else if (subcmd === "benchmark") {
   await runBenchmark();
+} else if (subcmd === "calibrate") {
+  await runCalibrate();
 } else {
   console.error(
-    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark> [--json]"
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate> [--json]"
   );
   process.exit(2);
 }
