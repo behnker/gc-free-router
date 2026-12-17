@@ -31,6 +31,11 @@ import {
   buildStatusPayload,
   handleChatCompletions,
 } from "./router.mjs";
+import {
+  HeavySlotCoordinator,
+  LocalAiSupervisor,
+  estimateChatTokens,
+} from "./local-ai-heavy.mjs";
 
 async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   const chunks = [];
@@ -77,6 +82,19 @@ export function createRouterServer(options = {}) {
     options.accountsCache !== undefined
       ? options.accountsCache
       : new AccountsTelemetryCache(options.accountsTtlMs || 45000);
+  const localAiSupervisor =
+    options.localAiSupervisor ||
+    new LocalAiSupervisor({
+      configDir: customDir || undefined,
+      readMemFn: options.readMemFn,
+    });
+  const heavySlotCoordinator =
+    options.heavySlotCoordinator ||
+    new HeavySlotCoordinator({
+      configDir: customDir || undefined,
+      lockDir: customDir ? `${customDir}/heavy-locks` : undefined,
+      supervisor: localAiSupervisor,
+    });
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -320,6 +338,41 @@ export function createRouterServer(options = {}) {
         return;
       }
 
+      if (req.method === "GET" && pathname === "/v1/local-ai/status") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(localAiSupervisor.getStatus(), null, 2));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/local-ai/configure") {
+        const body = await readJsonBody(req);
+        const cfg = localAiSupervisor.configure(body);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, config: cfg, status: localAiSupervisor.getStatus() }, null, 2));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/local-ai/start") {
+        const started = localAiSupervisor.startSupervised();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ...started, status: localAiSupervisor.getStatus() }, null, 2));
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/local-ai/evict") {
+        const body = await readJsonBody(req);
+        const evicted = await localAiSupervisor.evictForHeavySlot(Number(body.needMib || 4096));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ...evicted, status: localAiSupervisor.getStatus() }, null, 2));
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/heavy-slot/status") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(heavySlotCoordinator.getStatus(), null, 2));
+        return;
+      }
+
       if (
         req.method === "POST" &&
         (pathname === "/v1/chat/completions" || pathname === "/chat/completions")
@@ -335,6 +388,87 @@ export function createRouterServer(options = {}) {
               error: { message: err.message || "Invalid JSON request body" },
             })
           );
+          return;
+        }
+
+        // Terminal freerouter-local / gc-local ring (A9-M5, M7):
+        // 1. Pre-count 8,192-token context ceiling -> 413 (never silent truncation!).
+        // 2. Terminal zero-egress lock -> NEVER fall through to cloud providers!
+        const requestedModel = String(parsedBody?.model || "");
+        const requestedRing = String(req.headers["x-gc-ring"] || urlContext.ring || "");
+        if (
+          requestedModel === "gc-local" ||
+          requestedModel === "freerouter-local" ||
+          requestedModel.startsWith("local/") ||
+          requestedRing === "local"
+        ) {
+          const localStat = localAiSupervisor.getStatus();
+          const est = estimateChatTokens(parsedBody);
+          if (est.totalEstimated > localStat.contextLimit) {
+            res.writeHead(413, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "local_context_exceeded",
+                  type: "context_limit_error",
+                  message: `Estimated ${est.totalEstimated} tokens exceeds local AI context limit (${localStat.contextLimit}). Refusing silent truncation.`,
+                  estimatedTokens: est,
+                },
+              })
+            );
+            return;
+          }
+          if (
+            localStat.mode === "off" ||
+            (localStat.mode === "supervised" && localStat.state !== "running")
+          ) {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "local_ai_unavailable",
+                  type: "terminal_local_ring",
+                  message: `Local AI ring is terminal (zero cloud fall-through) and local runtime state is '${localStat.state}'.`,
+                },
+              })
+            );
+            return;
+          }
+          try {
+            const keyHeaders = { "content-type": "application/json" };
+            if (localStat.mode === "supervised" && localAiSupervisor.keyFile) {
+              try {
+                const tok = (await import("node:fs")).default
+                  .readFileSync(localAiSupervisor.keyFile, "utf8")
+                  .trim();
+                if (tok) keyHeaders.authorization = `Bearer ${tok}`;
+              } catch {}
+            }
+            const upResp = await fetch(`${localStat.endpoint}/chat/completions`, {
+              method: "POST",
+              headers: keyHeaders,
+              body: JSON.stringify(parsedBody),
+              signal: AbortSignal.timeout(timeoutMs),
+            });
+            const upText = await upResp.text();
+            res.writeHead(upResp.status, {
+              "content-type": "application/json",
+              "x-gc-provider": "local-llama-server",
+              "x-gc-cost-usd": "0.000000",
+            });
+            res.end(upText);
+          } catch (e) {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "local_ai_unreachable",
+                  type: "terminal_local_ring",
+                  message: `Local AI endpoint unreachable (${e.message || "connection error"}). Terminal ring refuses cloud fall-through.`,
+                },
+              })
+            );
+          }
           return;
         }
 
@@ -379,6 +513,19 @@ export function createRouterServer(options = {}) {
         );
         return;
       }
+      if (err && typeof err.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600) {
+        res.writeHead(err.statusCode, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: err.message,
+              code: err.code || "router_error",
+              details: err.details || undefined,
+            },
+          })
+        );
+        return;
+      }
       res.writeHead(500, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
@@ -397,6 +544,8 @@ export function createRouterServer(options = {}) {
     auditStore,
     policyStore,
     discoveryStore,
+    localAiSupervisor,
+    heavySlotCoordinator,
   };
 }
 
