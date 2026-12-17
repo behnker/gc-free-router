@@ -24,14 +24,19 @@ if (argv[0] === "local-ai") {
     console.log(JSON.stringify({ ok: true, config: cfg, status: sup.getStatus() }, null, 2));
     process.exit(0);
   }
-  if (sub === "evict") {
-    const needIdx = argv.indexOf("--need-mib");
-    const needMib = needIdx >= 0 && argv[needIdx + 1] ? Number(argv[needIdx + 1]) : 4096;
-    const res = await sup.evictForHeavySlot(needMib);
-    console.log(JSON.stringify(res, null, 2));
+  if (sub === "start") {
+    const res = sup.startSupervised();
+    console.log(JSON.stringify({ ...res, status: sup.getStatus() }, null, 2));
     process.exit(0);
   }
-  console.error(`Unknown local-ai subcommand '${sub}'. Expected: status | configure | evict`);
+  if (sub === "evict" || sub === "stop") {
+    const needIdx = argv.indexOf("--need-mib");
+    const needMib = needIdx >= 0 && argv[needIdx + 1] ? Number(argv[needIdx + 1]) : (sub === "stop" ? 0 : 4096);
+    const res = await sup.evictForHeavySlot(needMib, { doltReserveMib: sub === "stop" ? 0 : undefined });
+    console.log(JSON.stringify({ ...res, status: sup.getStatus() }, null, 2));
+    process.exit(0);
+  }
+  console.error(`Unknown local-ai subcommand '${sub}'. Expected: status | configure | start | stop | evict`);
   process.exit(2);
 }
 

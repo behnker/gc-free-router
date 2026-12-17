@@ -628,11 +628,12 @@ export class HeavySlotCoordinator {
 
     for (const c of candidates) {
       if (isFlockHeld(c.lockFile)) continue;
-      // Spawn dedicated kernel flock holder in its own process group (`detached: true`) so `kill(-pid)` releases fd immediately!
+      // Spawn kernel flock holder reading stdin (`cat >/dev/null`): even if parent is SIGKILLed (`kill -9`),
+      // kernel closes the pipe write-end -> EOF terminates `cat` & releases `flock` in <1ms (BUILD-AUDIT-1B)!
       const holder = spawn(
         "flock",
-        ["-n", "-E", "75", c.lockFile, "/bin/sh", "-c", "printf 'LOCKED\\n'; exec sleep 86400"],
-        { stdio: ["ignore", "pipe", "ignore"], detached: true }
+        ["-n", "-E", "75", c.lockFile, "/bin/sh", "-c", "printf 'LOCKED\\n'; cat >/dev/null"],
+        { stdio: ["pipe", "pipe", "ignore"], detached: true }
       );
       const metaFile = c.lockFile.replace(/\.flock$/, ".meta.json");
       return { holder, slotName: c.name, lockFile: c.lockFile, metaFile, needMib, command };
@@ -676,6 +677,9 @@ export class HeavySlotCoordinator {
     try {
       fs.unlinkSync(lease.metaFile);
     } catch {}
+    try {
+      lease.holder?.stdin?.destroy();
+    } catch {}
     if (lease.holder?.pid) {
       try {
         process.kill(-lease.holder.pid, "SIGKILL");
@@ -692,8 +696,8 @@ export class HeavySlotCoordinator {
     const admFile = path.join(this.lockDir, "admission.flock");
     const holder = spawn(
       "flock",
-      ["-w", "30", admFile, "/bin/sh", "-c", "printf 'ADM\\n'; exec sleep 120"],
-      { stdio: ["ignore", "pipe", "ignore"], detached: true }
+      ["-w", "30", admFile, "/bin/sh", "-c", "printf 'ADM\\n'; cat >/dev/null"],
+      { stdio: ["pipe", "pipe", "ignore"], detached: true }
     );
     const locked = await new Promise((resolve) => {
       let done = false;
@@ -711,6 +715,9 @@ export class HeavySlotCoordinator {
       });
     });
     if (!locked) {
+      try {
+        holder.stdin?.destroy();
+      } catch {}
       if (holder.pid) {
         try {
           process.kill(-holder.pid, "SIGKILL");
@@ -724,6 +731,9 @@ export class HeavySlotCoordinator {
     try {
       return await fn();
     } finally {
+      try {
+        holder.stdin?.destroy();
+      } catch {}
       if (holder.pid) {
         try {
           process.kill(-holder.pid, "SIGKILL");
