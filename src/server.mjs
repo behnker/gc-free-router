@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/server.mjs — Local Zero-Dependency Gas City Model, Spend & Policy Router (default 127.0.0.1:4010)
 import http from "node:http";
+import { Readable } from "node:stream";
 import { AccountsTelemetryCache } from "./accounts.mjs";
 import {
   AuditStore,
@@ -102,15 +103,18 @@ export function createRouterServer(options = {}) {
     const pathname = urlContext.pathname;
     const env = loadEnv(envFilePath, envOverrides);
 
-    res.setHeader("access-control-allow-origin", "*");
-    res.setHeader(
-      "access-control-allow-headers",
-      "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-tolerance, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
-    );
-    res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/");
+    if (!isLocalAdminRoute) {
+      res.setHeader("access-control-allow-origin", "*");
+      res.setHeader(
+        "access-control-allow-headers",
+        "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-tolerance, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
+      );
+      res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+    }
 
     if (req.method === "OPTIONS") {
-      res.writeHead(204);
+      res.writeHead(isLocalAdminRoute ? 403 : 204);
       res.end();
       return;
     }
@@ -128,7 +132,11 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "GET" && pathname === "/health") {
-        const payload = buildStatusPayload(env, ledger);
+        const payload = {
+          ...buildStatusPayload(env, ledger),
+          version: "2.3.0",
+          localAi: localAiSupervisor.getStatus(),
+        };
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
         return;
@@ -344,22 +352,35 @@ export function createRouterServer(options = {}) {
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/local-ai/configure") {
-        const body = await readJsonBody(req);
-        const cfg = localAiSupervisor.configure(body);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, config: cfg, status: localAiSupervisor.getStatus() }, null, 2));
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/v1/local-ai/start") {
-        const started = localAiSupervisor.startSupervised();
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ...started, status: localAiSupervisor.getStatus() }, null, 2));
+      // BUILD-AUDIT-1 MF-1: `/v1/local-ai/configure` and `/v1/local-ai/start` are strictly CLI-only (HTTP 403).
+      if (pathname === "/v1/local-ai/configure" || pathname === "/v1/local-ai/start") {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "cli_only_control_plane",
+              message: "Local AI binary/endpoint configuration and startup are CLI-only (`gc freerouter local-ai configure|start`).",
+            },
+          })
+        );
         return;
       }
 
       if (req.method === "POST" && pathname === "/v1/local-ai/evict") {
+        const remote = req.socket?.remoteAddress || "";
+        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "forbidden_admin_origin",
+                message: "Eviction requires loopback caller without browser Origin and with X-GC-Local-Admin: 1.",
+              },
+            })
+          );
+          return;
+        }
         const body = await readJsonBody(req);
         const evicted = await localAiSupervisor.evictForHeavySlot(Number(body.needMib || 4096));
         res.writeHead(200, { "content-type": "application/json" });
@@ -391,9 +412,10 @@ export function createRouterServer(options = {}) {
           return;
         }
 
-        // Terminal freerouter-local / gc-local ring (A9-M5, M7):
-        // 1. Pre-count 8,192-token context ceiling -> 413 (never silent truncation!).
-        // 2. Terminal zero-egress lock -> NEVER fall through to cloud providers!
+        // Terminal freerouter-local / gc-local ring (A9-M5, M7, BUILD-AUDIT-1 MF-7 & SF-2/3):
+        // 1. Pre-count 8,192-token context ceiling (NaN-proof) -> 413 (never silent truncation!).
+        // 2. Close gate with 503 + Retry-After: 30 while heavy render slot holds DRAM.
+        // 3. Stream responses directly with 180s CPU inference timeout; NEVER fall through to cloud!
         const requestedModel = String(parsedBody?.model || "");
         const requestedRing = String(req.headers["x-gc-ring"] || urlContext.ring || "");
         if (
@@ -404,15 +426,33 @@ export function createRouterServer(options = {}) {
         ) {
           const localStat = localAiSupervisor.getStatus();
           const est = estimateChatTokens(parsedBody);
-          if (est.totalEstimated > localStat.contextLimit) {
+          if (est.invalidMaxTokens || est.totalEstimated > localStat.contextLimit) {
             res.writeHead(413, { "content-type": "application/json" });
             res.end(
               JSON.stringify({
                 error: {
                   code: "local_context_exceeded",
                   type: "context_limit_error",
-                  message: `Estimated ${est.totalEstimated} tokens exceeds local AI context limit (${localStat.contextLimit}). Refusing silent truncation.`,
+                  message: est.invalidMaxTokens
+                    ? "Invalid non-numeric or negative max_tokens rejected by local context guard."
+                    : `Estimated ${est.totalEstimated} tokens exceeds local AI context limit (${localStat.contextLimit}). Refusing silent truncation.`,
                   estimatedTokens: est,
+                },
+              })
+            );
+            return;
+          }
+          if (heavySlotCoordinator.isRenderActive() || localStat.renderHeavySlotActive) {
+            res.writeHead(503, {
+              "content-type": "application/json",
+              "retry-after": "30",
+            });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: "local_ai_paused_for_heavy_slot",
+                  type: "terminal_local_ring",
+                  message: "Local AI is temporarily evicted/paused while a heavy render holds Unified DRAM.",
                 },
               })
             );
@@ -422,7 +462,10 @@ export function createRouterServer(options = {}) {
             localStat.mode === "off" ||
             (localStat.mode === "supervised" && localStat.state !== "running")
           ) {
-            res.writeHead(503, { "content-type": "application/json" });
+            res.writeHead(503, {
+              "content-type": "application/json",
+              "retry-after": "15",
+            });
             res.end(
               JSON.stringify({
                 error: {
@@ -444,21 +487,29 @@ export function createRouterServer(options = {}) {
                 if (tok) keyHeaders.authorization = `Bearer ${tok}`;
               } catch {}
             }
+            const localTimeoutMs = Math.max(timeoutMs, 180_000);
             const upResp = await fetch(`${localStat.endpoint}/chat/completions`, {
               method: "POST",
               headers: keyHeaders,
               body: JSON.stringify(parsedBody),
-              signal: AbortSignal.timeout(timeoutMs),
+              signal: AbortSignal.timeout(localTimeoutMs),
             });
-            const upText = await upResp.text();
+            const ct = upResp.headers.get("content-type") || "application/json";
             res.writeHead(upResp.status, {
-              "content-type": "application/json",
+              "content-type": ct,
               "x-gc-provider": "local-llama-server",
               "x-gc-cost-usd": "0.000000",
             });
-            res.end(upText);
+            if (upResp.body) {
+              Readable.fromWeb(upResp.body).pipe(res);
+            } else {
+              res.end(await upResp.text());
+            }
           } catch (e) {
-            res.writeHead(503, { "content-type": "application/json" });
+            res.writeHead(503, {
+              "content-type": "application/json",
+              "retry-after": "15",
+            });
             res.end(
               JSON.stringify({
                 error: {
