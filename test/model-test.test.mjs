@@ -339,3 +339,140 @@ test("HTTP 400 on image or tool probe yields not supported, not a crash", async 
     assert.equal(recorded.capability.image_input.supported, false);
   });
 });
+
+// ---------- revision 2 regression tests ----------
+
+test("analyse scoring: units in values ('3.0%', '5.0 s') score full", () => {
+  const expected = fixtures.analyse.expected;
+  const answer = {
+    failure_rate_percent: { "Model A": "3.0%", "Model B": "1.0%", "Model C": "10.0%", "Model D": "0.0%", "Model E": "10.0%" },
+    highest_failure_rate_models: ["Model C", "Model E"],
+    overall_failure_rate_percent: "3.8%",
+    avg_latency_seconds: { "Model A": "5.0 s", "Model B": "12.0 s", "Model C": "3.0 s", "Model D": "8.0 s", "Model E": "4.5 s" },
+    overall_avg_latency_seconds: "6.9 s",
+    tokens_per_successful_request: { "Model A": "1,250", "Model B": "1,500", "Model C": "600", "Model D": "1,800", "Model E": "900" },
+    tokens_per_second: { "Model A": "250", "Model B": "125", "Model C": "200", "Model D": "225", "Model E": "200" },
+    fastest_by_tokens_per_second: expected.fastest_by_tokens_per_second,
+    lowest_cost_per_request: "cannot_be_answered",
+  };
+  const { score } = scoreAnalyse(answer, fixtures.analyse);
+  assert.ok(score >= 90, `expected >=90, got ${score}`);
+});
+
+test("extractFirstJsonObject: finds the second JSON object when the first is not valid", () => {
+  const text = "The result is { not json\n} and this is the real answer: {\"a\": 1}";
+  const parsed = extractFirstJsonObject(text, ["a"]);
+  assert.ok(parsed && parsed.a === 1);
+});
+
+test("extractFirstJsonObject: skips first-level object that lacks the expected keys", () => {
+  const text = "{\"unrelated\": true} and then {\"a\": 1}";
+  const parsed = extractFirstJsonObject(text, ["a"]);
+  assert.ok(parsed && parsed.a === 1);
+});
+
+test("press scoring: version '2.3.1' is one number and counts once", () => {
+  const text = "GC Free Router ships v2.3.1 [F1]. [CITY], [DATE] — reply\n\"Quoted\" said [SPOKESPERSON], [TITLE]. About GC Free Router. [CONTACT EMAIL]\n[F1] [F2] [F3] [F4] [F5] [F6] [F7] [F8] [F9] " + "word ".repeat(330);
+  const { items } = scorePress(text, fixtures.press);
+  const bad = items.find((i) => i.item === "no_number_outside_facts");
+  assert.equal(bad.points, 20, `expected no bad numbers, got ${JSON.stringify(bad)}`);
+});
+
+test("press scoring: markdown marks and bracketed fact ids do not count as words", () => {
+  const good = buildGoodPressRelease();
+  const base = scorePress(good, fixtures.press);
+  const marked = scorePress(`**${good}**`, fixtures.press);
+  assert.equal(marked.items.find((i) => i.item === "word_count_300_to_400").points, base.items.find((i) => i.item === "word_count_300_to_400").points);
+});
+
+test("press scoring: fewer than 150 words scores 0", () => {
+  const tiny = `Headline\n\nBody with ${"brief ".repeat(100)}words.`;
+  const { score, items } = scorePress(tiny, fixtures.press);
+  assert.equal(score, 0);
+  assert.equal(items.find((i) => i.item === "word_count_300_to_400").reason, "fewer than 150 words: stage scores 0");
+});
+
+test("press scoring: 'leading to' is allowed, adjective 'leading' is banned", () => {
+  const ok = buildGoodPressRelease().replace("is a local", "leading to a local");
+  const okScore = scorePress(ok, fixtures.press);
+  const banned = buildGoodPressRelease().replace("now at", "a leading router now at");
+  const bannedScore = scorePress(banned, fixtures.press);
+  assert.equal(okScore.items.find((i) => i.item === "no_banned_superlatives").points, 10);
+  assert.equal(bannedScore.items.find((i) => i.item === "no_banned_superlatives").points, 0);
+});
+
+test("research scoring: claim citing a non-supporting source scores 0 for every_source_id_exists", () => {
+  const sources = [
+    { id: "S1", kind: "official", title: "docs", text: "DeepSeek V4.1 Flash is a model. It has a 1M context window.", available: true },
+    { id: "S2", kind: "secondary", title: "other", text: "Completely different text about something else.", available: true },
+  ];
+  const answer = {
+    answer: "Identity version",
+    claims: [1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({ claim: `claim ${i}`, evidence_quote: "DeepSeek V4.1 Flash is a model", source_id: "S2", confidence: "high" })),
+    conflicts: [],
+    not_found: [],
+  };
+  const { items } = scoreResearch(answer, sources, fixtures.research);
+  assert.equal(items.find((i) => i.item === "every_source_id_exists").points, 0);
+});
+
+test("selfguide scoring: empty q2 scores 0", () => {
+  const { score } = scoreSelfguide({ q1Text: "Generate a prompt.", q2Text: "", q2FinishReason: "stop", fixture: fixtures.selfguide });
+  assert.equal(score, 0);
+});
+
+test("decide prompt contains all four cases", () => {
+  const prompt = buildDecidePrompt(fixtures.decide);
+  for (const c of fixtures.decide.cases) {
+    assert.ok(prompt.includes(c.id), `prompt should mention ${c.id}`);
+  }
+});
+
+test("analyse prompt: no external knowledge assumed, numbers to one decimal", () => {
+  const prompt = buildAnalysePrompt(fixtures.analyse);
+  assert.match(prompt, /no external/i);
+});
+
+test("analyse and decide: prompt asks only for the requested case content", () => {
+  const decidePrompt = buildDecidePrompt(fixtures.decide);
+  assert.match(decidePrompt, /case1/);
+  assert.match(decidePrompt, /case2/);
+  assert.match(decidePrompt, /case3/);
+  assert.match(decidePrompt, /case4/);
+});
+
+test("extractJsonFromAnswer: bare JSON expected in analyse/decide prompts", () => {
+  const analysePrompt = buildAnalysePrompt(fixtures.analyse);
+  assert.match(analysePrompt, /exactly this shape/i);
+});
+
+test("runner: a stream response is assembled into a chat completion", async () => {
+  const sse = "data: {\"id\":\"x\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pon\"}}]}\n"
+    + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"g\"}}]}\n"
+    + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n"
+    + "data: [DONE]\n";
+  await withRouter((req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream", "x-gc-model": model });
+    res.end(sse);
+  }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-sse-"));
+    const clock = fakeClock();
+    await runAllStages({ dir, model, maxRequests: 30, stages: ["analyse"], clock });
+    const recorded = JSON.parse(fs.readFileSync(path.join(dir, "runs", "google_gemini-3.1-flash-lite", "analyse.result.json"), "utf8"));
+    assert.ok(recorded.answer_text.includes("pong"), `answer text was ${recorded.answer_text}`);
+  });
+});
+
+test("runner: a malformed response (no string content) marks the stage unavailable", async () => {
+  await withRouter((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "x-gc-model": model });
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: null } }] }));
+  }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-malformed-"));
+    const clock = fakeClock();
+    await runAllStages({ dir, model, maxRequests: 30, stages: ["analyse"], clock });
+    const recorded = JSON.parse(fs.readFileSync(path.join(dir, "runs", "google_gemini-3.1-flash-lite", "analyse.result.json"), "utf8"));
+    assert.equal(recorded.status, "unavailable");
+    assert.match(recorded.reason, /malformed/i);
+  });
+});

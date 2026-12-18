@@ -160,7 +160,7 @@ async function runSelfguide(runner, model, catalogLabel, dir) {
   const q1Finish = q1Resp.body && q1Resp.body.choices && q1Resp.body.choices[0] && q1Resp.body.choices[0].finish_reason;
 
   if (q1Resp.malformed || q1Resp.unavailable || q1Resp.servedByAnotherModel || q1Resp.status >= 400) {
-    const reason = q1Resp.unavailable ? "model unavailable" : q1Resp.servedByAnotherModel ? `served by another model (${q1Resp.servedByAnotherModel})` : `HTTP ${q1Resp.status}`;
+    const reason = q1Resp.malformed ? "malformed response" : q1Resp.unavailable ? "model unavailable" : q1Resp.servedByAnotherModel ? `served by another model (${q1Resp.servedByAnotherModel})` : `HTTP ${q1Resp.status}`;
     return { stage: "selfguide", model, status: "unavailable", reason, q1: { text: q1Text || "", finish_reason: q1Finish || null } };
   }
 
@@ -201,7 +201,7 @@ async function runResearch(runner, model, dir, sources) {
   const resp = await runner.request("research", body);
 
   if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
+    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "research", model, status: "unavailable", reason, score: 0, items: [] };
   }
 
@@ -228,7 +228,7 @@ async function runAnalyse(runner, model, dir) {
   const resp = await runner.request("analyse", body);
 
   if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
+    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "analyse", model, status: "unavailable", reason, score: 0, items: [] };
   }
 
@@ -254,7 +254,7 @@ async function runDecide(runner, model, dir) {
   const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.2 };
   const resp = await runner.request("decide", body);
   if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
+    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "decide", model, status: "unavailable", reason, score: 0, items: [], answers: {} };
   }
   const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
@@ -290,7 +290,7 @@ async function runPress(runner, model, dir) {
   const resp = await runner.request("press", body);
 
   if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
+    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "press", model, status: "unavailable", reason, score: 0, items: [], answer_text: "" };
   }
 
