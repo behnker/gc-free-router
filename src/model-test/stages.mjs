@@ -134,7 +134,7 @@ export function buildProbes() {
       body: {
         model: "__MODEL__",
         messages: [{ role: "user", content: "Return exactly one JSON object with keys \"answer\" and \"ready\". Example shape: {\"answer\": 42, \"ready\": true}. No other text." }],
-        max_tokens: 200,
+        max_tokens: 2000,
         temperature: 0,
       },
     },
@@ -152,7 +152,7 @@ export function buildProbes() {
       body: {
         model: "__MODEL__",
         messages: [{ role: "user", content: "Use the get_stock_price function to get the price of ABC." }],
-        max_tokens: 400,
+        max_tokens: 2000,
         temperature: 0,
         tools: [
           {
@@ -183,7 +183,7 @@ export function buildProbes() {
             ],
           },
         ],
-        max_tokens: 32,
+        max_tokens: 2000,
         temperature: 0,
       },
     },

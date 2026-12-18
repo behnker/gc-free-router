@@ -1,6 +1,7 @@
 // Report generation: results.json, summary.md, judge-packet.md.
 import fs from "node:fs";
 import path from "node:path";
+import { loadFixture } from "./stages.mjs";
 
 export function stageOrder() {
   return ["probes", "selfguide", "research", "analyse", "decide", "press"];
@@ -19,22 +20,42 @@ export function buildResultsJson(runDir, opts = {}) {
     for (const f of fs.readdirSync(modelDir)) {
       if (f.endsWith(".result.json")) {
         const stage = f.replace(/\.result\.json$/, "");
-        stageResults[stage] = JSON.parse(fs.readFileSync(path.join(modelDir, f), "utf8"));
+        try {
+          stageResults[stage] = JSON.parse(fs.readFileSync(path.join(modelDir, f), "utf8"));
+        } catch {
+          stageResults[stage] = { stage, model: mf, status: "unreadable", reason: "unreadable result file" };
+        }
       }
     }
     const metaPath = path.join(modelDir, "model.json");
     const modelId = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")).model : mf;
     const requestsDir = path.join(runDir, "requests");
     const requestCount = fs.existsSync(requestsDir)
-      ? fs.readdirSync(requestsDir).filter((f) => f.startsWith(mf + "-")).length
+      ? fs.readdirSync(requestsDir).filter((f) => f.endsWith(".json")).filter((f) => {
+          try {
+            const rec = JSON.parse(fs.readFileSync(path.join(requestsDir, f), "utf8"));
+            return rec.model === modelId;
+          } catch {
+            return false;
+          }
+        }).length
       : 0;
     models.push({ model: modelId, modelFile: mf, stageResults, requests: requestCount });
   }
 
+  const fixtureRevisions = {};
+  for (const name of ["analyse-v1", "decide-v1", "press-v1", "research-v1", "selfguide-v1"]) {
+    try {
+      fixtureRevisions[name] = loadFixture(name).revision || null;
+    } catch {
+      fixtureRevisions[name] = null;
+    }
+  }
   return {
     run_id: opts.runId,
     generated_at: new Date().toISOString(),
     out_dir: runDir,
+    fixture_revision: fixtureRevisions,
     models,
   };
 }
@@ -49,27 +70,27 @@ export function writeSummary(runDir, results, judgeScores) {
     for (const stage of stages) {
       const r = m.stageResults && m.stageResults[stage];
       if (!r) cells.push("—");
-      else if (r.status === "ok") cells.push(`${r.score ?? "?"}/100`);
-      else cells.push(`${r.status}`);
+      else if (r.status === "ok") {
+        const finish = r.finish_reason === "length" ? " (cut off)" : "";
+        cells.push(`${r.score ?? "?"}/100${finish}`);
+      } else {
+        cells.push(`${r.status}`);
+      }
     }
     const speed = m.stageResults && m.stageResults.probes && m.stageResults.probes.capability && m.stageResults.probes.capability.speed;
     const secs = speed && speed.seconds != null ? `${speed.seconds}s` : "—";
     cells.push(secs);
     cells.push(String(m.requests ?? 0));
-    if (judgeScores) {
-      const js = judgeScores[m.model];
-      if (js) cells.push(js);
-      // judge scores go in as extra columns; keep simple: append summary
-    }
     lines.push("| " + cells.join(" | ") + " |");
   }
   if (judgeScores) {
     lines.push("", "## Judge scores");
     for (const m of models) {
       const js = judgeScores[m.model];
-      if (js) lines.push(`- **${m.model}**: ${js.summary || JSON.stringify(js)}`);
+      if (js) lines.push(`- **${m.model}**: ${typeof js === "string" ? js : JSON.stringify(js)}`);
     }
   }
+  lines.push("", "The router asks Google models for low reasoning and turns thinking off for Nemotron; DeepSeek runs as it is.");
   const md = lines.join("\n") + "\n";
   fs.writeFileSync(path.join(runDir, "summary.md"), md);
   return md;

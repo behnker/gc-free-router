@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { execSync } from "node:child_process";
 
 const DEFAULT_PORT = 4010;
 
@@ -53,6 +54,40 @@ export function stageResultPath(dir, stage) {
   return path.join(dir, `${stage}.result.json`);
 }
 
+export function writeJsonAtomic(file, obj) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+export function countPriorRequests(dir, model) {
+  const reqDir = path.join(dir, "requests");
+  if (!fs.existsSync(reqDir)) return 0;
+  const sanitized = model.replace(/[^a-zA-Z0-9._-]/g, "_");
+  let n = 0;
+  for (const f of fs.readdirSync(reqDir)) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(reqDir, f), "utf8"));
+      if (rec.model === model) n += 1;
+    } catch { /* unreadable */ }
+  }
+  return n;
+}
+
+export function isInsideRepo(outBase) {
+  const gitRoot = (() => {
+    try {
+      return execSync("git rev-parse --show-toplevel", { encoding: "utf8" }).trim();
+    } catch {
+      return null;
+    }
+  })();
+  if (!gitRoot) return false;
+  const resolved = path.resolve(outBase);
+  return resolved === gitRoot || resolved.startsWith(gitRoot + path.sep);
+}
+
 export function modelDir(dir, model) {
   const d = path.join(dir, "runs", model.replace(/[^a-zA-Z0-9._-]/g, "_"));
   fs.mkdirSync(d, { recursive: true });
@@ -76,6 +111,7 @@ function assembleSseBody(raw) {
   let usage = null;
   let id = null;
   let created = null;
+  let reasoning = "";
   const toolCalls = new Map();
   for (const line of lines) {
     const t = line.trim();
@@ -92,6 +128,8 @@ function assembleSseBody(raw) {
     if (!ch) continue;
     const delta = ch.delta || {};
     if (typeof delta.content === "string") content += delta.content;
+    if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content;
+    if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
     if (typeof ch.finish_reason === "string") finishReason = ch.finish_reason;
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
@@ -109,6 +147,7 @@ function assembleSseBody(raw) {
   }
   const toolCallArr = [...toolCalls.values()].sort((a, b) => a.index - b.index);
   const message = { role: "assistant", content };
+  if (reasoning) message.reasoning_content = reasoning;
   if (toolCallArr.length) message.tool_calls = toolCallArr;
   return {
     id: id || null,
@@ -165,12 +204,12 @@ export class BudgetExhaustedError extends Error {
 }
 
 export class Runner {
-  constructor({ dir, model, maxRequests, clock }) {
+  constructor({ dir, model, maxRequests, clock, initialUsed = 0 }) {
     this.dir = dir;
     this.model = model;
     this.maxRequests = maxRequests;
     this.clock = clock || { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
-    this.requestsUsed = 0;
+    this.requestsUsed = initialUsed;
     this.requestCounter = 0;
     this.modelDir = modelDir(dir, model);
   }
@@ -190,15 +229,15 @@ export class Runner {
     if (this.requestsUsed >= this.maxRequests) throw new BudgetExhaustedError();
 
     const headers = this._headers();
-    const requestBody = { ...body, model: this.model, stream: true };
-    const reqId = `${stage}-${++this.requestCounter}`;
     const startedAt = this.clock.now();
     let attempts = 0;
-    let lastResponse = null;
+    let pausedMs = 0;
+    let userValue = `model-test-${this.model.replace(/[^a-zA-Z0-9._-]/g, "_")}-${stage}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const reqId = `${stage}-${++this.requestCounter}`;
 
     // Per-request retry window: 10 minutes of growing pauses.
     let elapsedPause = 0;
-    let pauses = [15000, 30000, 60000, 120000];
+    const pauses = [15000, 30000, 60000, 120000];
     let pi = 0;
     let pause = pauses[0];
     while (true) {
@@ -206,6 +245,7 @@ export class Runner {
       attempts += 1;
       this.requestsUsed += 1;
 
+      const requestBody = { ...body, model: this.model, stream: true, stream_options: { include_usage: true }, user: userValue };
       let resp;
       try {
         resp = await postJson(resolveRouter().baseUrl, "/v1/chat/completions", requestBody, headers, timeoutMs);
@@ -220,26 +260,32 @@ export class Runner {
         throw err;
       }
 
-      lastResponse = resp;
-      const servedBy = resp.headers["x-gc-model"] || resp.headers["x-gc_model"] || null;
-      const served = servedBy ? String(servedBy).trim() : null;
-      const askedBare = String(this.model).split("/").pop();
-      const mismatch = served && served !== String(this.model).trim() && served !== askedBare;
+      const provider = resp.headers["x-gc-provider"] || resp.headers["x-gc_provider"] || null;
+      const modelHdr = resp.headers["x-gc-model"] || resp.headers["x-gc_model"] || null;
+      const servedComposite = provider && modelHdr ? `${provider}/${modelHdr}` : null;
+      const cacheHit = String(resp.headers["x-gc-cache-hit"] || resp.headers["x-gc_cache_hit"] || "").toLowerCase() === "true";
+      const mismatch = servedComposite ? servedComposite.trim() !== String(this.model).trim() : (resp.status < 400);
 
       this._record(reqId, stage, requestBody, resp, {
-        servedBy: servedBy || null,
-        servedByAnotherModel: mismatch ? servedBy : null,
+        servedBy: modelHdr || null,
+        servedByAnotherModel: mismatch ? (servedComposite || "unknown") : null,
         durationMs: this.clock.now() - startedAt,
         attempts,
       });
 
+      if (cacheHit && resp.status < 400) {
+        // Cache hit: resend with a new user value (counts against the cap)
+        userValue = `model-test-${this.model.replace(/[^a-zA-Z0-9._-]/g, "_")}-${stage}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        continue;
+      }
+
       if (resp.status === 503 || resp.status === 429) {
-        // model busy/unavailable: retry with growing pauses
         if (elapsedPause + pause > 10 * 60 * 1000) {
-          return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: mismatch ? servedBy : null, unavailable: true, attempts, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
+          return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: mismatch ? (servedComposite || "unknown") : null, unavailable: true, attempts, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt, elapsedPauseMs: elapsedPause };
         }
         if (this.requestsUsed >= this.maxRequests) throw new BudgetExhaustedError();
         elapsedPause += pause;
+        pausedMs += pause;
         await this.clock.sleep(pause);
         pi = Math.min(pi + 1, pauses.length - 1);
         pause = pauses[pi];
@@ -248,18 +294,20 @@ export class Runner {
       }
 
       if (mismatch) {
-        return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: servedBy || "unknown", modelServed: servedBy, attempts, unavailable: false, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
+        return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: servedComposite || "unknown", modelServed: servedComposite, attempts, unavailable: false, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
       }
 
-      // An SSE/non-SSE response whose content is not a string is malformed
-      const ch = resp.body && resp.body.choices && resp.body.choices[0];
-      const content = ch && ch.message && ch.message.content;
-      const hasToolCalls = ch && ch.message && Array.isArray(ch.message.tool_calls) && ch.message.tool_calls.length > 0;
-      if (resp.status < 400 && !resp.unavailable && resp.body != null && typeof content !== "string" && !hasToolCalls) {
-        return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: null, modelServed: servedBy, modelAsked: this.model, attempts, unavailable: false, malformed: true, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
+      if (resp.status < 400 && !resp.unavailable && resp.body != null && typeof resp.body.choices === "undefined") {
+        return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: null, modelServed: servedComposite, modelAsked: this.model, attempts, unavailable: false, malformed: true, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
       }
 
-      return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: null, modelServed: servedBy, modelAsked: this.model, attempts, unavailable: false, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
+      const content = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
+      const hasToolCalls = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && Array.isArray(resp.body.choices[0].message.tool_calls) && resp.body.choices[0].message.tool_calls.length > 0;
+      if (resp.status < 400 && resp.body != null && typeof content !== "string" && !hasToolCalls) {
+        return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: null, modelServed: servedComposite, modelAsked: this.model, attempts, unavailable: false, malformed: true, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt };
+      }
+
+      return { status: resp.status, headers: resp.headers, body: resp.body, servedByAnotherModel: null, modelServed: servedComposite, modelAsked: this.model, attempts, unavailable: false, raw: resp.raw, usage: resp.body && resp.body.usage, responseTimeMs: resp.responseTimeMs, durationMs: this.clock.now() - startedAt, elapsedPauseMs: elapsedPause };
     }
   }
 

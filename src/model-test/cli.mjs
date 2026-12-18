@@ -8,6 +8,7 @@ import { runAllStages } from "./stages-runner.mjs";
 import { fetchSources, readSources, writeSources } from "./sources.mjs";
 import { loadFixture, catalogueLabelWithoutBrackets } from "./stages.mjs";
 import { buildResultsJson, writeSummary, writeJudgePacket } from "./report.mjs";
+import { isInsideRepo } from "./runner.mjs";
 
 const STAGE_NAMES = ["probes", "selfguide", "research", "analyse", "decide", "press"];
 
@@ -67,8 +68,20 @@ async function cmdRun(args) {
     }
   }
   const maxRequests = args.flags["max-requests-per-model"] ? Number(args.flags["max-requests-per-model"]) : 30;
+  if (!Number.isInteger(maxRequests) || maxRequests < 1) {
+    console.error("error: --max-requests-per-model must be a whole number above 0");
+    process.exit(2);
+  }
   const outBase = args.flags.out || defaultOutDir();
+  if (isInsideRepo(outBase)) {
+    console.error("error: --out must not be inside the repository");
+    process.exit(2);
+  }
   let runId = args.flags.resume ? String(args.flags.resume) : newRunId();
+  if (!/^[A-Za-z0-9_-]+$/.test(runId)) {
+    console.error("error: run id may only contain letters, digits, - and _");
+    process.exit(2);
+  }
   const dir = path.join(outBase, runId);
   ensureDir(dir);
 

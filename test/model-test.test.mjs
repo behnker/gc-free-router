@@ -237,10 +237,10 @@ const model = "google/gemini-3.1-flash-lite";
 test("a 503 followed by 200 is retried and succeeds", async () => {
   await withRouter((req, res, body, hits) => {
     if (hits === 1) {
-      res.writeHead(503, { "content-type": "application/json", "x-gc-model": model });
+      res.writeHead(503, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
       res.end(JSON.stringify({ error: { code: "FREE_POOL_EXHAUSTED", message: "busy" } }));
     } else {
-      res.writeHead(200, { "content-type": "application/json", "x-gc-model": model });
+      res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
       res.end(JSON.stringify({
         choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }],
         usage: { completion_tokens: 5, prompt_tokens: 5, total_tokens: 10 },
@@ -257,7 +257,7 @@ test("a 503 followed by 200 is retried and succeeds", async () => {
 
 test("ten minutes of 503 records model unavailable", async () => {
   await withRouter((req, res) => {
-    res.writeHead(503, { "content-type": "application/json", "x-gc-model": model });
+    res.writeHead(503, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
     res.end(JSON.stringify({ error: { code: "FREE_POOL_EXHAUSTED", message: "busy" } }));
   }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-unavail-"));
@@ -271,7 +271,7 @@ test("ten minutes of 503 records model unavailable", async () => {
 
 test("a response whose x-gc-model differs scores 0 and is reported", async () => {
   await withRouter((req, res) => {
-    res.writeHead(200, { "content-type": "application/json", "x-gc-model": "nvidia/nvidia/nemotron-3-ultra-550b-a55b" });
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "nvidia", "x-gc-model": "nvidia/nemotron-3-ultra-550b-a55b" });
     res.end(JSON.stringify({
       choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }],
       usage: { completion_tokens: 5 },
@@ -287,7 +287,7 @@ test("a response whose x-gc-model differs scores 0 and is reported", async () =>
 
 test("--resume sends no request for a stage that already has a result", async () => {
   await withRouter((req, res) => {
-    res.writeHead(200, { "content-type": "application/json", "x-gc-model": model });
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
     res.end(JSON.stringify({
       choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }],
       usage: { completion_tokens: 5 },
@@ -304,7 +304,7 @@ test("--resume sends no request for a stage that already has a result", async ()
 
 test("--max-requests-per-model is never exceeded", async () => {
   await withRouter((req, res) => {
-    res.writeHead(200, { "content-type": "application/json", "x-gc-model": model });
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
     res.end(JSON.stringify({
       choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }],
       usage: { completion_tokens: 5 },
@@ -321,10 +321,10 @@ test("HTTP 400 on image or tool probe yields not supported, not a crash", async 
     const hasTool = Array.isArray(body.tools);
     const hasImage = body.messages && body.messages[0] && Array.isArray(body.messages[0].content);
     if (hasTool || hasImage) {
-      res.writeHead(400, { "content-type": "application/json", "x-gc-model": model });
+      res.writeHead(400, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
       res.end(JSON.stringify({ error: { message: "unsupported", code: "UNSUPPORTED" } }));
     } else {
-      res.writeHead(200, { "content-type": "application/json", "x-gc-model": model });
+      res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
       res.end(JSON.stringify({
         choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }],
         usage: { completion_tokens: 5 },
@@ -452,7 +452,7 @@ test("runner: a stream response is assembled into a chat completion", async () =
     + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n"
     + "data: [DONE]\n";
   await withRouter((req, res) => {
-    res.writeHead(200, { "content-type": "text/event-stream", "x-gc-model": model });
+    res.writeHead(200, { "content-type": "text/event-stream", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
     res.end(sse);
   }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-sse-"));
@@ -465,7 +465,7 @@ test("runner: a stream response is assembled into a chat completion", async () =
 
 test("runner: a malformed response (no string content) marks the stage unavailable", async () => {
   await withRouter((req, res) => {
-    res.writeHead(200, { "content-type": "application/json", "x-gc-model": model });
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
     res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: null } }] }));
   }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-malformed-"));
@@ -474,5 +474,79 @@ test("runner: a malformed response (no string content) marks the stage unavailab
     const recorded = JSON.parse(fs.readFileSync(path.join(dir, "runs", "google_gemini-3.1-flash-lite", "analyse.result.json"), "utf8"));
     assert.equal(recorded.status, "unavailable");
     assert.match(recorded.reason, /malformed/i);
+  });
+});
+
+test("A1: x-gc-provider + x-gc-model must equal the composite id exactly", async () => {
+  const cf = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+  await withRouter((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "cloudflare", "x-gc-model": "@cf/deepseek-ai/deepseek-v4.1-flash-1214" });
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }], usage: { completion_tokens: 5 } }));
+  }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-a1-"));
+    await runAllStages({ dir, model: cf, maxRequests: 30, stages: ["probes"], clock: fakeClock() });
+    const recorded = JSON.parse(fs.readFileSync(path.join(dir, "runs", cf.replace(/[^a-zA-Z0-9._-]/g, "_"), "probes.result.json"), "utf8"));
+    assert.ok(recorded.capability.speed.supported === true, `expected ok: ${JSON.stringify(recorded.capability.speed)}`);
+  });
+});
+
+test("A1: a 200 from a different provider fails (bare id elsewhere)", async () => {
+  await withRouter((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "groq", "x-gc-model": "gemini-3.1-flash-lite" });
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }], usage: { completion_tokens: 5 } }));
+  }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-a1-mismatch-"));
+    await runAllStages({ dir, model, maxRequests: 30, stages: ["probes"], clock: fakeClock() });
+    const recorded = JSON.parse(fs.readFileSync(path.join(dir, "runs", "google_gemini-3.1-flash-lite", "probes.result.json"), "utf8"));
+    const speed = recorded.capability && recorded.capability.speed;
+    assert.ok(speed && speed.servedByAnotherModel && /groq\/gemini-3.1-flash-lite/i.test(speed.servedByAnotherModel), JSON.stringify(speed));
+  });
+});
+
+test("A2: a cache-hit response is resent with a new user value", async () => {
+  const users = new Set();
+  await withRouter((req, res, body, hits) => {
+    users.add(body.user);
+    if (hits === 1) {
+      res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite", "x-gc-cache-hit": "true" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "cached answer" } }], usage: { completion_tokens: 5 } }));
+    } else {
+      res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "fresh answer" } }], usage: { completion_tokens: 5 } }));
+    }
+  }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-a2-"));
+    const clock = fakeClock();
+    await runAllStages({ dir, model, maxRequests: 30, stages: ["analyse"], clock });
+    assert.ok(users.size >= 2, `expected two distinct user values, got ${users.size}`);
+  });
+});
+
+test("A5: unreadable result file is treated as not done", async () => {
+  await withRouter((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }], usage: { completion_tokens: 5 } }));
+  }, async (hits) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-a5-"));
+    const mDir = path.join(dir, "runs", "google_gemini-3.1-flash-lite");
+    fs.mkdirSync(mDir, { recursive: true });
+    fs.writeFileSync(path.join(mDir, "analyse.result.json"), "{ not json");
+    await runAllStages({ dir, model, maxRequests: 30, stages: ["analyse"], clock: fakeClock() });
+    assert.ok(hits() >= 1, "unreadable result should be retried");
+  });
+});
+
+test("A5: cap is counted from prior sessions of the same run", async () => {
+  await withRouter((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "x-gc-provider": "google", "x-gc-model": "gemini-3.1-flash-lite" });
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "pong" } }], usage: { completion_tokens: 5 } }));
+  }, async (hits) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-mt-a5b-"));
+    const clock = fakeClock();
+    await runAllStages({ dir, model, maxRequests: 1, stages: ["probes"], clock });
+    const hitsAfterFirst = hits();
+    await runAllStages({ dir, model, maxRequests: 2, stages: ["probes"], clock });
+    // only 1 new request allowed by the cap (2 total minus 1 prior)
+    assert.ok(hits() - hitsAfterFirst <= 1, `new hits ${hits() - hitsAfterFirst}`);
   });
 });

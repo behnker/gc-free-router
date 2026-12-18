@@ -1,7 +1,7 @@
 // Stage execution: probes, selfguide, research, analyse, decide, press.
 import fs from "node:fs";
 import path from "node:path";
-import { Runner, BudgetExhaustedError, modelDir } from "./runner.mjs";
+import { Runner, BudgetExhaustedError, modelDir, countPriorRequests, writeJsonAtomic } from "./runner.mjs";
 import { sourcePackText } from "./sources.mjs";
 import { loadFixture, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildResearchPrompt, buildSelfguidePrompt, probeImageDataUrl, buildProbes, stripHtmlToText, catalogueLabelWithoutBrackets, extractJsonFromAnswer, bareJson } from "./stages.mjs";
 import { scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "./scoring.mjs";
@@ -14,8 +14,28 @@ function getFixture(name) {
   return FIXTURES[name];
 }
 
+function finishOf(resp) {
+  const ch = resp && resp.body && resp.body.choices && resp.body.choices[0];
+  return ch ? (ch.finish_reason || null) : null;
+}
+
+function usageOf(resp) {
+  if (!resp) return null;
+  const u = resp.usage || (resp.body && resp.body.usage);
+  return u || null;
+}
+
+function eventsOf(resp, extra) {
+  const ev = [];
+  if (extra && extra.servedByAnotherModel) ev.push(`served by another model (${extra.servedByAnotherModel})`);
+  if (extra && extra.unavailable) ev.push("model unavailable: exceeded 10-minute retry window");
+  if (extra && extra.malformed) ev.push("malformed response");
+  if (extra && extra.cacheHit) ev.push("not valid: cached answer");
+  return ev;
+}
+
 export async function runAllStages({ dir, model, maxRequests, stages, catalogLabel, clock }) {
-  const runner = new Runner({ dir, model, maxRequests: maxRequests ?? 30, clock });
+  const runner = new Runner({ dir, model, maxRequests: maxRequests ?? 30, clock, initialUsed: countPriorRequests(dir, model) });
   let sources = readSources(dir);
   const mDir = modelDir(dir, model);
   fs.writeFileSync(path.join(mDir, "model.json"), JSON.stringify({ model, label: catalogLabel, recorded_at: new Date().toISOString() }, null, 2));
@@ -23,8 +43,13 @@ export async function runAllStages({ dir, model, maxRequests, stages, catalogLab
   for (const stage of stages) {
     const resultPath = path.join(mDir, `${stage}.result.json`);
     if (fs.existsSync(resultPath)) {
-      // resume: skip stage that already has a recorded result
-      continue;
+      // resume: skip stage only if the recorded result reads cleanly
+      try {
+        JSON.parse(fs.readFileSync(resultPath, "utf8"));
+        continue;
+      } catch {
+        // unreadable: treat as not done
+      }
     }
     try {
       let result;
@@ -47,14 +72,14 @@ export async function runAllStages({ dir, model, maxRequests, stages, catalogLab
       }
       // runner cannot see live request count here if the stage threw; guard
       result.requests = runner.requestsUsed;
-      fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
+      writeJsonAtomic(resultPath, result);
     } catch (err) {
       if (err instanceof BudgetExhaustedError) {
         const result = { stage, model, status: "unavailable", reason: "max requests per model reached", requests: runner.requestsUsed, timedOut: false };
-        fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
+        writeJsonAtomic(resultPath, result);
       } else {
-        const result = { stage, model, status: "error", reason: String(err.message || err), requests: runner.requestsUsed };
-        fs.writeFileSync(resultPath, JSON.stringify(result, null, 2));
+        const result = { stage, model, status: "not finished", reason: String(err.message || err), requests: runner.requestsUsed };
+        writeJsonAtomic(resultPath, result);
       }
     }
   }
@@ -96,7 +121,7 @@ async function runProbes(runner, model, dir) {
       if (p.key === "speed") {
         const usage = resp.usage || (resp.body && resp.body.usage);
         const outTokens = usage && usage.completion_tokens;
-        const secs = (resp.durationMs || 0) / 1000;
+        const secs = ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000;
         outcome.supported = true;
         outcome.seconds = Number(secs.toFixed(2));
         outcome.tokensPerSecond = outTokens && secs > 0 ? Number((outTokens / secs).toFixed(2)) : null;
@@ -117,6 +142,7 @@ async function runProbes(runner, model, dir) {
         outcome.lastLineNumber = lastLine;
         outcome.finishReason = finish || null;
         outcome.evidence = `last line reached: ${lastLine}; finish_reason: ${finish || "unknown"}`;
+        outcome.seconds = ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000;
       } else if (p.key === "tool_call") {
         const toolCalls = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.tool_calls;
         let valid = false;
@@ -142,11 +168,22 @@ async function runProbes(runner, model, dir) {
         outcome.reason = hasRed ? "answered red" : "answer did not contain 'red'";
       }
     }
+    outcome.finishReason = outcome.finishReason || (resp && resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].finish_reason) || null;
+    outcome.retries = Math.max(0, (resp.attempts || 1) - 1);
     capability[p.key] = outcome;
     results.push(outcome);
   }
 
-  return { stage: "probes", model, status: "ok", capability, results };
+  const last = results[results.length - 1];
+  const seconds = results.reduce((a, r) => a + (r.seconds || 0), 0);
+  return {
+    stage: "probes", model, status: "ok", capability, results,
+    finish_reason: (results.find((r) => r.finishReason) || {}).finishReason || null,
+    seconds: Number(seconds.toFixed(2)),
+    tokens: results.reduce((a, r) => a + (r.outputTokens || 0), 0),
+    retries: results.reduce((a, r) => a + (r.attempts || 1) - 1, 0),
+    events: results.flatMap((r) => r.servedByAnotherModel ? [`served by another model (${r.servedByAnotherModel})`] : []).concat(results.filter((r) => r.unavailable).map(() => "model unavailable: exceeded 10-minute retry window")),
+  };
 }
 
 async function runSelfguide(runner, model, catalogLabel, dir) {
@@ -189,6 +226,15 @@ async function runSelfguide(runner, model, catalogLabel, dir) {
     q2_word_count: scoring ? scoring.q2_word_count : 0,
     score: scoring ? scoring.score : 0,
     items: scoring ? scoring.items : [],
+    finish_reason: q2Finish || null,
+    seconds: ((q1Resp.durationMs || 0) - (q1Resp.elapsedPauseMs || 0)) / 1000 + ((q2Resp.durationMs || 0) - (q2Resp.elapsedPauseMs || 0)) / 1000,
+    tokens: ((q1Resp.usage || q1Resp.body && q1Resp.body.usage) && (q1Resp.usage || q1Resp.body.usage).completion_tokens) + ((q2Resp.usage || q2Resp.body && q2Resp.body.usage) && (q2Resp.usage || q2Resp.body.usage).completion_tokens) || 0,
+    retries: (q1Resp.attempts || 1) - 1 + (q2Resp.attempts || 1) - 1,
+    events: [
+      q1Resp.servedByAnotherModel ? `served by another model (${q1Resp.servedByAnotherModel})` : null,
+      q2Resp.servedByAnotherModel ? `served by another model (${q2Resp.servedByAnotherModel})` : null,
+      q2Resp.unavailable ? "model unavailable" : null,
+    ].filter(Boolean),
   };
 }
 
@@ -217,6 +263,11 @@ async function runResearch(runner, model, dir, sources) {
     format_not_followed: !bareJson(text),
     score: scoring.score,
     items: scoring.items,
+    finish_reason: finishOf(resp),
+    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
+    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
+    retries: Math.max(0, (resp.attempts || 1) - 1),
+    events: eventsOf(resp, resp),
   };
 }
 
@@ -244,6 +295,11 @@ async function runAnalyse(runner, model, dir) {
     format_not_followed: !bareJson(text),
     score: scoring.score,
     items: scoring.items,
+    finish_reason: finishOf(resp),
+    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
+    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
+    retries: Math.max(0, (resp.attempts || 1) - 1),
+    events: eventsOf(resp, resp),
   };
 }
 
@@ -280,6 +336,11 @@ async function runDecide(runner, model, dir) {
     format_not_followed: !bareJson(text),
     score: scoring.score,
     items: scoring.items,
+    finish_reason: finishOf(resp),
+    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
+    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
+    retries: Math.max(0, (resp.attempts || 1) - 1),
+    events: eventsOf(resp, resp),
   };
 }
 
@@ -303,6 +364,11 @@ async function runPress(runner, model, dir) {
     answer_text: String(text || ""),
     score: scoring.score,
     items: scoring.items,
+    finish_reason: finishOf(resp),
+    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
+    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
+    retries: Math.max(0, (resp.attempts || 1) - 1),
+    events: eventsOf(resp, resp),
   };
 }
 
