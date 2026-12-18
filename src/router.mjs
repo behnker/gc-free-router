@@ -321,7 +321,7 @@ export function buildStatusPayload(
       ...resetInfo,
       usageState: !cfg.configured
         ? "pending"
-        : (pState.requestsToday > 0 || pState.lastUsedModel)
+        : pState.requestsToday > 0
           ? "active"
           : "idle",
       models: modelStatuses,

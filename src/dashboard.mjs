@@ -680,7 +680,7 @@ export function renderDashboardHtml() {
     <!-- TAB 3: MODEL ENCYCLOPEDIA & BENCHMARK -->
     <section class="tab-panel" id="tab-encyclopedia">
       <div class="glass-panel card" style="margin-bottom:14px;">
-        <h2><span>Head-to-Head Model Selector Benchmark (6 Workloads • 120 Simulated Requests)</span><span class="badge critical">Verified v2.2</span></h2>
+        <h2><span>Head-to-Head Model Selector Benchmark (6 Workloads • 120 Simulated Requests)</span><span class="badge critical">Verified v2.3.2</span></h2>
         <div class="card-sub" style="margin-bottom:10px;">Benchmarked deterministically across Mayor Critical ADRs, Proprietary Zero-Train Refactors, 3-Polecat 429 Burst Storms, 1M-Token Repo Synthesis, Witness Patrols, and 9,500-Neuron Cap Protection.</div>
         <div id="benchmark-wrap" style="overflow-x:auto;">Running head-to-head selector benchmark...</div>
       </div>
@@ -908,28 +908,23 @@ let latestData = null;
       },
       "Critical τ=0": {
         title: "Critical (τ=0) — Top-tier only",
-        body: "Only top-tier models may answer. In practice, the model name must contain 70b/120b/405b/550b, R1, Kimi-K3, Opus, Sonnet, GPT-5, Gemini-2.5-Pro, DeepSeek-V4 (non-flash), DeepSeek-chat or Qwen3-coder, or be flagged top-tier in the catalog. If none is available, the request fails (HTTP 503) instead of silently using a smaller model.",
+        body: "Only top-tier models may answer. In practice, the model name must contain 70b/120b/405b/550b, R1, Kimi-K3, Opus, Sonnet, GPT-5, Gemini-2.5-Pro, DeepSeek-V4 (non-flash), DeepSeek-chat or Qwen3-coder, or be flagged top-tier in the catalog. If none is available, the request fails (HTTP 503) instead of silently using a smaller model. τ is only a label; the router never measures it.",
         tip: "Gas City Tip: Pass header 'x-gc-tolerance: critical' or virtual model 'gc-critical' for ADRs, threat models, and security reviews."
       },
       "Strict": {
         title: "Strict (τ<0.02) — Prefer bigger models",
-        body: "The router tries the bigger standard/frontier models first and moves small fast models to the end of the queue, but it will still use them if nothing else is free. The recommendation panel hides the fast models completely, so the router and the panel behave differently.",
+        body: "The router tries the bigger standard/frontier models first and moves small fast models to the end of the queue, but it will still use them if nothing else is free. The recommendation panel hides the fast models completely, so the router and the panel behave differently. τ is only a label; the router never measures it.",
         tip: "Gas City Tip: Use for careful work where a slightly slower but stronger model is worth it."
       },
       "Moderate": {
         title: "Moderate (τ<0.05, default) — No quality filter",
-        body: "No quality filter. The router tries providers in its fixed priority order and uses the first one that has a key, is free and is not rate-limited. All current traffic uses this.",
+        body: "No quality filter. The router tries providers in its fixed priority order and uses the first one that has a key, is free and is not rate-limited. All current traffic uses this. τ is only a label; the router never measures it.",
         tip: "Gas City Tip: This is the default for most work."
       },
       "Lenient": {
         title: "Lenient (τ<0.10) — Fast models OK",
-        body: "Routing is identical to Moderate. Only the recommendation panel scores fast, cheap models a little higher.",
+        body: "Routing is identical to Moderate. Only the recommendation panel scores fast, cheap models a little higher. τ is only a label; the router never measures it.",
         tip: "Gas City Tip: Use for patrol/background work where cost matters more than quality."
-      },
-      "The τ number": {
-        title: "About τ (the number)",
-        body: "τ is only a label borrowed from another tool. The router never measures or compares it. It just names the four settings above: Critical, Strict, Moderate and Lenient.",
-        tip: "Gas City Tip: Do not read meaning into the number — read the gate name instead."
       },
       "5h Window": {
         title: "5-Hour Rolling Subscription Quota Window",
@@ -1014,7 +1009,7 @@ let latestData = null;
         moderate: { key: "Moderate", cls: "badge slate", html: "Moderate τ&lt;0.05" },
       };
       const m = map[t] || map.moderate;
-      return '<button type="button" class="' + m.cls + ' jargon-term" onclick="showJargon(\'' + m.key + '\', this)">' + m.html + '</button>';
+      return '<button type="button" class="' + m.cls + ' jargon-term" data-jargon="' + esc(m.key) + '" onclick="showJargon(this.dataset.jargon, this)">' + m.html + '</button>';
     }
 
     function fmtCountdownMs(targetMs, nowMs) {
@@ -1029,6 +1024,13 @@ let latestData = null;
       if (h > 0) return h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
       if (m > 0) return m + "m " + String(s).padStart(2, "0") + "s";
       return s + "s";
+    }
+
+    function fmtAge(ageSec) {
+      const s = Number(ageSec || 0);
+      if (s < 3600) return Math.max(1, Math.round(s / 60)) + "m";
+      if (s < 86400) return Math.round(s / 3600) + "h";
+      return Math.round(s / 86400) + "d";
     }
 
     function fmtLocalClock(targetMs) {
@@ -1147,7 +1149,7 @@ let latestData = null;
           const barPct = used == null ? 0 : used;
           const isUnknown = used == null;
           const badge = isUnknown ? "Unknown since reset — click Paste usage" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
-          const ageNote = bk.calibratedAtIso ? "Manual snapshot from " + esc(bk.calibratedAtIso) + (bk.ageSec != null ? " (" + esc(Math.round(bk.ageSec / 60)) + "m ago)" : "") : "";
+          const ageNote = bk.calibratedAtIso ? "Manual snapshot from " + esc(fmtLocalClock(bk.calibratedAtMs || Date.parse(bk.calibratedAtIso)) || bk.calibratedAtIso) + (bk.ageSec != null ? " (" + esc(fmtAge(bk.ageSec)) + " ago)" : "") : "";
           return (
             '<div class="sub-box">' +
               '<div class="row-between">' +
@@ -1560,8 +1562,8 @@ let latestData = null;
       const providerGroups = groupProviders(d.providers);
       const groupRows = [
         { key: "active", label: "In use" },
-        { key: "idle", label: "Configured, idle" },
-        { key: "pending", label: "Pending setup" },
+        { key: "idle", label: "Ready but not used" },
+        { key: "pending", label: "Pending – add a key" },
       ];
       let rows = "";
       for (const grp of groupRows) {
@@ -1648,7 +1650,8 @@ let latestData = null;
           if (!list || list.length === 0) return "";
           const items = list.map((p) => {
             if (p.usageState === "pending" || !p.configured) {
-              return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">— run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect</span></div>';
+              const link = p.signupUrl ? ' <a href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Sign up</a>' : '';
+              return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">— run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect' + link + '</span></div>';
             }
             return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span></div>';
           }).join("");

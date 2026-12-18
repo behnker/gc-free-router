@@ -26,11 +26,26 @@ function stopServer(server) {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
+const BLANK_PROVIDER_KEYS = {
+  CLOUDFLARE_API_TOKEN: "",
+  GROQ_API_KEY: "",
+  GEMINI_API_KEY: "",
+  NVIDIA_API_KEY: "",
+  ZAI_API_KEY: "",
+  KILO_API_KEY: "",
+  OPENCODE_API_KEY: "",
+  TOKENROUTER_API_KEY: "",
+  BLOCKRUN_API_KEY: "",
+  OPENROUTER_API_KEY: "",
+  OVHCLOUD_API_KEY: "",
+};
+
 test("1. Strict $0-only policy blocks paid/unlisted models with 403", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-test-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -72,6 +87,7 @@ test("2. Zero-key setup falls through cleanly to OVHcloud keyless anonymous sand
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
       GEMINI_API_KEY: "",
@@ -149,6 +165,7 @@ test("3. Automatic 429 + Retry-After cooldown failover works for both JSON and S
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "test-gemini-key",
       GROQ_API_KEY: "test-groq-key",
@@ -230,6 +247,7 @@ test("4. Cloudflare 9,500-Neuron watermark prevents Workers Paid overage billing
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       CF_NEURON_WATERMARK: "9500",
       CLOUDFLARE_API_TOKEN: "test-cf-key",
@@ -295,6 +313,7 @@ test("5. Privacy filter (gc-free-private) blocks oss-only providers & CF Gateway
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GEMINI_API_KEY: "gemini-secret",
       GROQ_API_KEY: "groq-upstream-secret",
       CLOUDFLARE_API_TOKEN: "cf-gateway-token",
@@ -355,6 +374,7 @@ test("6. Z.AI maxConcurrency=1 guardrail overflows simultaneous request to backu
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
       GEMINI_API_KEY: "",
@@ -458,6 +478,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     ledgerFilePath: path.join(tmpDir, "ledger1.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0",
       GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
@@ -470,6 +491,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger2.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0.05",
       GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
@@ -542,6 +564,7 @@ test("9. Active model & trainsOnData telemetry populated AND repo contains zero 
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -613,6 +636,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GROQ_API_KEY: "test-groq",
       GEMINI_API_KEY: "",
@@ -707,6 +731,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GC_PAID_DAILY_CAP_USD: "5.00",
       GEMINI_API_KEY: "gem-key",
@@ -802,6 +827,7 @@ test("12. Role suitability recommender & upstream model discovery retired-ID ski
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GROQ_API_KEY: "groq-key",
     },
   });
@@ -883,6 +909,7 @@ test("13. Critical (τ=0) quality gate refuses lightweight criticalEligible:fals
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "gem-key",
       GROQ_API_KEY: "groq-key",
@@ -978,6 +1005,7 @@ test("14. /v1/recommend?role=mayor&tolerance=critical returns tolerance, plain-E
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GROQ_API_KEY: "groq-key",
     },
   });
@@ -1028,6 +1056,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -1078,6 +1107,7 @@ test("16. /v1/model-guide exposes complete Model Capability & Unsuitability Ency
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1105,6 +1135,7 @@ test("17. /v1/collections exposes all 7 Templated Activity Packs across Free, Pa
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1132,6 +1163,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1167,6 +1199,7 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1279,6 +1312,7 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1295,7 +1329,7 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
     assert.ok(dictMatch, "JARGON_DICTIONARY must be present");
     const JARGON_DICTIONARY = new Function("return " + dictMatch[1])();
-    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient", "The τ number"]) {
+    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient"]) {
       assert.ok(JARGON_DICTIONARY[key], `dictionary missing ${key}`);
     }
     for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
@@ -1303,6 +1337,17 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     }
     for (const m of rendered.matchAll(/showJargon\('([^']+)'/g)) {
       assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
+    }
+    // R2: badge output for every gate must carry a data-jargon key that exists in the dictionary
+    const badgeStart2 = rendered.indexOf("function renderToleranceBadge");
+    const badgeEnd2 = rendered.indexOf("function fmtCountdownMs");
+    const badgeSeg2 = rendered.slice(badgeStart2, badgeEnd2).trim();
+    const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const renderToleranceBadge = new Function("esc", "return " + badgeSeg2)(esc);
+    for (const [gate, expected] of [["critical","Critical τ=0"],["strict","Strict"],["moderate","Moderate"],["lenient","Lenient"]]) {
+      const html = renderToleranceBadge(gate);
+      assert.ok(html.includes("data-jargon=\"" + expected + "\""), `badge for ${gate} must carry data-jargon="${expected}"`);
+      assert.ok(JARGON_DICTIONARY[expected], `dictionary missing badge key ${expected}`);
     }
     assert.match(rendered, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
 
@@ -1405,6 +1450,11 @@ test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status
     envFilePath: envFile,
     ledgerFilePath: ledgerFile,
     accountsCache: null,
+    envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
+      NVIDIA_API_KEY: "nv-test",
+      GROQ_API_KEY: "gq-test",
+    },
   });
   try {
     ledger.state.providers["nvidia"].requestsToday = 3;
@@ -1414,6 +1464,12 @@ test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status
     const byId = new Map(payload.providers.map((p) => [p.id, p]));
     assert.equal(byId.get("nvidia").usageState, "active");
     assert.equal(byId.get("groq").usageState, "idle");
+    // S4: lastUsedModel alone must not mark a provider active
+    ledger.state.providers["groq"].lastUsedModel = "llama-3.3-70b";
+    ledger.state.providers["groq"].requestsToday = 0;
+    const payloadIdle = buildStatusPayload(env, ledger);
+    const byIdIdle = new Map(payloadIdle.providers.map((p) => [p.id, p]));
+    assert.equal(byIdIdle.get("groq").usageState, "idle");
     assert.equal(byId.get("zai").usageState, "pending");
     assert.equal(byId.get("nvidia").usageState, "active");
     // GET /v1/status exposes the same
@@ -1430,5 +1486,15 @@ test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status
     }
   } finally {
     await stopServer(server);
+  }
+});
+
+test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors in emitted page)", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(scripts.length >= 1, "expected at least one <script> block");
+  for (const src of scripts) {
+    new Function(src); // throws on syntax error
   }
 });
