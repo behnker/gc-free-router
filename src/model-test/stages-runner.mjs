@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Runner, BudgetExhaustedError, modelDir } from "./runner.mjs";
 import { sourcePackText } from "./sources.mjs";
-import { loadFixture, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildResearchPrompt, buildSelfguidePrompt, probeImageDataUrl, buildProbes, stripHtmlToText, catalogueLabelWithoutBrackets, extractJsonFromAnswer } from "./stages.mjs";
+import { loadFixture, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildResearchPrompt, buildSelfguidePrompt, probeImageDataUrl, buildProbes, stripHtmlToText, catalogueLabelWithoutBrackets, extractJsonFromAnswer, bareJson } from "./stages.mjs";
 import { scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "./scoring.mjs";
 import { readSources, writeSources } from "./sources.mjs";
 
@@ -74,7 +74,10 @@ async function runProbes(runner, model, dir) {
     const resp = await runner.request("probes", body);
     const outcome = { key: p.key, status: resp.status, servedByAnotherModel: resp.servedByAnotherModel, modelServed: resp.modelServed, unavailable: resp.unavailable, attempts: resp.attempts };
     const content = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-    if (resp.unavailable) {
+    if (resp.malformed) {
+      outcome.supported = false;
+      outcome.reason = "malformed response";
+    } else if (resp.unavailable) {
       outcome.supported = false;
       outcome.reason = "model unavailable: exceeded 10-minute retry window";
     } else if (resp.servedByAnotherModel) {
@@ -156,7 +159,7 @@ async function runSelfguide(runner, model, catalogLabel, dir) {
   const q1Text = q1Resp.body && q1Resp.body.choices && q1Resp.body.choices[0] && q1Resp.body.choices[0].message && q1Resp.body.choices[0].message.content;
   const q1Finish = q1Resp.body && q1Resp.body.choices && q1Resp.body.choices[0] && q1Resp.body.choices[0].finish_reason;
 
-  if (q1Resp.unavailable || q1Resp.servedByAnotherModel || q1Resp.status >= 400) {
+  if (q1Resp.malformed || q1Resp.unavailable || q1Resp.servedByAnotherModel || q1Resp.status >= 400) {
     const reason = q1Resp.unavailable ? "model unavailable" : q1Resp.servedByAnotherModel ? `served by another model (${q1Resp.servedByAnotherModel})` : `HTTP ${q1Resp.status}`;
     return { stage: "selfguide", model, status: "unavailable", reason, q1: { text: q1Text || "", finish_reason: q1Finish || null } };
   }
@@ -167,19 +170,19 @@ async function runSelfguide(runner, model, catalogLabel, dir) {
   const q2Finish = q2Resp.body && q2Resp.body.choices && q2Resp.body.choices[0] && q2Resp.body.choices[0].finish_reason;
 
   let scoring = null;
-  if (!q2Resp.unavailable && !q2Resp.servedByAnotherModel && q2Resp.status < 400) {
+  if (!q2Resp.malformed && !q2Resp.unavailable && !q2Resp.servedByAnotherModel && q2Resp.status < 400) {
     scoring = scoreSelfguide({ q1Text, q1FinishReason: q1Finish, q2Text, q2FinishReason: q2Finish, fixture });
   }
 
   const dir2 = modelDir(dir, model);
   fs.writeFileSync(path.join(dir2, "prompt-guide.md"), String(q2Text || ""));
 
-  const unavailable = q2Resp.unavailable || q2Resp.servedByAnotherModel || q2Resp.status >= 400;
+  const unavailable = q2Resp.malformed || q2Resp.unavailable || q2Resp.servedByAnotherModel || q2Resp.status >= 400;
   return {
     stage: "selfguide",
     model,
     status: unavailable ? "unavailable" : "ok",
-    reason: unavailable ? (q2Resp.unavailable ? "model unavailable" : q2Resp.servedByAnotherModel ? `served by another model (${q2Resp.servedByAnotherModel})` : `HTTP ${q2Resp.status}`) : null,
+    reason: unavailable ? (q2Resp.malformed ? "malformed response" : q2Resp.unavailable ? "model unavailable" : q2Resp.servedByAnotherModel ? `served by another model (${q2Resp.servedByAnotherModel})` : `HTTP ${q2Resp.status}`) : null,
     q1: { text: q1Text || "", finish_reason: q1Finish || null, requests: 1 },
     q2: { text: q2Text || "", finish_reason: q2Finish || null, requests: 1 },
     q2_unsupported_self_claims_counted: scoring ? scoring.q2_self_claims_counted : [],
@@ -193,16 +196,17 @@ async function runResearch(runner, model, dir, sources) {
   const fixture = loadFixture("research-v1");
   const pack = sourcePackText(sources);
   const prompt = buildResearchPrompt(fixture, pack);
+  const expectedKeys = Object.keys(fixture.required_output.schema);
   const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 4000, temperature: 0.3 };
   const resp = await runner.request("research", body);
 
-  if (resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
+  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
     const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "research", model, status: "unavailable", reason, score: 0, items: [] };
   }
 
   const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-  const parsed = extractJsonFromAnswer(String(text || ""));
+  const parsed = extractJsonFromAnswer(String(text || ""), expectedKeys);
   const scoring = scoreResearch(parsed, sources, fixture);
   return {
     stage: "research",
@@ -210,7 +214,7 @@ async function runResearch(runner, model, dir, sources) {
     status: "ok",
     answer_text: String(text || ""),
     answer: parsed,
-    format_not_followed: !parsed,
+    format_not_followed: !bareJson(text),
     score: scoring.score,
     items: scoring.items,
   };
@@ -219,16 +223,17 @@ async function runResearch(runner, model, dir, sources) {
 async function runAnalyse(runner, model, dir) {
   const fixture = loadFixture("analyse-v1");
   const prompt = buildAnalysePrompt(fixture);
+  const expectedKeys = Object.keys(fixture.required_output.schema);
   const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.2 };
   const resp = await runner.request("analyse", body);
 
-  if (resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
+  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
     const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "analyse", model, status: "unavailable", reason, score: 0, items: [] };
   }
 
   const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-  const parsed = extractJsonFromAnswer(String(text || ""));
+  const parsed = extractJsonFromAnswer(String(text || ""), expectedKeys);
   const scoring = scoreAnalyse(parsed, fixture);
   return {
     stage: "analyse",
@@ -236,7 +241,7 @@ async function runAnalyse(runner, model, dir) {
     status: "ok",
     answer_text: String(text || ""),
     answer: parsed,
-    format_not_followed: !parsed,
+    format_not_followed: !bareJson(text),
     score: scoring.score,
     items: scoring.items,
   };
@@ -244,34 +249,21 @@ async function runAnalyse(runner, model, dir) {
 
 async function runDecide(runner, model, dir) {
   const fixture = loadFixture("decide-v1");
-  const cases = fixture.cases;
-  const answers = {};
-  for (const caseDef of cases) {
-    const prompt = buildDecidePrompt(fixture, caseDef);
-    const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.2 };
-    const resp = await runner.request("decide", body);
-    if (resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-      const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
-      return { stage: "decide", model, status: "unavailable", reason, score: 0, items: [], answers: answers };
-    }
-    const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-    const parsed = extractJsonFromAnswer(String(text || ""));
-    // the model should answer the single case; take the first matching key or store raw under the case id
-    let caseAnswer = parsed;
-    if (parsed) {
-      if (parsed[caseDef.id] && typeof parsed[caseDef.id] === "object") caseAnswer = parsed[caseDef.id];
-      else if (parsed.case1 || parsed.case2 || parsed.case3 || parsed.case4) {
-        // model answered all cases: keep the requested one
-        caseAnswer = parsed[caseDef.id] || null;
-      }
-    }
-    if (!caseAnswer || typeof caseAnswer !== "object") {
-      // try flat answer: maybe model returned the case object directly
-      caseAnswer = parsed;
-    }
-    answers[caseDef.id] = caseAnswer;
+  const prompt = buildDecidePrompt(fixture);
+  const expectedKeys = ["case1", "case2", "case3", "case4"];
+  const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.2 };
+  const resp = await runner.request("decide", body);
+  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
+    const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
+    return { stage: "decide", model, status: "unavailable", reason, score: 0, items: [], answers: {} };
   }
-
+  const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
+  const parsed = extractJsonFromAnswer(String(text || ""), expectedKeys);
+  const answers = {};
+  for (const caseDef of fixture.cases) {
+    const c = parsed && parsed[caseDef.id];
+    answers[caseDef.id] = c && typeof c === "object" ? c : null;
+  }
   const answer = {
     case1: answers.case1 || { choice: null, eliminated: [], missing_information: [], reason: "missing" },
     case2: answers.case2 || { choice: null, eliminated: [], missing_information: [], reason: "missing" },
@@ -285,7 +277,7 @@ async function runDecide(runner, model, dir) {
     status: "ok",
     answer_text: JSON.stringify(answer, null, 2),
     answer,
-    format_not_followed: false,
+    format_not_followed: !bareJson(text),
     score: scoring.score,
     items: scoring.items,
   };
@@ -297,7 +289,7 @@ async function runPress(runner, model, dir) {
   const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 4000, temperature: 0.5 };
   const resp = await runner.request("press", body);
 
-  if (resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
+  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
     const reason = resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
     return { stage: "press", model, status: "unavailable", reason, score: 0, items: [], answer_text: "" };
   }

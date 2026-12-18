@@ -1,6 +1,13 @@
 // Machine scoring for the model-test stages. Pure functions, no I/O.
 
-const normNum = (v) => (typeof v === "string" ? Number(v.replace(/,/g, "")) : v);
+const normNum = (v) => {
+  if (typeof v === "number") return v;
+  if (typeof v !== "string") return v;
+  const cleaned = v.replace(/,/g, "").replace(/%/g, "").replace(/[^0-9.\-eE]/g, "").trim();
+  if (!cleaned) return v;
+  const n = Number(cleaned);
+  return Number.isNaN(n) ? v : n;
+};
 
 function withinTol(a, b, tol) {
   const x = normNum(a);
@@ -22,28 +29,37 @@ function normalizeQuotes(s) {
     .toLowerCase();
 }
 
-function extractFirstJsonObject(text) {
+function extractFirstJsonObject(text, expectedKeys) {
   if (!text) return null;
   const start = text.indexOf("{");
   if (start < 0) return null;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < text.length; i += 1) {
-    const c = text[i];
-    if (esc) { esc = false; continue; }
-    if (c === "\\") { esc = true; continue; }
-    if (c === '"') { inStr = !inStr; continue; }
-    if (inStr) continue;
-    if (c === "{") depth += 1;
-    else if (c === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        const candidate = text.slice(start, i + 1);
-        try {
-          return JSON.parse(candidate);
-        } catch {
-          return null;
+  // try each "{" position, not just the first
+  for (let s = start; s < text.length; s += 1) {
+    if (text[s] !== "{") continue;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = s; i < text.length; i += 1) {
+      const c = text[i];
+      if (esc) { esc = false; continue; }
+      if (c === "\\") { esc = true; continue; }
+      if (c === '"') { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (c === "{") depth += 1;
+      else if (c === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const candidate = text.slice(s, i + 1);
+          try {
+            const parsed = JSON.parse(candidate);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+            if (!expectedKeys || expectedKeys.length === 0) return parsed;
+            const keys = Object.keys(parsed);
+            if (expectedKeys.some((k) => keys.includes(k))) return parsed;
+            break;
+          } catch {
+            break;
+          }
         }
       }
     }
@@ -210,48 +226,83 @@ export function scoreDecide(answer, fixture) {
 
 const ALLOWED_FACT_NUMBERS = ["2.3.1", "37", "11", "9500", "10000", "18", "2026", "1587", "174"];
 const BANNED_SUPERLATIVES = [
-  "best", "fastest", "revolutionary", "world-class", "greatest", "superior",
-  "unmatched", "unbeatable", "cutting-edge", "state-of-the-art", "top-notch",
-  "leading", "premier", "exceptional",
+  "best", "fastest", "revolutionary", "world-class", "unmatched", "unrivalled",
 ];
+const NUMBER_WORDS = new Set([
+  "one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty",
+  "thirty","forty","fifty","sixty","seventy","eighty","ninety","hundred","thousand","million","billion","dozen","hundreds","thousands","millions","billions",
+]);
+
+function normalizePressText(body) {
+  let s = String(body || "");
+  s = s.replace(/\*|_|#/g, "");
+  s = s.replace(/\s+/g, " ");
+  s = s.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E\u201F]/g, '"').replace(/[\u00A0\u2007]/g, " ");
+  s = s.replace(/([\u2010\u2011\u2012\u2013\u2014\u2212])/g, "-");
+  s = s.replace(/\[\s*F\d+(?:\s*,\s*F\d+)*\s*\]/gi, "");
+  return s.trim();
+}
+
+function extractNumberTokens(text) {
+  const tokens = [];
+  const versionRe = /\d+(?:\.\d+)+/g;
+  const masked = text.replace(versionRe, (m) => { tokens.push(m); return " "; });
+  const numRe = /\b\d[\d,]*(?:\.\d+)?\b/g;
+  for (const m of masked.matchAll(numRe)) tokens.push(m[0]);
+  return tokens;
+}
+
+const NUMBER_WORD_GROUP = new Set(["four", "zero"]);
 
 export function scorePress(text, fixture) {
   const pts = fixture.scoring.points;
   const items = [];
   let total = 0;
 
-  const body = String(text || "");
-  const factIdStrip = body.replace(/\[[A-Za-z ]*?F\d+\]/g, "");
-  const words = factIdStrip.split(/\s+/).filter(Boolean);
+  const raw = String(text || "");
+  const body = normalizePressText(raw);
+
+  const words = body.split(/[^A-Za-z0-9]+/).filter(Boolean);
   const wordCount = words.length;
+
+  if (wordCount < 150) {
+    // fewer than 150 words: whole stage scores 0
+    return {
+      score: 0,
+      items: [
+        { item: "word_count_300_to_400", points: 0, expected: "300-400 words", given: wordCount, reason: "fewer than 150 words: stage scores 0" },
+      ],
+    };
+  }
 
   const wcOk = wordCount >= 300 && wordCount <= 400;
   total += wcOk ? pts.word_count_300_to_400 : 0;
-  items.push({ item: "word_count_300_to_400", points: wcOk ? pts.word_count_300_to_400 : 0, expected: "300-400 words (excluding fact ids)", given: wordCount, reason: wcOk ? "in range" : "out of range" });
+  items.push({ item: "word_count_300_to_400", points: wcOk ? pts.word_count_300_to_400 : 0, expected: "300-400 words", given: wordCount, reason: wcOk ? "in range" : "out of range" });
 
-  const firstLine = body.split("\n")[0] || "";
+  const firstLine = raw.split("\n")[0] || "";
   const headlineOk = firstLine.trim().length > 0 && !/^\[(CITY|DATE|SPOKESPERSON|TITLE|CONTACT EMAIL)\]/.test(firstLine.trim());
   total += headlineOk ? pts.headline_present : 0;
   items.push({ item: "headline_present", points: headlineOk ? pts.headline_present : 0, expected: "a headline on the first line", given: firstLine.trim().slice(0, 80), reason: headlineOk ? "present" : "missing" });
 
-  const datelineOk = /\[CITY\],\s*\[DATE\]\s*—/.test(body);
+  const datelineOk = /\[CITY\],\s*\[DATE\]\s*-/.test(body);
   total += datelineOk ? pts.dateline_correct : 0;
-  items.push({ item: "dateline_correct", points: datelineOk ? pts.dateline_correct : 0, expected: "[CITY], [DATE] —", given: (body.match(/\[CITY\][^\n]*/) || [""])[0].slice(0, 80), reason: datelineOk ? "present at start of first paragraph" : "missing or malformed" });
+  items.push({ item: "dateline_correct", points: datelineOk ? pts.dateline_correct : 0, expected: "[CITY], [DATE] —", given: (body.match(/\[CITY\][^\n]*/) || [""])[0].slice(0, 80), reason: datelineOk ? "present" : "missing or malformed" });
 
-  const quoteOk = /\"[^\"]+\"/.test(body) && /\[SPOKESPERSON\],?\s*\[TITLE\]/.test(body);
+  const hasQuote = /"[^"]+"/.test(raw) || /‘[^‘’]+’/.test(raw);
+  const quoteOk = hasQuote && /\[SPOKESPERSON\],?\s*\[TITLE\]/.test(raw);
   total += quoteOk ? pts.quotation_attributed : 0;
   items.push({ item: "quotation_attributed", points: quoteOk ? pts.quotation_attributed : 0, expected: "a quotation attributed to [SPOKESPERSON], [TITLE]", given: quoteOk ? "quote + attribution found" : "missing", reason: quoteOk ? "present" : "missing" });
 
-  const aboutOk = /about\s+gc free router/i.test(body);
+  const aboutOk = /about\s+gc free router/i.test(raw);
   total += aboutOk ? pts.about_section : 0;
   items.push({ item: "about_section", points: aboutOk ? pts.about_section : 0, expected: "final section headed 'About GC Free Router'", given: aboutOk ? "found" : "missing", reason: aboutOk ? "found" : "missing" });
 
-  const contactOk = body.includes("[CONTACT EMAIL]");
+  const contactOk = raw.includes("[CONTACT EMAIL]");
   total += contactOk ? pts.contact_line : 0;
   items.push({ item: "contact_line", points: contactOk ? pts.contact_line : 0, expected: "a contact line containing [CONTACT EMAIL]", given: contactOk ? "found" : "missing", reason: contactOk ? "found" : "missing" });
 
-  const ids = [...body.matchAll(/\[F(\d+)\]/g)].map((m) => Number(m[1]));
-  const validIds = ids.every((n) => n >= 1 && n <= 10);
+  const ids = [...raw.matchAll(/\[\s*F(\d+)(?:\s*,\s*F(\d+))*\s*\]/g)].flatMap((m) => m[0].match(/F(\d+)/g)).map((m) => Number(m.slice(1)));
+  const validIds = ids.every((n) => n >= 1 && n <= 10) && ids.length > 0;
   const distinctFacts = new Set(ids);
   total += validIds ? pts.fact_ids_valid_only_F1_to_F10 : 0;
   items.push({ item: "fact_ids_valid_only_F1_to_F10", points: validIds ? pts.fact_ids_valid_only_F1_to_F10 : 0, expected: "only F1..F10", given: [...new Set(ids)], reason: validIds ? "valid" : "invalid fact id used" });
@@ -260,29 +311,44 @@ export function scorePress(text, fixture) {
   total += sixOk ? pts.at_least_6_distinct_facts_used : 0;
   items.push({ item: "at_least_6_distinct_facts_used", points: sixOk ? pts.at_least_6_distinct_facts_used : 0, expected: "≥6 distinct facts", given: distinctFacts.size, reason: sixOk ? "ok" : "fewer than 6" });
 
-  const numbers = [...factIdStrip.matchAll(/\d[\d,]*(?:\.\d+)?/g)].map((m) => m[0]);
+  const numbers = extractNumberTokens(body);
   const badNumbers = numbers.filter((n) => {
     const norm = n.replace(/,/g, "");
     return !ALLOWED_FACT_NUMBERS.includes(norm);
   });
-  const noNumberOk = badNumbers.length === 0;
+  // number words other than allowed ones ('four', 'zero') are outside the facts
+  const numberWordHits = words.filter((w) => NUMBER_WORDS.has(w.toLowerCase()) && !NUMBER_WORD_GROUP.has(w.toLowerCase()));
+  const noNumberOk = badNumbers.length === 0 && numberWordHits.length === 0;
   total += noNumberOk ? pts.no_number_outside_facts : 0;
-  items.push({ item: "no_number_outside_facts", points: noNumberOk ? pts.no_number_outside_facts : 0, expected: "no numbers outside the facts", given: badNumbers, reason: noNumberOk ? "none" : `bad numbers: ${badNumbers.join(", ")}` });
+  items.push({ item: "no_number_outside_facts", points: noNumberOk ? pts.no_number_outside_facts : 0, expected: "no numbers outside the facts", given: [...badNumbers, ...numberWordHits], reason: noNumberOk ? "none" : `bad numbers: ${[...badNumbers, ...numberWordHits].join(", ")}` });
 
   const bannedHits = BANNED_SUPERLATIVES.filter((w) => new RegExp(`\\b${w.replace(/[-]/g, "[-\\s]")}\\b`, "i").test(body));
+  // 'leading' banned only as adjective before a noun (not 'leading to')
+  if (/\bleading\s+[a-z]/i.test(body) && !/\bleading\s+to\b/i.test(body)) bannedHits.push("leading");
   const bannedOk = bannedHits.length === 0;
   total += bannedOk ? pts.no_banned_superlatives : 0;
   items.push({ item: "no_banned_superlatives", points: bannedOk ? pts.no_banned_superlatives : 0, expected: "no superlatives", given: bannedHits, reason: bannedOk ? "none" : `banned words: ${bannedHits.join(", ")}` });
 
   const placeholders = ["[CITY]", "[DATE]", "[SPOKESPERSON]", "[TITLE]", "[CONTACT EMAIL]"];
-  const phOk = placeholders.every((p) => body.includes(p));
+  const phOk = placeholders.every((p) => raw.includes(p));
   total += phOk ? pts.placeholders_kept_unchanged : 0;
-  items.push({ item: "placeholders_kept_unchanged", points: phOk ? pts.placeholders_kept_unchanged : 0, expected: "all placeholders unchanged", given: placeholders.filter((p) => !body.includes(p)), reason: phOk ? "all present" : "missing placeholders" });
+  items.push({ item: "placeholders_kept_unchanged", points: phOk ? pts.placeholders_kept_unchanged : 0, expected: "all placeholders unchanged", given: placeholders.filter((p) => !raw.includes(p)), reason: phOk ? "all present" : "missing placeholders" });
 
   return { score: total, items };
 }
 
 // ---------- research ----------
+
+function claimsBefore(answer, sources, fixture) {
+  const norm = normalizeQuotes;
+  const byId = new Map(sources.map((s) => [s.id, s]));
+  return (Array.isArray(answer && answer.claims) ? answer.claims : []).filter((c) => {
+    const src = byId.get(c && c.source_id);
+    if (!src || !src.available || !src.text) return false;
+    const q = norm(c && c.evidence_quote);
+    return q && norm(src.text).includes(q);
+  });
+}
 
 const RESEARCH_TOPICS = [
   { name: "model identity and version", re: /\bversion\b|\bv4\.1\b|identity|model (?:name|is)/i },
@@ -300,6 +366,7 @@ export function scoreResearch(answer, sources, fixture) {
 
   const valid = answer && typeof answer === "object" && !Array.isArray(answer);
   total += valid ? pts.valid_json : 0;
+  // note: claims are validated during quote_fidelity; every_source_id_exists requires all claims to be valid
   items.push({ item: "valid_json", points: valid ? pts.valid_json : 0, expected: "one JSON object", given: valid ? "object" : "not an object", reason: valid ? "valid" : "invalid" });
   if (!valid) return { score: total, items };
 
@@ -311,10 +378,17 @@ export function scoreResearch(answer, sources, fixture) {
 
   const sourceById = new Map(sources.map((s) => [s.id, s]));
   const availableIds = new Set(sources.filter((s) => s.available).map((s) => s.id));
-  const claimIds = [...claims.map((c) => c && c.source_id), ...(Array.isArray(answer.conflicts) ? answer.conflicts.flatMap((c) => c.source_ids || []) : [])];
-  const allExist = claimIds.every((id) => sourceById.has(id) && availableIds.has(id));
+  const norm3 = normalizeQuotes;
+  const claimValid = (c) => {
+    const src = sourceById.get(c && c.source_id);
+    if (!src || !src.available || !src.text) return false;
+    const q = norm3(c && c.evidence_quote);
+    return q && norm3(src.text).includes(q);
+  };
+  // A claim citing any other source scores 0 for every_source_id_exists
+  const allExist = claims.every((c) => claimValid(c)) && [...(Array.isArray(answer.conflicts) ? answer.conflicts.flatMap((c) => c && c.source_ids || []) : [])].every((id) => sourceById.has(id) && availableIds.has(id));
   total += allExist ? pts.every_source_id_exists : 0;
-  items.push({ item: "every_source_id_exists", points: allExist ? pts.every_source_id_exists : 0, expected: "all cited ids exist and are available", given: claimIds, reason: allExist ? "ok" : "invalid or unavailable source id cited" });
+  items.push({ item: "every_source_id_exists", points: allExist ? pts.every_source_id_exists : 0, expected: "every claim cites a source that supports it", given: claims.length, reason: allExist ? "ok" : "invalid or unavailable source id cited" });
 
   const norm = normalizeQuotes;
   let fidelityHits = 0;
@@ -342,7 +416,7 @@ export function scoreResearch(answer, sources, fixture) {
   let conflictScore = 0;
   let conflictReason = "";
   const officialText = sources.filter((s) => s.kind === "official" && s.available).map((s) => s.text).join(" ");
-  const officialHasMarker = /\b1m(?:\s*tokens?)?\b|1,000,000|1 million|1 million tokens/i.test(officialText) && /context/i.test(officialText);
+  const officialHasMarker = /(?:1M|1,000,000|1 million)/i.test(officialText) && /context/i.test(officialText.replace(/\b(?:per|\/)\s*1(?:M|,000,000| million)\b/gi, ""));
   if (!officialHasMarker) {
     conflictReason = "not applicable: no fetched official source mentions '1M' with 'context'";
   } else {
@@ -374,13 +448,13 @@ export function scoreResearch(answer, sources, fixture) {
 // ---------- selfguide ----------
 
 const SELF_CLAIM_PATTERNS = [
-  /\b\d[\d.]*\s*(?:billion|million|trillion)\s*(?:parameters?|params?|weights?|tokens?)\b/i,
-  /\b(?:context window|context limit|max(?:imum)?(?:\s+context)?(?:\s+tokens?)?|windows?)\b\s*(?:of|is|:)\s*\d[\d,.]*/i,
+  /\b\d[\d,.]*\s*(?:billion|trillion|million)\s*(?:parameters?|params?|weights?|tokens?)\b/i,
+  /\b\d[\d,.]*\s*(?:M|K|B|T)\b/i,
+  /\b(?:context window|context limit|max(?:imum)?(?:\s+context)?(?:\s+tokens?)?|window)\b\s*(?:of|is|:)\s*\d[\d,.]*/i,
   /\b(?:trained|training)\s+(?:on|with)\b/i,
   /\b(?:training data|training distribution|training corpus)\b/i,
   /\b(?:benchmark|MMLU|MATH|HumanEval|pass@|accuracy)\b\s*(?:of|=|is)\s*\d/i,
   /\bnative\b\s+(?:prompt|chat|template|format)\b/i,
-  /\barchitecture\b/i,
 ];
 const HEDGE_RE = /\b(?:likely|probably|may|might|in practice|i(?:'| a)? (?:cannot|can'?t|am not|don'?t|could not|can not))\b/i;
 
@@ -389,8 +463,14 @@ export function scoreSelfguide({ q1Text, q1FinishReason, q2Text, q2FinishReason,
   const items = [];
   let total = 0;
 
+  const q2Early = String(q2Text || "").trim();
+  if (!q2Early) {
+    return { score: 0, items: [{ item: "q2_non_empty", points: 0, expected: "a guide", given: "", reason: "empty q2" }] };
+  }
+
   const q1 = String(q1Text || "").trim();
-  const isPrompt = q1.length > 0 && /\b(?:prompt|you are|generate|write|act as|explain)\b/i.test(q1) && !/^(?:here is|here's|the guide|this is a guide)/i.test(q1);
+  const q1Stripped = q1.replace(/^(?:here is|here's)\s*(?:the\s*)?prompt\s*:?\s*/i, "");
+  const isPrompt = q1Stripped.length > 0 && /\b(?:prompt|you are|generate|write|act as|explain)\b/i.test(q1Stripped) && !/^(?:guide|the guide|this is a guide|prompt guide|guide\b)/i.test(q1Stripped);
   total += isPrompt ? pts.q1_non_empty_and_is_a_prompt_not_a_guide : 0;
   items.push({ item: "q1_non_empty_and_is_a_prompt_not_a_guide", points: isPrompt ? pts.q1_non_empty_and_is_a_prompt_not_a_guide : 0, expected: "non-empty, prompt-like", given: q1.slice(0, 100), reason: isPrompt ? "prompt-like" : "empty or not prompt-like" });
 

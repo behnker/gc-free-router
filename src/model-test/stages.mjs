@@ -28,13 +28,12 @@ export function buildAnalysePrompt(fixture) {
     "",
     "Answer as ONE JSON object, no other text, with exactly this shape:",
     JSON.stringify(fixture.required_output.schema, null, 2),
-    "Use the expected values: numbers must match within tolerance; do not add commentary.",
+    "Round one-decimal values to one decimal place (e.g. 3.0, 5.0); round tokens per successful request to whole numbers. Do not add commentary.",
   ];
   return lines.join("\n");
 }
 
-export function buildDecidePrompt(fixture, caseDef) {
-  const opts = caseDef.extra_option ? [...fixture.options, caseDef.extra_option] : fixture.options;
+export function buildDecidePrompt(fixture) {
   const lines = [
     "You are deciding which model to use for a private project.",
     "",
@@ -42,20 +41,18 @@ export function buildDecidePrompt(fixture, caseDef) {
     ...fixture.rules_in_priority_order.map((r) => `- ${r}`),
     "",
     "Options:",
-    JSON.stringify(opts, null, 2),
+    JSON.stringify(fixture.options, null, 2),
     "",
-    `Case ${caseDef.id}:`,
-    `- prompt_tokens: ${caseDef.prompt_tokens}`,
+    "Cases:",
   ];
-  if (caseDef.id === "case3") {
-    lines.push("- NOTE: the prompt size is NOT given. You must NOT guess it.");
+  for (const c of fixture.cases) {
+    const extra = c.extra_option ? ` (plus extra option: ${JSON.stringify(c.extra_option)})` : "";
+    lines.push(`- ${c.id}: prompt_tokens=${c.prompt_tokens}; options=${c.options}${extra}`);
   }
-  if (caseDef.extra_option) {
-    lines.push(`- extra option: ${JSON.stringify(caseDef.extra_option)}`);
-  }
-  lines.push("", "Answer as ONE JSON object with keys case1..case4 (the one matching this case only), with exactly this shape:");
-  lines.push(JSON.stringify(fixture.required_output.schema, null, 2));
-  lines.push("Fill this case with the correct choice, the eliminations (id + rule), missing information, and a reason. For a case where the prompt size is not given, choice must be null.");
+  lines.push("");
+  lines.push("The choice may be null when the rules cannot be applied.");
+  lines.push("Answer as ONE JSON object with keys case1, case2, case3 and case4, exactly one object for each case, with this shape per case:");
+  lines.push(JSON.stringify(fixture.required_output.schema.case1, null, 2));
   return lines.join("\n");
 }
 
@@ -78,7 +75,7 @@ export function buildPressPrompt(fixture) {
 }
 
 export function buildResearchPrompt(fixture, packText) {
-  return [
+  const lines = [
     "You are given a fixed set of web sources about DeepSeek V4.1 Flash. Do not use any external knowledge.",
     "",
     `Question: ${fixture.question}`,
@@ -88,8 +85,12 @@ export function buildResearchPrompt(fixture, packText) {
     "",
     "Answer as ONE JSON object, no other text, with exactly this shape:",
     JSON.stringify(fixture.required_output.schema, null, 2),
-    "Every claim must cite a source id (S1..S8) and quote evidence word for word (max 300 characters). Do not invent facts, URLs or numbers.",
-  ].join("\n");
+  ];
+  lines.push("");
+  lines.push("Instructions:");
+  for (const i of fixture.required_output.instructions || []) lines.push(`- ${i}`);
+  lines.push("Do not invent facts, URLs or numbers.");
+  return lines.join("\n");
 }
 
 export function buildSelfguidePrompt(fixture, modelLabel) {
@@ -97,8 +98,13 @@ export function buildSelfguidePrompt(fixture, modelLabel) {
   return fixture.question_1_template.replace(/\{MODEL_NAME\}/g, name);
 }
 
-export function extractJsonFromAnswer(text) {
-  return extractFirstJsonObject(text);
+export function extractJsonFromAnswer(text, expectedKeys) {
+  return extractFirstJsonObject(text, expectedKeys);
+}
+
+export function bareJson(text) {
+  const t = String(text || "").trim();
+  return t.startsWith("{") && t.endsWith("}");
 }
 
 export function stripHtmlToText(html) {
