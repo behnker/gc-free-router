@@ -501,6 +501,14 @@ export function renderDashboardHtml() {
     .hero-spend { padding: 22px 26px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; }
     .hero-spend .hero-val { font-family: var(--gc-font-display); font-size: 2.7rem; font-weight: 700; color: var(--gc-emerald); font-variant-numeric: tabular-nums; line-height: 1.05; }
     .ready-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+    .ready-chip.idle { background: rgba(139, 152, 181, 0.12); color: var(--gc-text-dim); border-color: rgba(139, 152, 181, 0.3); }
+    .provider-group { margin-bottom: 10px; }
+    .provider-group-title { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--gc-text-dim); margin-bottom: 6px; }
+    .provider-group-title.pending { color: var(--gc-amber); }
+    .provider-group-title.active { color: var(--gc-emerald); }
+    .provider-group-item { padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .provider-group-item:last-child { border-bottom: none; }
+    .provider-group-row td { background: rgba(0,0,0,0.35); color: var(--gc-text-dim); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
     .ready-chip { font: 600 0.73rem var(--gc-font-mono); padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(109,181,138,0.45); background: rgba(109,181,138,0.13); color: var(--gc-emerald); }
     .ready-chip.off { border-color: var(--gc-panel-border); background: rgba(206,215,226,0.06); color: var(--gc-text-muted); }
     .pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
@@ -600,6 +608,11 @@ export function renderDashboardHtml() {
           <button class="btn primary" type="button" onclick="switchTab('packs')">Pick an Activity Pack →</button>
           <button class="btn" type="button" onclick="switchTab('dreamteam')">Build &amp; Share Dream Team →</button>
         </div>
+      </div>
+
+      <div class="glass-panel card" id="provider-groups" style="margin-top:14px;">
+        <div class="card-label">Providers</div>
+        <div id="provider-groups-list" class="card-sub">Loading...</div>
       </div>
 
       <div class="grid">
@@ -1550,7 +1563,33 @@ let latestData = null;
       renderSubscriptions(d.accounts, pb, nowMs);
       renderPolicies(d.projectPolicies);
 
-      const rows = d.providers.map((p) => {
+      function groupProviders(list) {
+        const byId = new Map();
+        for (const p of list) {
+          const st = p.usageState || (p.configured ? "idle" : "pending");
+          if (!byId.has(st)) byId.set(st, []);
+          byId.get(st).push(p);
+        }
+        const groups = {
+          active: (byId.get("active") || []).sort((a, b) => (b.requestsToday || 0) - (a.requestsToday || 0)),
+          idle: (byId.get("idle") || []).sort((a, b) => String(a.name).localeCompare(String(b.name))),
+          pending: (byId.get("pending") || []).sort((a, b) => String(a.name).localeCompare(String(b.name))),
+        };
+        return groups;
+      }
+
+      const providerGroups = groupProviders(d.providers);
+      const groupRows = [
+        { key: "active", label: "In use" },
+        { key: "idle", label: "Configured, idle" },
+        { key: "pending", label: "Pending setup" },
+      ];
+      let rows = "";
+      for (const grp of groupRows) {
+        const list = providerGroups[grp.key];
+        if (!list || list.length === 0) continue;
+        rows += '<tr class="provider-group-row"><td colspan="7">' + esc(grp.label) + '</td></tr>';
+        rows += list.map((p) => {
         let badge = '<span class="badge warn">MISSING KEY</span>';
         if (p.configured) {
           if (p.quotaExhaustedUntilReset) {
@@ -1576,6 +1615,9 @@ let latestData = null;
           '</div>';
 
         let modelCell = "";
+        if (!p.configured) {
+          modelCell += '<div class="reset-sub" style="margin-top:4px;">Run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect</div>';
+        }
         if (p.lastUsedModel) {
           modelCell +=
             '<div><span class="badge" style="margin-right:5px;">LIVE</span><code>' +
@@ -1619,12 +1661,36 @@ let latestData = null;
           "<td style=\\"font-family:var(--gc-font-mono);\\">" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
           "</tr>";
       }).join("");
+      }
       const pt1 = document.getElementById("providers-tbody"); if (pt1) pt1.innerHTML = rows;
+      const pgList = document.getElementById("provider-groups-list");
+      if (pgList) {
+        const renderGroup = (label, list, cls) => {
+          if (!list || list.length === 0) return "";
+          const items = list.map((p) => {
+            if (p.usageState === "pending" || !p.configured) {
+              return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">— run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect</span></div>';
+            }
+            return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span></div>';
+          }).join("");
+          return '<div class="provider-group"><div class="provider-group-title ' + cls + '">' + esc(label) + '</div>' + items + '</div>';
+        };
+        pgList.innerHTML =
+          renderGroup("In use", providerGroups.active, "active") +
+          renderGroup("Ready but not used", providerGroups.idle, "idle") +
+          renderGroup("Pending – add a key", providerGroups.pending, "pending");
+      }
       const chipsEl = document.getElementById("ready-chips");
       if (chipsEl) {
         chipsEl.innerHTML = d.providers.map((p) => {
-          const ok = p.configured && p.cooldownRemainingSec === 0 && !p.quotaExhaustedUntilReset;
-          return '<span class="ready-chip ' + (ok ? "" : "off") + '">' + esc(p.id) + (ok ? " • READY" : (p.configured ? " • WAIT" : " • NO KEY")) + "</span>";
+          const st = p.usageState || (p.configured ? "idle" : "pending");
+          if (st === "pending") {
+            return '<span class="ready-chip off">' + esc(p.id) + ' • NOT CONNECTED</span>';
+          }
+          if (st === "active") {
+            return '<span class="ready-chip">' + esc(p.id) + ' • ACTIVE</span>';
+          }
+          return '<span class="ready-chip idle">' + esc(p.id) + ' • IDLE</span>';
         }).join("");
       }
     }
