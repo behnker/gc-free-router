@@ -25,6 +25,7 @@ import {
 } from "./dream-team.mjs";
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
+import { SpreadState } from "./spread.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
@@ -76,6 +77,7 @@ export function createRouterServer(options = {}) {
   const timeoutMs = options.timeoutMs || 45000;
 
   const ledger = options.ledger || new QuotaLedger(ledgerFilePath);
+  const spreadState = options.spreadState || new SpreadState();
   const inflightTracker = options.inflightTracker || new InflightTracker();
   const auditStore = options.auditStore || new AuditStore(auditFilePath);
   const policyStore =
@@ -597,6 +599,7 @@ export function createRouterServer(options = {}) {
           policyStore,
           discoveryStore,
           timeoutMs,
+          spreadState,
         });
         return;
       }
@@ -653,6 +656,7 @@ export function createRouterServer(options = {}) {
   return {
     server,
     ledger,
+    spreadState,
     inflightTracker,
     auditStore,
     policyStore,

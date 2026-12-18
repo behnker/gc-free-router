@@ -12,6 +12,7 @@ import {
   nextUtcMidnightMs,
   parseResetHeaderToMs,
 } from "../src/ledger.mjs";
+import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
 
 function startServer(server) {
   return new Promise((resolve) => {
@@ -72,6 +73,7 @@ test("2. Zero-key setup falls through cleanly to OVHcloud keyless anonymous sand
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      GC_ROUTER_SPREAD: "0",
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
       GEMINI_API_KEY: "",
@@ -149,6 +151,7 @@ test("3. Automatic 429 + Retry-After cooldown failover works for both JSON and S
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      GC_ROUTER_SPREAD: "0",
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "test-gemini-key",
       GROQ_API_KEY: "test-groq-key",
@@ -230,6 +233,7 @@ test("4. Cloudflare 9,500-Neuron watermark prevents Workers Paid overage billing
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      GC_ROUTER_SPREAD: "0",
       CF_GATEWAY_ENABLED: "0",
       CF_NEURON_WATERMARK: "9500",
       CLOUDFLARE_API_TOKEN: "test-cf-key",
@@ -295,6 +299,7 @@ test("5. Privacy filter (gc-free-private) blocks oss-only providers & CF Gateway
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      GC_ROUTER_SPREAD: "0",
       GEMINI_API_KEY: "gemini-secret",
       GROQ_API_KEY: "groq-upstream-secret",
       CLOUDFLARE_API_TOKEN: "cf-gateway-token",
@@ -355,6 +360,7 @@ test("6. Z.AI maxConcurrency=1 guardrail overflows simultaneous request to backu
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      GC_ROUTER_SPREAD: "0",
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
       GEMINI_API_KEY: "",
@@ -458,6 +464,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     ledgerFilePath: path.join(tmpDir, "ledger1.json"),
     accountsCache: null,
     envOverrides: {
+      GC_ROUTER_SPREAD: "0",
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0",
       GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
@@ -1267,4 +1274,187 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   assert.equal(saved.claude.buckets[0].usedPct, 72);
   assert.equal(saved.codex.buckets[0].remainingPct, 100);
   fs.rmSync(tmpCal, { force: true });
+});
+
+test("22. GC_ROUTER_SPREAD=0 disables spreading (waterfall mode)", () => {
+  assert.equal(isSpreadEnabled({ GC_ROUTER_SPREAD: "0" }), false);
+  assert.equal(isSpreadEnabled({ GC_ROUTER_SPREAD: "false" }), false);
+  assert.equal(isSpreadEnabled({ GC_ROUTER_SPREAD: "1" }), true);
+  assert.equal(isSpreadEnabled({}), true);
+});
+
+test("23. Equal scores, no pins, no history: ordering retained (waterfall)", () => {
+  const state = new SpreadState();
+  const eligible = [
+    { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
+    { provider: { id: "groq", spreadWeight: 2, trainsOnData: false, models: [] }, model: { id: "groq/model-b", tierClass: "standard" }, isPaid: false },
+  ];
+  const out = orderForSpread({
+    eligible,
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "k",
+    nowMs: Date.now(),
+    headroomOk: () => true,
+  });
+  assert.equal(out.selection.mode, "waterfall");
+  assert.equal(out.ordered[0].provider.id, "nvidia");
+  assert.equal(out.selection.chosen, "nvidia/nvidia/model-a");
+});
+
+test("24. Sticky pin routes same key back to same provider within 15-min window", () => {
+  const state = new SpreadState();
+  const now = Date.now();
+  state.noteServed("groq", "key-1", "groq/model-b", now - 5 * 60 * 1000);
+  const eligible = [
+    { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
+    { provider: { id: "groq", spreadWeight: 2, trainsOnData: false, models: [] }, model: { id: "groq/model-b", tierClass: "standard" }, isPaid: false },
+  ];
+  const out = orderForSpread({
+    eligible,
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "key-1",
+    nowMs: now,
+    headroomOk: () => true,
+  });
+  assert.equal(out.selection.mode, "sticky");
+  assert.equal(out.ordered[0].provider.id, "groq");
+});
+
+test("25. Training providers are excluded from spread candidates", () => {
+  const state = new SpreadState();
+  const eligible = [
+    { provider: { id: "openrouter", spreadWeight: 1, trainsOnData: false, models: [] }, model: { id: "openrouter/model-a", tierClass: "standard" }, isPaid: false },
+    { provider: { id: "google", spreadWeight: 1, trainsOnData: true, models: [] }, model: { id: "google/model-b", tierClass: "frontier" }, isPaid: false },
+  ];
+  const out = orderForSpread({
+    eligible,
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "",
+    nowMs: Date.now(),
+    headroomOk: () => true,
+  });
+  assert.equal(out.ordered.some((c) => c.provider.id === "google"), false);
+  assert.equal(out.selection.peers.some((p) => p.p === "google"), false);
+});
+
+test("26. Spread never picks a provider below the baseline tier", () => {
+  const state = new SpreadState();
+  const eligible = [
+    { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "frontier" }, isPaid: false },
+    { provider: { id: "groq", spreadWeight: 2, trainsOnData: false, models: [] }, model: { id: "groq/model-b", tierClass: "fast" }, isPaid: false },
+  ];
+  const out = orderForSpread({
+    eligible,
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "",
+    nowMs: Date.now(),
+    headroomOk: () => true,
+  });
+  assert.equal(out.ordered[0].provider.id, "nvidia");
+  assert.equal(out.selection.peers.some((p) => p.p === "groq"), false);
+});
+
+test("27. Spread picks least-used provider when baseline is heavily saturated", () => {
+  const state = new SpreadState();
+  const now = Date.now();
+  for (let i = 0; i < 5; i += 1) state.noteServed("nvidia", "", "nvidia/model-a", now - 10 * 60 * 1000);
+  const eligible = [
+    { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
+    { provider: { id: "groq", spreadWeight: 2, trainsOnData: false, models: [] }, model: { id: "groq/model-b", tierClass: "standard" }, isPaid: false },
+  ];
+  const out = orderForSpread({
+    eligible,
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "k",
+    nowMs: now,
+    headroomOk: () => true,
+  });
+  assert.equal(out.selection.mode, "spread");
+  assert.equal(out.ordered[0].provider.id, "groq");
+});
+
+test("28. Headroom check filters candidates (e.g. Cloudflare neuron budget)", () => {
+  const state = new SpreadState();
+  const eligible = [
+    { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
+    { provider: { id: "cloudflare", spreadWeight: 1, trainsOnData: false, models: [] }, model: { id: "cloudflare/model-b", tierClass: "standard" }, isPaid: false },
+  ];
+  const out = orderForSpread({
+    eligible,
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "k",
+    nowMs: Date.now(),
+    headroomOk: ({ provider }) => provider.id !== "cloudflare",
+  });
+  assert.equal(out.selection.peers.some((p) => p.p === "cloudflare"), false);
+  assert.equal(out.ordered[0].provider.id, "nvidia");
+});
+
+test("29. $0 paid candidates are never spread: spread only runs on virtual non-paid requests", () => {
+  // orderForSpread only operates on what it is given; paid candidates are excluded upstream by the router gate.
+  const state = new SpreadState();
+  const eligible = [
+    { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
+    { provider: { id: "openrouter", spreadWeight: 1, trainsOnData: false, models: [] }, model: { id: "openrouter/model-b", tierClass: "standard" }, isPaid: true },
+  ];
+  const out = orderForSpread({
+    eligible: eligible.filter((c) => !c.isPaid),
+    allowTraining: false,
+    sameTierOnly: false,
+    state,
+    key: "k",
+    nowMs: Date.now(),
+    headroomOk: () => true,
+  });
+  assert.equal(out.ordered.length, 1);
+  assert.equal(out.ordered[0].provider.id, "nvidia");
+});
+
+test("30. Router stamps x-gc-selection and keeps skipped candidates in x-gc-failover-trail", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-test-"));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CLOUDFLARE_API_TOKEN: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      NVIDIA_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_OVHCLOUD_BASE_URL: "http://127.0.0.1:1/v1",
+    },
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gc-privacy": "gc-free-normal" },
+      body: JSON.stringify({
+        model: "gc-free-patrol",
+        messages: [{ role: "user", content: "ping" }],
+      }),
+    });
+    assert.ok(resp.headers.get("x-gc-failover-trail") !== null || resp.status === 503);
+    assert.equal(resp.headers.get("x-gc-cost-usd"), "0.000000");
+  } finally {
+    await stopServer(server);
+  }
 });

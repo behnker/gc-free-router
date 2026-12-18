@@ -10,6 +10,7 @@ export const PROVIDERS = {
   cloudflare: {
     id: "cloudflare",
     name: "Cloudflare Workers AI",
+    spreadWeight: 1,
     signupUrl: "https://dash.cloudflare.com/profile/api-tokens",
     envKey: "CLOUDFLARE_API_TOKEN",
     keylessAllowed: false,
@@ -37,6 +38,7 @@ export const PROVIDERS = {
     },
     models: [
       {
+        // Retired upstream as of the 2026-12-16 Cloudflare sync (not present in the live list).
         id: "@cf/meta/llama-3.1-8b-instruct-fast",
         label: "Llama 3.1 8B Instruct Fast (Ultra-Low Neurons)",
         rings: ["patrol"],
@@ -102,6 +104,7 @@ export const PROVIDERS = {
   groq: {
     id: "groq",
     name: "Groq LPU Cloud",
+    spreadWeight: 2,
     signupUrl: "https://console.groq.com/keys",
     envKey: "GROQ_API_KEY",
     keylessAllowed: false,
@@ -162,6 +165,7 @@ export const PROVIDERS = {
   google: {
     id: "google",
     name: "Google AI Studio (Gemini)",
+    spreadWeight: 1,
     signupUrl: "https://aistudio.google.com/apikey",
     envKey: "GEMINI_API_KEY",
     keylessAllowed: false,
@@ -235,6 +239,7 @@ export const PROVIDERS = {
   nvidia: {
     id: "nvidia",
     name: "NVIDIA NIM Build",
+    spreadWeight: 4,
     signupUrl: "https://build.nvidia.com/settings/api-keys",
     envKey: "NVIDIA_API_KEY",
     keylessAllowed: false,
@@ -377,6 +382,7 @@ export const PROVIDERS = {
   zai: {
     id: "zai",
     name: "Z.AI (Zhipu GLM)",
+    spreadWeight: 1,
     signupUrl: "https://z.ai/manage-apikey/apikey-list",
     envKey: "ZAI_API_KEY",
     keylessAllowed: false,
@@ -418,6 +424,7 @@ export const PROVIDERS = {
   kilo: {
     id: "kilo",
     name: "Kilo AI Gateway",
+    spreadWeight: 1,
     signupUrl: "https://app.kilo.ai/",
     envKey: "KILO_API_KEY",
     keylessAllowed: false,
@@ -449,6 +456,7 @@ export const PROVIDERS = {
   opencode: {
     id: "opencode",
     name: "OpenCode Console (Zen)",
+    spreadWeight: 1,
     signupUrl: "https://opencode.ai/",
     envKey: "OPENCODE_API_KEY",
     keylessAllowed: false,
@@ -480,6 +488,7 @@ export const PROVIDERS = {
   tokenrouter: {
     id: "tokenrouter",
     name: "TokenRouter",
+    spreadWeight: 1,
     signupUrl: "https://tokenrouter.com/",
     envKey: "TOKENROUTER_API_KEY",
     keylessAllowed: false,
@@ -511,6 +520,7 @@ export const PROVIDERS = {
   blockrun: {
     id: "blockrun",
     name: "BlockRun",
+    spreadWeight: 1,
     signupUrl: "https://blockrun.ai/",
     envKey: "BLOCKRUN_API_KEY",
     keylessAllowed: false,
@@ -542,6 +552,7 @@ export const PROVIDERS = {
   ovhcloud: {
     id: "ovhcloud",
     name: "OVHcloud AI Endpoints",
+    spreadWeight: 1,
     signupUrl: "https://endpoints.ai.cloud.ovh.net/",
     envKey: "OVHCLOUD_API_KEY",
     keylessAllowed: true, // Anonymous "" free sandbox tier works with zero signup!
@@ -596,6 +607,7 @@ export const PROVIDERS = {
   openrouter: {
     id: "openrouter",
     name: "OpenRouter (:free + Budgeted API)",
+    spreadWeight: 1,
     signupUrl: "https://openrouter.ai/settings/keys",
     envKey: "OPENROUTER_API_KEY",
     keylessAllowed: false,
@@ -732,7 +744,7 @@ export const RING_PRIORITIES = {
     ["ovhcloud", "Meta-Llama-3_3-70B-Instruct"],
   ],
   patrol: [
-    ["cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"],
+    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"],
     ["groq", "openai/gpt-oss-20b"],
     ["nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"],
     ["nvidia", "thinkingmachines/inkling-2-mini"],

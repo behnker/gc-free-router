@@ -19,6 +19,7 @@ import {
   parseRetryAfterSeconds,
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
+import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
 
 function sanitizeHeaderAscii(value) {
   return String(value || "")
@@ -387,6 +388,7 @@ export async function handleChatCompletions({
   policyStore = null,
   discoveryStore = null,
   timeoutMs = 45000,
+  spreadState = null,
 }) {
   const startedAtMs = Date.now();
   const clientCtx = extractClientContext(reqHeaders, urlContext);
@@ -516,6 +518,119 @@ export async function handleChatCompletions({
     candidateList = [...strong, ...fast];
   }
 
+  // --- Spread pre-pass (before the failover loop) ---
+  const hasMultiTurnToolHistory =
+    Array.isArray(body.messages) &&
+    body.messages.some(
+      (m) =>
+        m &&
+        typeof m === "object" &&
+        (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
+    );
+
+  const precheckCandidate = ({ provider, model, isPaid }) => {
+    if (
+      effectiveTolerance === "critical" &&
+      !inferCriticalEligibility(model.id, model.criticalEligible)
+    ) {
+      return "skipped(ineligible-critical-tau0)";
+    }
+    const cfg = isProviderConfigured(provider, env);
+    if (!cfg.configured) {
+      return "skipped(no-key)";
+    }
+    if (
+      !isPaid &&
+      discoveryStore &&
+      discoveryStore.isRetiredUpstream(provider.id, model.id)
+    ) {
+      return "skipped(retired-upstream)";
+    }
+    const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, Date.now());
+    if (cdSec > 0) {
+      return `skipped(cooldown-${cdSec}s)`;
+    }
+    if (resolved.isVirtual && provider.id === "google" && hasMultiTurnToolHistory) {
+      return "skipped(openai-tool-thought-signature-incompat)";
+    }
+    if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
+      return `skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`;
+    }
+    if (provider.id === "cloudflare") {
+      const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, Date.now());
+      if (!budget.allowed) {
+        return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
+      }
+    }
+    if (estInTokens + estOutTokens > (model.contextWindow || 128000)) {
+      return `skipped(context-${estInTokens}tok>${model.contextWindow || 128000})`;
+    }
+    return null;
+  };
+
+  const failoverTrailPre = [];
+  const eligible = [];
+  for (const c of candidateList) {
+    const skip = precheckCandidate(c);
+    if (skip) {
+      failoverTrailPre.push(`${c.provider.id}/${c.model.id}:${skip}`);
+    } else {
+      eligible.push(c);
+    }
+  }
+  failoverTrail.push(...failoverTrailPre);
+
+  const spreadAllowed =
+    isSpreadEnabled(env) && resolved.isVirtual && !resolved.allowPaid;
+  let selection = {
+    mode: "waterfall",
+    baseline: eligible[0] ? `${eligible[0].provider.id}/${eligible[0].model.id}` : null,
+    chosen: eligible[0] ? `${eligible[0].provider.id}/${eligible[0].model.id}` : null,
+    floorTier: eligible[0] ? (eligible[0].model.tierClass || "standard") : null,
+    peers: [],
+    reason: "spreading disabled or not applicable",
+  };
+
+  const spreadKey = [
+    clientCtx.project,
+    clientCtx.agent,
+    clientCtx.job,
+    requestedModel,
+    effectivePrivacy,
+  ].join("|");
+
+  if (spreadAllowed && spreadState && eligible.length > 1) {
+    const nowMs = Date.now();
+    const headroomOk = ({ provider, model }) => {
+      if (provider.id === "cloudflare") {
+        const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+        const budget = ledger.canSpendCloudflareNeurons(estNeurons * 2, env, nowMs);
+        if (!budget.allowed) return false;
+      }
+      const pState = ledger.state.providers[provider.id] || {};
+      if (pState.remainingRequestsHeader === "0") {
+        const resetAt = pState.resetRequestsAtMs;
+        if (!resetAt || resetAt > nowMs) return false;
+      }
+      return true;
+    };
+    const spreadResult = orderForSpread({
+      eligible,
+      allowTraining: false,
+      sameTierOnly: false,
+      state: spreadState,
+      key: spreadKey,
+      nowMs,
+      headroomOk,
+    });
+    candidateList = spreadResult.ordered;
+    selection = spreadResult.selection;
+    for (const e of spreadResult.selection.excluded || []) {
+      failoverTrail.push(`${e.composite}:${e.reason}`);
+    }
+  }
+
   const reqId = inflightTracker
     ? inflightTracker.start({
         project: clientCtx.project,
@@ -531,37 +646,16 @@ export async function handleChatCompletions({
 
   try {
   for (const { provider, model, isPaid } of candidateList) {
-    // Enforce Critical (τ=0) no-downgrade quality gate before any lightweight network call
-    if (
-      effectiveTolerance === "critical" &&
-      !inferCriticalEligibility(model.id, model.criticalEligible)
-    ) {
-      ineligibleCriticalSkips += 1;
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(ineligible-critical-tau0)`);
-      continue;
-    }
-
     const nowMs = Date.now();
+    const precheck = precheckCandidate({ provider, model, isPaid });
+    if (precheck) {
+      if (precheck.includes("ineligible-critical-tau0")) {
+        ineligibleCriticalSkips += 1;
+      }
+      failoverTrail.push(`${provider.id}/${model.id}:${precheck}`);
+      continue;
+    }
     const cfg = isProviderConfigured(provider, env);
-    if (!cfg.configured) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(no-key)`);
-      continue;
-    }
-
-    if (
-      !isPaid &&
-      discoveryStore &&
-      discoveryStore.isRetiredUpstream(provider.id, model.id)
-    ) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(retired-upstream)`);
-      continue;
-    }
-
-    const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, nowMs);
-    if (cdSec > 0) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(cooldown-${cdSec}s)`);
-      continue;
-    }
 
     if (isPaid) {
       const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
@@ -583,40 +677,6 @@ export async function handleChatCompletions({
           "PAID_BUDGET_CAP_REACHED",
           402
         );
-      }
-    }
-
-    let estNeurons = 0;
-    const hasMultiTurnToolHistory =
-      Array.isArray(body.messages) &&
-      body.messages.some(
-        (m) =>
-          m &&
-          typeof m === "object" &&
-          (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
-      );
-
-    // Google AI Studio thinking models require proprietary thought_signature echoed back on Turn 2+ tool_calls,
-    // which generic OpenAI-compatible clients (Kilo/Aider/Continue) do not store; skip Google on multi-turn tool histories.
-    if (resolved.isVirtual && provider.id === "google" && hasMultiTurnToolHistory) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(openai-tool-thought-signature-incompat)`);
-      continue;
-    }
-
-    // Groq Free Developer Tier enforces a 12k TPM window per model; route 11k+ token prompts straight to 128k+ providers.
-    if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`);
-      continue;
-    }
-
-    if (provider.id === "cloudflare") {
-      estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
-      const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, nowMs);
-      if (!budget.allowed) {
-        failoverTrail.push(
-          `${provider.id}/${model.id}:skipped(neuron-watermark-${budget.used}/${budget.watermark})`
-        );
-        continue;
       }
     }
 
@@ -883,9 +943,18 @@ export async function handleChatCompletions({
           failoverTrail,
         });
 
+        // Spread bookkeeping on success
+        if (spreadState && spreadAllowed) {
+          spreadState.noteServed(provider.id, spreadKey, model.id, Date.now());
+        }
+        const spreadSuffix =
+          spreadAllowed && selection && selection.chosen
+            ? `; spread: ${selection.chosen} chosen (${selection.reason}; waterfall would pick ${selection.baseline})`
+            : "";
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
           "x-gc-model": model.id,
+          "x-gc-selection": selection ? selection.mode : "waterfall",
           "x-gc-tier": isPaid ? "paid-api" : "free",
           "x-gc-tolerance": effectiveTolerance,
           "x-gc-rationale": sanitizeHeaderAscii(preliminaryRationale),
@@ -938,7 +1007,7 @@ export async function handleChatCompletions({
             cacheHit,
             actualCostUsd: streamCostUsd,
             failoverTrail,
-          });
+          }) + spreadSuffix;
           ledger.recordSuccess({
             providerId: provider.id,
             modelId: model.id,
@@ -967,6 +1036,7 @@ export async function handleChatCompletions({
             costUsd: streamCostUsd,
             failoverTrail,
             rationale: streamRationale,
+            selection: spreadAllowed ? selection : null,
           });
           return;
         }
@@ -1006,7 +1076,7 @@ export async function handleChatCompletions({
           cacheHit,
           actualCostUsd,
           failoverTrail,
-        });
+        }) + spreadSuffix;
         commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
@@ -1042,6 +1112,7 @@ export async function handleChatCompletions({
           costUsd: actualCostUsd,
           failoverTrail,
           rationale: finalRationale,
+          selection: spreadAllowed ? selection : null,
         });
 
         res.writeHead(200, {
