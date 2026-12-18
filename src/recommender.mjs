@@ -1,4 +1,4 @@
-// src/recommender.mjs — Gas City Role & Task Suitability Scorer + CC-TS Tolerance Classes + provider-forge Formula Metadata
+// src/recommender.mjs — Gas City Role & Task Suitability Scorer + Tolerance Classes + provider-forge Formula Metadata
 import { PAID_OPENROUTER_MODELS, PROVIDERS, inferCriticalEligibility } from "./catalog.mjs";
 
 export const QUALITY_TOLERANCE_CLASSES = {
@@ -775,7 +775,7 @@ export function recommendModels({
     null;
   const bestPaidApi = paidApiCandidates[0] || null;
 
-  // Build Optimum Mix Verdict respecting Project Policy + Role Philosophy + CC-TS Tolerance Class
+  // Build Optimum Mix Verdict respecting Project Policy + Role Philosophy + Tolerance Class
   let recommendedChoice = null;
   let rationale = "";
 

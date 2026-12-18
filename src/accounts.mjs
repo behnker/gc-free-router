@@ -51,6 +51,15 @@ function parseResetClause(text, nowMs = Date.now()) {
  * Parse Anthropic Claude usage text (claude.ai -> Settings -> Usage or `/usage`).
  * Strictly rejects OpenAI ChatGPT / Codex telemetry so tool statuses never mix.
  */
+export function formatSubscriptionBucket(b) {
+  const w = b || {};
+  const reset = w.resetInHuman ? ` (resets in ${w.resetInHuman})` : "";
+  if (w.usedPct == null || w.remainingPct == null) {
+    return `unknown since reset${reset}`;
+  }
+  return `${w.usedPct}% used • ${w.remainingPct}% left${reset}`;
+}
+
 export function parseClaudeUsageText(rawText, nowMs = Date.now()) {
   const raw = String(rawText || "").trim();
   if (!raw) throw new Error("Empty Claude usage text");
@@ -159,7 +168,7 @@ export function parseCodexUsageText(rawText, nowMs = Date.now()) {
     const pctMatch = blockText.match(/(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)?/i);
     if (!pctMatch) return;
     const val = Math.min(100, Math.max(0, Number(pctMatch[1])));
-    const mode = (pctMatch[2] || "left").toLowerCase();
+    const mode = (pctMatch[2] || "used").toLowerCase();
     const remainingPct = mode === "used" ? Number((100 - val).toFixed(1)) : val;
     const usedPct = Number((100 - remainingPct).toFixed(1));
     buckets.push({
@@ -233,18 +242,24 @@ export function saveSubscriptionCalibration(
 
 export function hydrateCalibratedBuckets(calEntry, nowMs = Date.now()) {
   if (!calEntry || !Array.isArray(calEntry.buckets)) return [];
+  const calibratedAtMs = Number(calEntry.calibratedAtMs || 0);
+  const ageSec = calibratedAtMs > 0 ? Math.max(0, Math.round((nowMs - calibratedAtMs) / 1000)) : null;
+  const source = "manual-paste";
+  const calibratedAtIso = calEntry.calibratedAtIso || (calibratedAtMs > 0 ? new Date(calibratedAtMs).toISOString() : null);
   return calEntry.buckets.map((b) => {
     let resetAtMs = Number.isFinite(b.resetAtMs) ? b.resetAtMs : null;
     let usedPct = Number(b.usedPct ?? 0);
     let remainingPct = Number(b.remainingPct ?? 100);
     let rolledAfterReset = false;
+    let stale = false;
     const cycleMs = Number(b.cycleMs || SEVEN_DAYS_MS);
     if (resetAtMs && nowMs >= resetAtMs) {
       const cycles = Math.floor((nowMs - resetAtMs) / cycleMs) + 1;
       resetAtMs += cycles * cycleMs;
-      usedPct = 0;
-      remainingPct = 100;
+      usedPct = null;
+      remainingPct = null;
       rolledAfterReset = true;
+      stale = true;
     }
     const resetInSec =
       resetAtMs && resetAtMs > nowMs ? Math.ceil((resetAtMs - nowMs) / 1000) : null;
@@ -260,9 +275,13 @@ export function hydrateCalibratedBuckets(calEntry, nowMs = Date.now()) {
       resetInHuman: resetInSec ? formatCountdown(resetInSec) : null,
       dayOfCycle: rolledAfterReset ? "new cycle" : b.dayOfCycle || null,
       note: rolledAfterReset
-        ? "Window reset passed — rolled to 100% left (re-sync if used since reset)"
+        ? "Reset passed – current figure unknown; paste usage again"
         : b.note || null,
       rolledAfterReset,
+      stale,
+      source,
+      calibratedAtIso,
+      ageSec,
     };
   });
 }

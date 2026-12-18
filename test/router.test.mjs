@@ -27,6 +27,21 @@ function stopServer(server) {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
+const BLANK_PROVIDER_KEYS = {
+  CLOUDFLARE_API_TOKEN: "",
+  GROQ_API_KEY: "",
+  GEMINI_API_KEY: "",
+  NVIDIA_API_KEY: "",
+  ZAI_API_KEY: "",
+  KILO_API_KEY: "",
+  OPENCODE_API_KEY: "",
+  TOKENROUTER_API_KEY: "",
+  BLOCKRUN_API_KEY: "",
+  OPENROUTER_API_KEY: "",
+  OVHCLOUD_API_KEY: "",
+};
+
+
 test("1. Strict $0-only policy blocks paid/unlisted models with 403", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-test-"));
   const { server } = createRouterServer({
@@ -73,6 +88,7 @@ test("2. Zero-key setup falls through cleanly to OVHcloud keyless anonymous sand
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
@@ -151,6 +167,7 @@ test("3. Automatic 429 + Retry-After cooldown failover works for both JSON and S
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "test-gemini-key",
@@ -233,6 +250,7 @@ test("4. Cloudflare 9,500-Neuron watermark prevents Workers Paid overage billing
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       CF_GATEWAY_ENABLED: "0",
       CF_NEURON_WATERMARK: "9500",
@@ -299,6 +317,7 @@ test("5. Privacy filter (gc-free-private) blocks oss-only providers & CF Gateway
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       GEMINI_API_KEY: "gemini-secret",
       GROQ_API_KEY: "groq-upstream-secret",
@@ -360,6 +379,7 @@ test("6. Z.AI maxConcurrency=1 guardrail overflows simultaneous request to backu
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
@@ -464,6 +484,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     ledgerFilePath: path.join(tmpDir, "ledger1.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0",
@@ -1276,14 +1297,226 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   fs.rmSync(tmpCal, { force: true });
 });
 
-test("22. GC_ROUTER_SPREAD=0 disables spreading (waterfall mode)", () => {
+test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons, gate explanation, provider grouping", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-accept-"));
+  const { createRouterServer: createServer } = await import("../src/server.mjs");
+  const { server } = createServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(resp.status, 200);
+    const html = await resp.text();
+    assert.match(html, /Unknown since reset/);
+    assert.ok(!html.includes("Sync Claude Usage"), "must not still say Sync Claude Usage");
+
+    const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+    const rendered = renderDashboardHtml();
+
+    // Issue 4: dictionary keys exist and triggers match; no CC-TS
+    const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
+    assert.ok(dictMatch, "JARGON_DICTIONARY must be present");
+    const JARGON_DICTIONARY = new Function("return " + dictMatch[1])();
+    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient"]) {
+      assert.ok(JARGON_DICTIONARY[key], `dictionary missing ${key}`);
+    }
+    for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
+      assert.ok(!String(info.body).includes("CC-TS"), `dictionary body for ${key} must not mention CC-TS`);
+    }
+    for (const m of rendered.matchAll(/showJargon\('([^']+)'/g)) {
+      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
+    }
+    // R2: badge output for every gate must carry a data-jargon key that exists in the dictionary
+    const badgeStart2 = rendered.indexOf("function renderToleranceBadge");
+    const badgeEnd2 = rendered.indexOf("function fmtCountdownMs");
+    const badgeSeg2 = rendered.slice(badgeStart2, badgeEnd2).trim();
+    const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const renderToleranceBadge = new Function("esc", "return " + badgeSeg2)(esc);
+    for (const [gate, expected] of [["critical","Critical τ=0"],["strict","Strict"],["moderate","Moderate"],["lenient","Lenient"]]) {
+      const html = renderToleranceBadge(gate);
+      assert.ok(html.includes("data-jargon=\"" + expected + "\""), `badge for ${gate} must carry data-jargon="${expected}"`);
+      assert.ok(JARGON_DICTIONARY[expected], `dictionary missing badge key ${expected}`);
+    }
+    assert.match(rendered, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
+
+    // Issue 5: no inline JSON-in-handler; copy path is data-snippet
+    assert.ok(!/onclick="[^"]*' \+ JSON\.stringify\(/.test(rendered), "inline JSON must not be spliced into onclick");
+    assert.match(rendered, /data-snippet=/);
+    assert.match(rendered, /copyRawText\(this\.dataset\.snippet, this\)/);
+    assert.match(rendered, /execCommand\("copy"\)/);
+    const copyHelpers = rendered.slice(rendered.indexOf("function copyRawText"), rendered.indexOf("function copyTextEl"));
+    assert.ok(!copyHelpers.includes(".catch(() => {})"), "copy helpers must not swallow errors silently");
+
+    // Issue 2: usedFillPct semantics
+    const fnMatch = rendered.match(/function usedFillPct\(b\)[\s\S]*?\n    \}/);
+    assert.ok(fnMatch, "usedFillPct must exist");
+    const usedFillPct = new Function("return " + fnMatch[0])();
+    assert.equal(usedFillPct({ remainingPct: 4.6 }), 95.4);
+    assert.equal(usedFillPct({ usedPct: 72, remainingPct: 28 }), 72);
+    assert.equal(usedFillPct({ usedPct: null, remainingPct: null }), null);
+
+    // Issue 2: bars must not fill with remainingPct
+    assert.ok(!rendered.includes("style=\"width:' + Math.min(100, pct)"), "bars must not fill with remainingPct");
+
+    // Issue 4: renderToleranceBadge produces a clickable button
+    const badgeStart = rendered.indexOf("function renderToleranceBadge");
+    const badgeEnd = rendered.indexOf("function fmtCountdownMs");
+    const badgeSeg = rendered.slice(badgeStart, badgeEnd);
+    assert.ok(badgeSeg.length > 0, "renderToleranceBadge must exist");
+    assert.match(badgeSeg, /showJargon\(/);
+
+    // Issue 3: groupProviders ordering
+    const groupMatch = rendered.match(/function groupProviders\(list\)[\s\S]*?\n      \}/);
+    assert.ok(groupMatch, "groupProviders must exist");
+    const groupProviders = new Function("return " + groupMatch[0])();
+    const list = [
+      { id: "a", name: "A", configured: true, usageState: "active", requestsToday: 5 },
+      { id: "b", name: "B", configured: true, usageState: "active", requestsToday: 20 },
+      { id: "c", name: "C", configured: true, usageState: "idle", requestsToday: 0 },
+      { id: "d", name: "D", configured: false, usageState: "pending", requestsToday: 0 },
+    ];
+    const groups = groupProviders(list);
+    assert.deepEqual(groups.active.map((p) => p.id), ["b", "a"]);
+    assert.deepEqual(groups.idle.map((p) => p.id), ["c"]);
+    assert.deepEqual(groups.pending.map((p) => p.id), ["d"]);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("23. Acceptance: honest telemetry figures and null handling", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v23-honesty-"));
+  const calFile = path.join(tmpDir, "cal.json");
+  const { parseClaudeUsageText, parseCodexUsageText, hydrateCalibratedBuckets, saveSubscriptionCalibration, collectClaudeSubscription } = await import("../src/accounts.mjs");
+  const nowMs = new Date("2026-12-19T10:30:00+01:00").getTime();
+
+  // A: after reset, no invented 100%
+  const claudeText = [
+    "Your usage",
+    "Ultra",
+    "On track.",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "72%",
+    "Fable",
+    "Up to 50% of your weekly limit",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "20% of Fable limit",
+  ].join("\n");
+  const claude = parseClaudeUsageText(claudeText, nowMs);
+  const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
+  assert.equal(afterReset[0].usedPct, null);
+  assert.equal(afterReset[0].remainingPct, null);
+  assert.equal(afterReset[0].stale, true);
+
+  // B: collectClaudeSubscription with a fresh paste → source + ageSec
+  saveSubscriptionCalibration("claude", claudeText, calFile, nowMs);
+  const live = await collectClaudeSubscription(nowMs, calFile);
+  for (const b of live.buckets) {
+    assert.equal(b.source, "manual-paste");
+    assert.ok(typeof b.ageSec === "number" && b.ageSec >= 0, "ageSec must be numeric");
+  }
+
+  // C: unqualified % means used for Codex
+  const codex = parseCodexUsageText("5-hour limit\n30%\nWeekly limit\n10%", nowMs);
+  assert.equal(codex.buckets[0].usedPct, 30);
+  assert.equal(codex.buckets[1].usedPct, 10);
+  assert.equal(codex.buckets[0].remainingPct, 70);
+});
+
+test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status exposes it", async () => {
+  const { buildStatusPayload } = await import("../src/router.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v23-state-"));
+  const envFile = path.join(tmpDir, ".env");
+  fs.writeFileSync(envFile, "NVIDIA_API_KEY=nv-test\nGROQ_API_KEY=gq-test\n");
+  const ledgerFile = path.join(tmpDir, "ledger.json");
+  const { createRouterServer: createServer } = await import("../src/server.mjs");
+  const { loadEnv } = await import("../src/env.mjs");
+  const env = loadEnv(envFile, { ...BLANK_PROVIDER_KEYS, NVIDIA_API_KEY: "nv-test", GROQ_API_KEY: "gq-test" });
+  const { server, ledger } = createServer({
+    envFilePath: envFile,
+    ledgerFilePath: ledgerFile,
+    accountsCache: null,
+    envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
+      NVIDIA_API_KEY: "nv-test",
+      GROQ_API_KEY: "gq-test",
+    },
+  });
+  try {
+    ledger.state.providers["nvidia"].requestsToday = 3;
+    ledger.state.providers["groq"].requestsToday = 0;
+    ledger.state.providers["nvidia"].lastUsedModel = "zai/glm-4.7";
+    const payload = buildStatusPayload(env, ledger);
+    const byId = new Map(payload.providers.map((p) => [p.id, p]));
+    assert.equal(byId.get("nvidia").usageState, "active");
+    assert.equal(byId.get("groq").usageState, "idle");
+    // S4: lastUsedModel alone must not mark a provider active
+    ledger.state.providers["groq"].lastUsedModel = "llama-3.3-70b";
+    ledger.state.providers["groq"].requestsToday = 0;
+    const payloadIdle = buildStatusPayload(env, ledger);
+    const byIdIdle = new Map(payloadIdle.providers.map((p) => [p.id, p]));
+    assert.equal(byIdIdle.get("groq").usageState, "idle");
+    assert.equal(byId.get("zai").usageState, "pending");
+    assert.equal(byId.get("nvidia").usageState, "active");
+    // GET /v1/status exposes the same
+    const port = await startServer(server);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/v1/status`);
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      for (const p of body.providers) {
+        assert.ok(["active", "idle", "pending"].includes(p.usageState), `usageState missing on ${p.id}`);
+      }
+    } finally {
+      await stopServer(server);
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("26. formatSubscriptionBucket prints unknown since reset for null figures", async () => {
+  const { formatSubscriptionBucket } = await import("../src/accounts.mjs");
+  assert.equal(formatSubscriptionBucket({ usedPct: null, remainingPct: null, resetInHuman: "136h 43m" }), "unknown since reset (resets in 136h 43m)");
+  assert.equal(formatSubscriptionBucket({ usedPct: null, remainingPct: null }), "unknown since reset");
+  assert.equal(formatSubscriptionBucket({ usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" }), "72% used • 28% left (resets in 7d 0h)");
+});
+
+test("27. Chips group providers in view order with waiting state (B2)", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  assert.ok(html.includes("In use"), "chip groups render the In use group");
+  assert.ok(html.includes("Ready but not used"), "chip groups render the Ready group");
+  assert.ok(html.includes("Pending – add a key"), "chip groups render the Pending group");
+  assert.ok(html.includes("WAITING ("), "chips show waiting in plain words");
+  assert.ok(html.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
+  assert.ok(!html.includes("aud-filter-project\\').value="), "no inline splice of project names into handlers");
+});
+
+test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors in emitted page)", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(scripts.length >= 1, "expected at least one <script> block");
+  for (const src of scripts) {
+    new Function(src); // throws on syntax error
+  }
+});
+
+test("28.  GC_ROUTER_SPREAD=0 disables spreading (waterfall mode)", () => {
   assert.equal(isSpreadEnabled({ GC_ROUTER_SPREAD: "0" }), false);
   assert.equal(isSpreadEnabled({ GC_ROUTER_SPREAD: "false" }), false);
   assert.equal(isSpreadEnabled({ GC_ROUTER_SPREAD: "1" }), true);
   assert.equal(isSpreadEnabled({}), true);
 });
 
-test("23. Equal scores, no pins, no history: ordering retained (waterfall)", () => {
+test("29.  Equal scores, no pins, no history: ordering retained (waterfall)", () => {
   const state = new SpreadState();
   const eligible = [
     { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
@@ -1303,7 +1536,7 @@ test("23. Equal scores, no pins, no history: ordering retained (waterfall)", () 
   assert.equal(out.selection.chosen, "nvidia/nvidia/model-a");
 });
 
-test("24. Sticky pin routes same key back to same provider within 15-min window", () => {
+test("30.  Sticky pin routes same key back to same provider within 15-min window", () => {
   const state = new SpreadState();
   const now = Date.now();
   state.noteServed("groq", "key-1", "groq/model-b", now - 5 * 60 * 1000);
@@ -1324,7 +1557,7 @@ test("24. Sticky pin routes same key back to same provider within 15-min window"
   assert.equal(out.ordered[0].provider.id, "groq");
 });
 
-test("25. Training providers are excluded from spread candidates", () => {
+test("31.  Training providers are excluded from spread candidates", () => {
   const state = new SpreadState();
   const eligible = [
     { provider: { id: "openrouter", spreadWeight: 1, trainsOnData: false, models: [] }, model: { id: "openrouter/model-a", tierClass: "standard" }, isPaid: false },
@@ -1343,7 +1576,7 @@ test("25. Training providers are excluded from spread candidates", () => {
   assert.equal(out.selection.peers.some((p) => p.p === "google"), false);
 });
 
-test("26. Spread never picks a provider below the baseline tier", () => {
+test("32.  Spread never picks a provider below the baseline tier", () => {
   const state = new SpreadState();
   const eligible = [
     { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "frontier" }, isPaid: false },
@@ -1362,7 +1595,7 @@ test("26. Spread never picks a provider below the baseline tier", () => {
   assert.equal(out.selection.peers.some((p) => p.p === "groq"), false);
 });
 
-test("27. Spread picks least-used provider when baseline is heavily saturated", () => {
+test("33.  Spread picks least-used provider when baseline is heavily saturated", () => {
   const state = new SpreadState();
   const now = Date.now();
   for (let i = 0; i < 5; i += 1) state.noteServed("nvidia", "", "nvidia/model-a", now - 10 * 60 * 1000);
@@ -1383,7 +1616,7 @@ test("27. Spread picks least-used provider when baseline is heavily saturated", 
   assert.equal(out.ordered[0].provider.id, "groq");
 });
 
-test("28. Headroom check filters candidates (e.g. Cloudflare neuron budget)", () => {
+test("34.  Headroom check filters candidates (e.g. Cloudflare neuron budget)", () => {
   const state = new SpreadState();
   const eligible = [
     { provider: { id: "nvidia", spreadWeight: 4, trainsOnData: false, models: [] }, model: { id: "nvidia/model-a", tierClass: "standard" }, isPaid: false },
@@ -1402,7 +1635,7 @@ test("28. Headroom check filters candidates (e.g. Cloudflare neuron budget)", ()
   assert.equal(out.ordered[0].provider.id, "nvidia");
 });
 
-test("29. $0 paid candidates are never spread: spread only runs on virtual non-paid requests", () => {
+test("35.  $0 paid candidates are never spread: spread only runs on virtual non-paid requests", () => {
   // orderForSpread only operates on what it is given; paid candidates are excluded upstream by the router gate.
   const state = new SpreadState();
   const eligible = [
@@ -1422,7 +1655,7 @@ test("29. $0 paid candidates are never spread: spread only runs on virtual non-p
   assert.equal(out.ordered[0].provider.id, "nvidia");
 });
 
-test("30. Router stamps x-gc-selection and keeps skipped candidates in x-gc-failover-trail", async () => {
+test("36.  Router stamps x-gc-selection and keeps skipped candidates in x-gc-failover-trail", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-test-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
@@ -1880,6 +2113,7 @@ test("47. GC_ROUTER_SPREAD=0 disables spread, routes waterfall and records selec
       BLOCKRUN_API_KEY: "",
       CLOUDFLARE_API_TOKEN: "",
       OVHCLOUD_API_KEY: "",
+      ...BLANK_PROVIDER_KEYS,
       GC_ROUTER_SPREAD: "0",
       NVIDIA_API_KEY: "nv-test",
       OVHCLOUD_API_KEY: "",
