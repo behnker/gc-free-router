@@ -308,7 +308,7 @@ const FREE_MODEL_SCORES = {
     longContext: 68,
     speed: 86,
   },
-  "cloudflare/@cf/meta/llama-3.1-8b-instruct-fast": {
+  "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
     architecture: 62,
     coding: 66,
     review: 65,

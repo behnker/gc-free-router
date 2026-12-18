@@ -5,6 +5,7 @@ import {
   PolicyError,
   PROVIDERS,
   VIRTUAL_MODELS,
+  RING_FLOOR_TIER,
   estimateCloudflareNeurons,
   estimatePaidCostUsd,
   inferCriticalEligibility,
@@ -563,7 +564,7 @@ export async function handleChatCompletions({
         return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
       }
     }
-    if (estInTokens + estOutTokens > (model.contextWindow || 128000)) {
+    if (resolved.isVirtual && estInTokens + estOutTokens > (model.contextWindow || 128000)) {
       return `skipped(context-${estInTokens}tok>${model.contextWindow || 128000})`;
     }
     return null;
@@ -574,6 +575,9 @@ export async function handleChatCompletions({
   for (const c of candidateList) {
     const skip = precheckCandidate(c);
     if (skip) {
+      if (skip.includes("ineligible-critical-tau0")) {
+        ineligibleCriticalSkips += 1;
+      }
       failoverTrailPre.push(`${c.provider.id}/${c.model.id}:${skip}`);
     } else {
       eligible.push(c);
@@ -615,6 +619,10 @@ export async function handleChatCompletions({
       }
       return true;
     };
+    const inflightMap = {};
+    for (const [pid, count] of ledger.getInflight()) {
+      inflightMap[pid] = count;
+    }
     const spreadResult = orderForSpread({
       eligible,
       allowTraining: false,
@@ -623,6 +631,8 @@ export async function handleChatCompletions({
       key: spreadKey,
       nowMs,
       headroomOk,
+      floorTier: RING_FLOOR_TIER[resolved.ring] || null,
+      inflight: inflightMap,
     });
     candidateList = spreadResult.ordered;
     selection = spreadResult.selection;
@@ -649,10 +659,10 @@ export async function handleChatCompletions({
     const nowMs = Date.now();
     const precheck = precheckCandidate({ provider, model, isPaid });
     if (precheck) {
-      if (precheck.includes("ineligible-critical-tau0")) {
-        ineligibleCriticalSkips += 1;
+      const entry = `${provider.id}/${model.id}:${precheck}`;
+      if (!failoverTrail.includes(entry)) {
+        failoverTrail.push(entry);
       }
-      failoverTrail.push(`${provider.id}/${model.id}:${precheck}`);
       continue;
     }
     const cfg = isProviderConfigured(provider, env);
@@ -685,6 +695,20 @@ export async function handleChatCompletions({
         `${provider.id}/${model.id}:skipped(concurrency-cap-${provider.maxConcurrency})`
       );
       continue;
+    }
+
+    let cfReservation = 0;
+    if (provider.id === "cloudflare" && !isPaid) {
+      const estCfNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const res = ledger.reserveCloudflareNeurons(estCfNeurons, env, nowMs);
+      if (!res.allowed) {
+        ledger.releaseInflight(provider.id);
+        failoverTrail.push(
+          `${provider.id}/${model.id}:skipped(neuron-watermark-reserved-${res.used}/${res.watermark})`
+        );
+        continue;
+      }
+      cfReservation = res.reserved;
     }
 
     try {
@@ -947,9 +971,20 @@ export async function handleChatCompletions({
         if (spreadState && spreadAllowed) {
           spreadState.noteServed(provider.id, spreadKey, model.id, Date.now());
         }
+        const actualComposite = `${provider.id}/${model.id}`;
+        const auditSelection =
+          spreadAllowed && selection
+            ? {
+                ...selection,
+                chosen: actualComposite,
+                failoverFrom: selection.chosen && selection.chosen !== actualComposite ? selection.chosen : null,
+              }
+            : null;
         const spreadSuffix =
           spreadAllowed && selection && selection.chosen
-            ? `; spread: ${selection.chosen} chosen (${selection.reason}; waterfall would pick ${selection.baseline})`
+            ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline}${
+                auditSelection.failoverFrom ? `; failover from ${auditSelection.failoverFrom}` : ""
+              })`
             : "";
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
@@ -995,6 +1030,10 @@ export async function handleChatCompletions({
           const streamCostUsd = isPaid
             ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
             : 0;
+          if (provider.id === "cloudflare" && cfReservation > 0) {
+            ledger.correctCloudflareNeurons(cfReservation, actualNeurons);
+            cfReservation = 0;
+          }
           const streamRationale = buildRoutingRationale({
             effectiveTolerance,
             toleranceProfile,
@@ -1036,7 +1075,7 @@ export async function handleChatCompletions({
             costUsd: streamCostUsd,
             failoverTrail,
             rationale: streamRationale,
-            selection: spreadAllowed ? selection : null,
+            selection: auditSelection,
           });
           return;
         }
@@ -1064,6 +1103,14 @@ export async function handleChatCompletions({
             ? reportedCostUsd
             : estimatePaidCostUsd(model, tokensIn, tokensOut)
           : 0;
+        const actualNeurons =
+          provider.id === "cloudflare"
+            ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
+            : 0;
+        if (provider.id === "cloudflare" && cfReservation > 0) {
+          ledger.correctCloudflareNeurons(cfReservation, actualNeurons);
+          cfReservation = 0;
+        }
         const finalRationale = buildRoutingRationale({
           effectiveTolerance,
           toleranceProfile,
@@ -1080,10 +1127,6 @@ export async function handleChatCompletions({
         commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
-        const actualNeurons =
-          provider.id === "cloudflare"
-            ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
-            : 0;
         ledger.recordSuccess({
           providerId: provider.id,
           modelId: model.id,
@@ -1112,7 +1155,7 @@ export async function handleChatCompletions({
           costUsd: actualCostUsd,
           failoverTrail,
           rationale: finalRationale,
-          selection: spreadAllowed ? selection : null,
+          selection: auditSelection,
         });
 
         res.writeHead(200, {
@@ -1123,6 +1166,10 @@ export async function handleChatCompletions({
         return;
       }
     } finally {
+      if (cfReservation > 0) {
+        ledger.releaseCloudflareNeurons(cfReservation);
+        cfReservation = 0;
+      }
       ledger.releaseInflight(provider.id);
     }
   }

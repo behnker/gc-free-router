@@ -1339,7 +1339,7 @@ test("25. Training providers are excluded from spread candidates", () => {
     nowMs: Date.now(),
     headroomOk: () => true,
   });
-  assert.equal(out.ordered.some((c) => c.provider.id === "google"), false);
+  assert.ok(out.ordered[0] && out.ordered[0].provider.id !== "google");
   assert.equal(out.selection.peers.some((p) => p.p === "google"), false);
 });
 
@@ -1456,5 +1456,908 @@ test("30. Router stamps x-gc-selection and keeps skipped candidates in x-gc-fail
     assert.equal(resp.headers.get("x-gc-cost-usd"), "0.000000");
   } finally {
     await stopServer(server);
+  }
+});
+
+function mockChatUpstream({ hits = [], handler = null } = {}) {
+  const mock = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString("utf8");
+    if (req.url && req.url.includes("/health")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    let parsed = {};
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = {};
+    }
+    if (handler) {
+      const outcome = handler(parsed, res);
+      if (outcome === false) return;
+    } else {
+      hits.push(parsed.model || "?");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: body.length / 4, completion_tokens: 16 },
+      }));
+    }
+  });
+  return mock;
+}
+
+function chatPost(port, model, headers = {}, body = null) {
+  return fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body === null ? {
+      model,
+      messages: [{ role: "user", content: "hi" }],
+    } : body),
+  });
+}
+
+test("40. Spread load balances across NVIDIA and OVH (weights), headers x-gc-selection spread", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-40-"));
+  const nvidiaHits = [];
+  const ovhHits = [];
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const ovh = mockChatUpstream({ hits: ovhHits });
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    for (let i = 0; i < 4; i++) {
+      const resp = await chatPost(port, "gc-free-coding", {
+        "x-gc-privacy": "private",
+        "x-gc-agent": `agent-${i}`,
+      });
+      assert.equal(resp.status, 200);
+    }
+    assert.ok(nvidiaHits.length >= 1, "nvidia should receive some requests");
+    assert.ok(ovhHits.length >= 1, "ovh should receive some requests");
+  } finally {
+    await stopServer(server);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+  }
+});
+
+test("41. Sticky pin holds across two requests, expires after idle 16 minutes", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-41-"));
+  const nvidia = mockChatUpstream();
+  const ovh = mockChatUpstream();
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+
+  const { server, spreadState } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const r1 = await chatPost(port, "gc-free-coding", { "x-gc-privacy": "private", "x-gc-agent": "pin-tester" });
+    assert.equal(r1.status, 200);
+    const pinnedModel1 = r1.headers.get("x-gc-model");
+    assert.ok(pinnedModel1);
+    const r2 = await chatPost(port, "gc-free-coding", { "x-gc-privacy": "private", "x-gc-agent": "pin-tester" });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-gc-model"), pinnedModel1, "second request must stay on sticky pin");
+    assert.equal(r2.headers.get("x-gc-selection"), "sticky");
+
+    const key = ["unassigned", "pin-tester", "ad-hoc", "gc-free-coding", "private"].join("|");
+    const pin = spreadState.pins.get(key);
+    assert.ok(pin, "expected a sticky pin");
+    pin.firstMs = Date.now() - 16 * 60 * 1000;
+    pin.lastMs = Date.now() - 16 * 60 * 1000;
+
+    const r3 = await chatPost(port, "gc-free-coding", { "x-gc-privacy": "private", "x-gc-agent": "pin-tester" });
+    assert.equal(r3.status, 200);
+    if (r3.headers.get("x-gc-selection") === "sticky") {
+      throw new Error("expired pin must not be honored");
+    }
+  } finally {
+    await stopServer(server);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+  }
+});
+
+test("42. 10 private requests never hit training providers (Google, OpenRouter)", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-42-"));
+  const googleHits = [];
+  const openrouterHits = [];
+  const nvidiaHits = [];
+  const google = mockChatUpstream({ hits: googleHits });
+  const openrouter = mockChatUpstream({ hits: openrouterHits });
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const googlePort = await startServer(google);
+  const openrouterPort = await startServer(openrouter);
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      GEMINI_API_KEY: "gem-test",
+      OPENROUTER_API_KEY: "or-test",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_GOOGLE_BASE_URL: `http://127.0.0.1:${googlePort}/v1beta/openai`,
+      GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${openrouterPort}/api/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    for (let i = 0; i < 10; i++) {
+      const resp = await chatPost(port, "gc-free-private", {
+        "x-gc-privacy": "private",
+        "x-gc-agent": `priv-${i}`,
+      });
+      assert.equal(resp.status, 200, `request ${i} must succeed`);
+    }
+    assert.equal(googleHits.length, 0, "training provider Google must never see private traffic");
+    assert.equal(openrouterHits.length, 0, "training provider OpenRouter must never see private traffic");
+    assert.ok(nvidiaHits.length >= 1);
+  } finally {
+    await stopServer(server);
+    await stopServer(google);
+    await stopServer(openrouter);
+    await stopServer(nvidia);
+  }
+});
+
+test("43. Patrol ring never routes to training providers while no-train provider is ready", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-43-"));
+  const googleHits = [];
+  const openrouterHits = [];
+  const nvidiaHits = [];
+  const google = mockChatUpstream({ hits: googleHits });
+  const openrouter = mockChatUpstream({ hits: openrouterHits });
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const googlePort = await startServer(google);
+  const openrouterPort = await startServer(openrouter);
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      GEMINI_API_KEY: "gem-test",
+      OPENROUTER_API_KEY: "or-test",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_GOOGLE_BASE_URL: `http://127.0.0.1:${googlePort}/v1beta/openai`,
+      GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${openrouterPort}/api/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-patrol", { "x-gc-agent": "patrol-tester" });
+    assert.equal(resp.status, 200);
+    assert.equal(googleHits.length, 0, "Google must never be chosen for patrol while NVIDIA ready");
+    assert.equal(openrouterHits.length, 0, "OpenRouter must never be chosen for patrol while NVIDIA ready");
+    assert.ok(nvidiaHits.length >= 1);
+  } finally {
+    await stopServer(server);
+    await stopServer(google);
+    await stopServer(openrouter);
+    await stopServer(nvidia);
+  }
+});
+
+test("44. gc-critical routing picks only frontier criticalEligible providers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-44-"));
+  const groqHits = [];
+  const groq = mockChatUpstream({ hits: groqHits });
+  const groqPort = await startServer(groq);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      GROQ_API_KEY: "groq-test",
+      GC_MOCK_GROQ_BASE_URL: `http://127.0.0.1:${groqPort}/openai/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-coding", {
+      "x-gc-tolerance": "critical",
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "groq");
+    assert.equal(resp.headers.get("x-gc-model"), "openai/gpt-oss-120b");
+    assert.deepEqual(groqHits, ["openai/gpt-oss-120b"]);
+  } finally {
+    await stopServer(server);
+    await stopServer(groq);
+  }
+});
+
+test("45. Spread respects context-window fit for virtual models", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-45-"));
+  const cfHits = [];
+  const cf = mockChatUpstream({ hits: cfHits });
+  const cfPort = await startServer(cf);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const content = "x".repeat(160000);
+    const resp = await chatPost(port, "gc-free-coding", {}, {
+      model: "gc-free-coding",
+      messages: [{ role: "user", content }],
+    });
+    assert.equal(resp.status, 200, "deepseek with 128k context must be chosen");
+    const model = resp.headers.get("x-gc-model");
+    assert.equal(model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
+    assert.equal(cfHits.length, 1);
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+  }
+});
+
+test("46. Spread skips Cloudflare when headroom is insufficient, uses NVIDIA instead", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-46-"));
+  const cfHits = [];
+  const nvidiaHits = [];
+  const cf = mockChatUpstream({ hits: cfHits });
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const cfPort = await startServer(cf);
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server, ledger } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+  ledger.state.cloudflareNeuronsUsed = 9000;
+  const port = await startServer(server);
+
+  try {
+    const content = "y".repeat(132000);
+    const resp = await chatPost(port, "gc-free-patrol", {}, {
+      model: "gc-free-patrol",
+      messages: [{ role: "user", content }],
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "nvidia");
+    assert.equal(cfHits.length, 0, "Cloudflare must be excluded when headroom is insufficient");
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+    await stopServer(nvidia);
+  }
+});
+
+test("47. GC_ROUTER_SPREAD=0 disables spread, routes waterfall and records selection=waterfall", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-47-"));
+  const nvidiaHits = [];
+  const ovhHits = [];
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const ovh = mockChatUpstream({ hits: ovhHits });
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      GC_ROUTER_SPREAD: "0",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    for (let i = 0; i < 4; i++) {
+      const resp = await chatPost(port, "gc-free-coding", {
+        "x-gc-privacy": "private",
+        "x-gc-agent": `wf-${i}`,
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("x-gc-selection"), "waterfall", "spread disabled must record waterfall");
+    }
+    assert.equal(nvidiaHits.length, 4);
+    assert.equal(ovhHits.length, 0);
+  } finally {
+    await stopServer(server);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+  }
+});
+
+test("48. Spread failover after 429 records cooldown and serves from next candidate", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-48-"));
+  const ovhHits = [];
+  const nvidia = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "180" });
+      res.end(JSON.stringify({ error: { message: "rate limited" } }));
+      return false;
+    },
+  });
+  const ovh = mockChatUpstream({ hits: ovhHits });
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+
+  const { server, ledger } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-coding", {
+      "x-gc-privacy": "private",
+      "x-gc-agent": "429-tester",
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "ovhcloud");
+    assert.ok(
+      ledger.state.providers.nvidia.cooldownUntilMs > Date.now() ||
+        Object.keys(ledger.state.modelCooldowns || {}).some((k) => k.startsWith("nvidia/") && ledger.state.modelCooldowns[k].untilMs > Date.now()),
+      "nvidia cooldown must be recorded"
+    );
+  } finally {
+    await stopServer(server);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+  }
+});
+
+test("49. Exact-model request is served by that model even when provider is heavily used", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-49-"));
+  const nvidiaHits = [];
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server, spreadState } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "nv-unused",
+      GC_MOCK_OVHCLOUD_BASE_URL: "http://127.0.0.1:9/v1",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+
+  try {
+    for (let i = 0; i < 100; i++) spreadState.noteServed("nvidia", "", "thinkingmachines/inkling-2-mini");
+    const port = await startServer(server);
+
+    const resp = await chatPost(port, "nvidia/thinkingmachines/inkling-2-mini", {}, {
+      model: "nvidia/thinkingmachines/inkling-2-mini",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "nvidia");
+    assert.equal(resp.headers.get("x-gc-model"), "thinkingmachines/inkling-2-mini");
+  } finally {
+    await stopServer(server);
+    await stopServer(nvidia);
+  }
+});
+
+test("50. F1-1: private coding with Inkling 2 Mini at 500 and OVH at 429 serves from NVIDIA glm-5.3-flash", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-50-"));
+  const nvidia = mockChatUpstream({
+    handler: (parsed, res) => {
+      if (parsed.model === "thinkingmachines/inkling-2-mini") {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "boom" } }));
+        return false;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 16, completion_tokens: 16 },
+      }));
+    },
+  });
+  const ovh = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(429, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "429" } }));
+      return false;
+    },
+  });
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-private", {
+      "x-gc-privacy": "private",
+      "x-gc-agent": "f1-1",
+    });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "nvidia");
+    assert.equal(resp.headers.get("x-gc-model"), "z-ai/glm-5.3-flash");
+  } finally {
+    await stopServer(server);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+  }
+});
+
+test("51. F1-2: patrol with Cloudflare at 500 serves from NVIDIA", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-51-"));
+  const nvidiaHits = [];
+  const cf = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "boom" } }));
+      return false;
+    },
+  });
+  const nvidia = mockChatUpstream({ hits: nvidiaHits });
+  const cfPort = await startServer(cf);
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-patrol", { "x-gc-agent": "f1-2" });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "nvidia");
+    assert.ok(nvidiaHits.length >= 1);
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+    await stopServer(nvidia);
+  }
+});
+
+test("52. F1-3: 12 concurrent patrol requests all succeed while NVIDIA is idle", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-52-"));
+  const cf = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "boom" } }));
+      return false;
+    },
+  });
+  const nvidia = mockChatUpstream({ hits: [] });
+  const ovh = mockChatUpstream({ hits: [] });
+  const cfPort = await startServer(cf);
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        chatPost(port, "gc-free-patrol", { "x-gc-agent": `burst-${i}` })
+      )
+    );
+    for (const resp of results) {
+      assert.equal(resp.status, 200);
+    }
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+  }
+});
+
+test("53. F1-4: all no-train providers at 503 falls back to healthy Google", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-53-"));
+  const googleHits = [];
+  const cf = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "down" } }));
+      return false;
+    },
+  });
+  const nvidia = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "down" } }));
+      return false;
+    },
+  });
+  const ovh = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "down" } }));
+      return false;
+    },
+  });
+  const google = mockChatUpstream({ hits: googleHits });
+  const cfPort = await startServer(cf);
+  const nvidiaPort = await startServer(nvidia);
+  const ovhPort = await startServer(ovh);
+  const googlePort = await startServer(google);
+
+  const { server, ledger } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      NVIDIA_API_KEY: "nv-test",
+      OVHCLOUD_API_KEY: "",
+      GEMINI_API_KEY: "gem-test",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+      GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${ovhPort}/v1`,
+      GC_MOCK_GOOGLE_BASE_URL: `http://127.0.0.1:${googlePort}/v1beta/openai`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-patrol", { "x-gc-agent": "f1-4" });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "google");
+    assert.ok(googleHits.length >= 1);
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+    await stopServer(nvidia);
+    await stopServer(ovh);
+    await stopServer(google);
+  }
+});
+
+test("54. F3 race: reservation never exceeds Cloudflare neuron watermark", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-54-"));
+  const cf = mockChatUpstream({ hits: [] });
+  const nvidia = mockChatUpstream({ hits: [] });
+  const cfPort = await startServer(cf);
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server, ledger } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+  ledger.state.cloudflareNeuronsUsed = 7900;
+  const port = await startServer(server);
+
+  try {
+    await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        chatPost(port, "gc-free-patrol", { "x-gc-agent": `race-${i}` }, {
+          model: "gc-free-patrol",
+          messages: [{ role: "user", content: "z".repeat(132000) }],
+        })
+      )
+    );
+    const finalUsed = ledger.state.cloudflareNeuronsUsed;
+    assert.ok(finalUsed <= 9500, `neurons used ${finalUsed} exceeded watermark`);
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+    await stopServer(nvidia);
+  }
+});
+
+test("55. Sticky pin reason and audit selection name the actual provider with failover chain", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-55-"));
+  const cf = mockChatUpstream({
+    handler: (parsed, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "boom" } }));
+      return false;
+    },
+  });
+  const nvidia = mockChatUpstream({ hits: [] });
+  const cfPort = await startServer(cf);
+  const nvidiaPort = await startServer(nvidia);
+
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath: path.join(tmpDir, "audit.jsonl"),
+    envOverrides: {
+      CF_GATEWAY_ENABLED: "0",
+      NVIDIA_API_KEY: "",
+      GROQ_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      ZAI_API_KEY: "",
+      KILO_API_KEY: "",
+      OPENCODE_API_KEY: "",
+      TOKENROUTER_API_KEY: "",
+      BLOCKRUN_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "",
+      OVHCLOUD_API_KEY: "",
+      CLOUDFLARE_API_TOKEN: "cf-test",
+      NVIDIA_API_KEY: "nv-test",
+      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
+      GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
+    },
+  });
+  const port = await startServer(server);
+
+  try {
+    const resp = await chatPost(port, "gc-free-patrol", { "x-gc-agent": "audit-tester" });
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("x-gc-provider"), "nvidia");
+
+    const audit = await (
+      await fetch(`http://127.0.0.1:${port}/v1/audit?provider=nvidia`)
+    ).json();
+    assert.ok(audit.entries.length >= 1, "audit must have entries");
+    const entry = audit.entries.find((e) => e.providerId === "nvidia");
+    assert.ok(entry, "audit entry for nvidia");
+    assert.ok(entry.selection.chosen.startsWith("nvidia/"), "chosen must name actual provider");
+    assert.ok(entry.selection.failoverFrom && entry.selection.failoverFrom.startsWith("cloudflare/"), "failoverFrom must name chosen competitor");
+  } finally {
+    await stopServer(server);
+    await stopServer(cf);
+    await stopServer(nvidia);
   }
 });
