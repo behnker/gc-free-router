@@ -1235,7 +1235,7 @@ let latestData = null;
           : '<span class="badge warn">OSS / FREE OK</span>';
         return '<div class="sub-box row-between">' +
           '<div><strong>' + esc(p.project) + '</strong> ' + modeBadge + ' ' + trainBadge + '</div>' +
-          '<button class="btn" onclick="deleteProjectPolicy(\\'' + esc(p.project) + '\\')">Remove</button>' +
+          '<button class="btn" type="button" data-project="' + esc(p.project) + '" onclick="deleteProjectPolicy(this.dataset.project)">Remove</button>' +
         '</div>';
       }).join("");
     }
@@ -1264,12 +1264,8 @@ let latestData = null;
 
     function copyStampCmd(btn) {
       const codeEl = document.getElementById("formula-stamp-cmd");
-      if (!codeEl || !navigator.clipboard) return;
-      navigator.clipboard.writeText(codeEl.textContent || "").then(() => {
-        const orig = btn.textContent;
-        btn.textContent = "Copied!";
-        setTimeout(() => { btn.textContent = orig; }, 1400);
-      }).catch(() => {});
+      if (!codeEl) return;
+      copyRawText(codeEl.textContent || "", btn);
     }
 
     async function loadRecommendation() {
@@ -1641,13 +1637,41 @@ let latestData = null;
     }
 
     function copyRawText(txt, btn) {
-      if (!navigator.clipboard) return;
-      navigator.clipboard.writeText(txt).then(() => {
+      const done = () => {
         if (!btn) return;
         const orig = btn.textContent;
         btn.textContent = "Copied!";
         setTimeout(() => { btn.textContent = orig; }, 1400);
-      }).catch(() => {});
+      };
+      const fail = () => {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.textContent = "Copy failed – text shown";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      };
+      const showPrompt = () => {
+        window.prompt("Copy this text:", txt);
+        fail();
+      };
+      const viaTextarea = () => {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        if (ok) done(); else showPrompt();
+      };
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(viaTextarea);
+      } else {
+        viaTextarea();
+      }
     }
 
     function copyTextEl(elId, btn) {
@@ -1675,7 +1699,7 @@ let latestData = null;
             '</div>' +
             '<div class="row-between" style="margin-top:8px;">' +
               '<code>model = "' + esc(p.recommendedVirtualModel) + '"</code>' +
-              '<button class="btn" type="button" onclick="copyRawText(' + JSON.stringify(p.applySnippet || "") + ', this)">Copy Config Snippet</button>' +
+              '<button class="btn" type="button" data-snippet="' + esc(p.applySnippet || "") + '" onclick="copyRawText(this.dataset.snippet, this)">Copy Config Snippet</button>' +
             '</div>' +
           '</div>';
         }).join("");
