@@ -61,7 +61,8 @@ export class SpreadState {
 }
 
 // Picks who goes FIRST and orders everybody else behind it:
-//   chosen -> ready no-train -> no-train short of headroom -> no-train that failed a pre-check
+//   chosen -> ready no-train -> no-train short of headroom -> no-train over its catalogue context limit
+//   -> no-train that failed a pre-check
 //   -> training providers (present only where the ring and the privacy filter already allowed them).
 // No candidate is ever removed. `skipped` holds the ones that failed a pre-check; the router checks
 // each candidate again when its turn comes, so one whose cooldown has ended by then still gets tried.
@@ -74,21 +75,27 @@ export function orderForSpread({
   key,
   nowMs = Date.now(),
   headroomOk,
+  fitsContext,
   floorTier = null,
   strict = false,
   inflight = {},
 }) {
+  const isTraining = (c) => !allowTraining && Boolean(c.provider.trainsOnData);
+  const skippedNoTrain = skipped.filter((c) => !isTraining(c));
+  const skippedTraining = skipped.filter(isTraining);
   if (!eligible || eligible.length === 0) {
-    return { ordered: skipped, selection: { mode: "waterfall", baseline: null, chosen: null, floorTier: null, peers: [], reason: "no eligible candidates", excluded: [] } };
+    return { ordered: [...skippedNoTrain, ...skippedTraining], selection: { mode: "waterfall", baseline: null, chosen: null, floorTier: null, peers: [], reason: "no eligible candidates", excluded: [] } };
   }
   const baseline = eligible[0];
   const compositeOf = (c) => `${c.provider.id}/${c.model.id}`;
   const rankOf = (c) => TIER_RANK[c.model.tierClass || "standard"] ?? 1;
-  const isTraining = (c) => !allowTraining && Boolean(c.provider.trainsOnData);
 
   const noTrain = eligible.filter((c) => !isTraining(c));
-  const ready = noTrain.filter((c) => !headroomOk || headroomOk(c));
-  const short = noTrain.filter((c) => !ready.includes(c));
+  const fitting = noTrain.filter((c) => !fitsContext || fitsContext(c));
+  const ready = fitting.filter((c) => !headroomOk || headroomOk(c));
+  const short = fitting.filter((c) => !ready.includes(c));
+  // The catalogue limits are not measured, so a request above them is still tried, after everything that fits.
+  const tooLong = noTrain.filter((c) => !fitting.includes(c));
   const training = eligible.filter(isTraining);
 
   let floorClass = floorTier || baseline.model.tierClass || "standard";
@@ -114,6 +121,10 @@ export function orderForSpread({
       excluded.push({ composite: compositeOf(c), reason: "skipped(training-provider)" });
       continue;
     }
+    if (tooLong.includes(c)) {
+      excluded.push({ composite: compositeOf(c), reason: "skipped(over-context-limit)" });
+      continue;
+    }
     if (short.includes(c)) {
       excluded.push({ composite: compositeOf(c), reason: "skipped(headroom)" });
       continue;
@@ -137,7 +148,7 @@ export function orderForSpread({
       if (!chosen || scoreOf(p) < scoreOf(chosen)) chosen = p;
     }
     // No peer at the floor: the first candidate in fallback order goes first.
-    if (!chosen) chosen = ready[0] || short[0] || training[0];
+    if (!chosen) chosen = ready[0] || short[0] || tooLong[0] || training[0];
     mode = chosen === baseline ? "waterfall" : "spread";
   }
 
@@ -145,9 +156,10 @@ export function orderForSpread({
   const rest = [
     ...ready,
     ...short,
-    ...skipped.filter((c) => !isTraining(c)),
+    ...tooLong,
+    ...skippedNoTrain,
     ...training,
-    ...skipped.filter(isTraining),
+    ...skippedTraining,
   ].filter((c) => c !== chosen);
   const reason = mode === "sticky"
     ? `sticky pin to ${chosenComposite}`

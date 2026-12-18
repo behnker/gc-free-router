@@ -581,11 +581,11 @@ export async function handleChatCompletions({
         return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
       }
     }
-    if (spreadAllowed && estInTokens + estOutTokens > (model.contextWindow || 128000)) {
-      return `skipped(context-${estInTokens}tok>${model.contextWindow || 128000})`;
-    }
     return null;
   };
+
+  const fitsContext = ({ model }) =>
+    estInTokens + estOutTokens <= (model.contextWindow || 128000);
 
   // Each candidate's skip is written down once, even though the loop checks it a second time.
   const notedSkips = new Set();
@@ -603,7 +603,7 @@ export async function handleChatCompletions({
     floorTier: null,
     peers: [],
     reason: spreadAllowed
-      ? "fewer than two eligible candidates"
+      ? "no eligible candidates"
       : !resolved.isVirtual
         ? "exact model requested"
         : resolved.allowPaid
@@ -631,8 +631,6 @@ export async function handleChatCompletions({
         eligible.push(c);
       }
     }
-  }
-  if (eligible.length > 1) {
     const nowMs = Date.now();
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
@@ -656,14 +654,15 @@ export async function handleChatCompletions({
       key: spreadKey,
       nowMs,
       headroomOk,
+      fitsContext,
       floorTier: RING_FLOOR_TIER[resolved.ring] || null,
       strict: effectiveTolerance === "strict",
       inflight: Object.fromEntries(ledger.inflight),
     });
     candidateList = spreadResult.ordered;
     selection = spreadResult.selection;
-    for (const e of selection.excluded) {
-      failoverTrail.push(`${e.composite}:${e.reason}`);
+    if (selection.peers.length > 0) {
+      for (const e of selection.excluded) failoverTrail.push(`${e.composite}:${e.reason}`);
     }
   }
 
@@ -680,9 +679,11 @@ export async function handleChatCompletions({
       })
     : null;
 
+  const rejectedAsTooLong = new Set();
   try {
   for (const candidate of candidateList) {
     const { provider, model, isPaid } = candidate;
+    if (rejectedAsTooLong.has(model)) continue; // the patrol ring lists one model twice
     const nowMs = Date.now();
     const skip = precheckCandidate(candidate);
     if (skip) {
@@ -960,6 +961,14 @@ export async function handleChatCompletions({
               upstreamResp.status === 413 ||
               upstreamResp.status === 422)
           ) {
+            // A request above the catalogue limit was a try: no cooldown, no failure for the provider.
+            if (spreadAllowed && !fitsContext(candidate)) {
+              rejectedAsTooLong.add(model);
+              failoverTrail.push(
+                `${provider.id}/${model.id}:http-${upstreamResp.status}-over-context-limit`
+              );
+              break;
+            }
             ledger.markCooldown(
               provider.id,
               model.id,
