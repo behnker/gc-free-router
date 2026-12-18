@@ -1066,7 +1066,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     const html = await resp.text();
 
     // v2.1.0 / v2.2.0 header & Google Fonts
-    assert.match(html, /gc-free-router v2\.[12]\.0/);
+    assert.match(html, /gc-free-router v2\.3\.2/);
     assert.match(html, /Space\+Grotesk/);
     assert.match(html, /Saira/);
     assert.match(html, /IBM\+Plex\+Mono/);
@@ -1189,7 +1189,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
   }
 });
 
-test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter v2.2 beats all 5 baseline selectors", async () => {
+test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter v2.3 beats all 5 baseline selectors", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-bench-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
@@ -1203,8 +1203,8 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
     const data = await resp.json();
     const entries = Object.values(data.results);
     assert.equal(entries.length, 6);
-    const fr = entries.find((e) => /FreeRouter v2\.2/i.test(e.label));
-    assert.ok(fr, "Expected FreeRouter v2.2 entry in benchmark results");
+    const fr = entries.find((e) => /FreeRouter v2\.3/i.test(e.label));
+    assert.ok(fr, "Expected FreeRouter v2.3 entry in benchmark results");
     assert.equal(fr.qualityGatePassPct, 100);
     assert.equal(fr.privacyCompliancePct, 100);
     assert.equal(fr.simulatedDailyCostUsd, 0);
@@ -1223,7 +1223,7 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
 test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and package.json bin entries without Gas City dependency", async () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.2.0");
+  assert.equal(pkg.version, "2.3.2");
   assert.ok(pkg.bin && pkg.bin["gc-free-router"] === "./src/cli.mjs");
   assert.ok(pkg.bin && pkg.bin["gc-freerouter-server"] === "./src/server.mjs");
   assert.equal(pkg.dependencies, undefined);
