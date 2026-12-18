@@ -291,6 +291,14 @@ export class QuotaLedger {
     this.reservedNeurons = Number(Math.max(0, this.reservedNeurons - reserved).toFixed(4));
   }
 
+  // Books what an answer that broke off has already used, so that neither daily cap is undercounted.
+  recordPartialUse({ neurons = 0, costUsd = 0 }, nowMs = Date.now()) {
+    this.ensureCurrentUtcDay(nowMs);
+    this.state.cloudflareNeuronsUsed = Number((this.state.cloudflareNeuronsUsed + neurons).toFixed(4));
+    this.state.paidCostUsdToday = Number(((this.state.paidCostUsdToday || 0) + costUsd).toFixed(6));
+    this.save();
+  }
+
   acquireInflight(providerId, maxConcurrency = 4) {
     const current = this.inflight.get(providerId) || 0;
     if (current >= maxConcurrency) {

@@ -394,6 +394,7 @@ export async function handleChatCompletions({
   policyStore = null,
   discoveryStore = null,
   timeoutMs = 45000,
+  streamIdleMs = 300000, // same as the limit fetch() already applies between two chunks
   spreadState = null,
 }) {
   const startedAtMs = Date.now();
@@ -515,6 +516,15 @@ export async function handleChatCompletions({
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
   let networkAttempts = 0;
+
+  // A client that leaves is no provider failure: stop the upstream request and try nobody else.
+  let clientGone = false;
+  let upstreamAbort = null;
+  res.once("close", () => {
+    if (res.writableFinished) return;
+    clientGone = true;
+    upstreamAbort?.abort();
+  });
   let ineligibleCriticalSkips = 0;
 
   let candidateList = resolved.candidates;
@@ -683,6 +693,16 @@ export async function handleChatCompletions({
   try {
   for (const candidate of candidateList) {
     const { provider, model, isPaid } = candidate;
+    if (clientGone) {
+      recordAudit({
+        status: "cancelled",
+        errorCode: "CLIENT_DISCONNECTED",
+        attempts: networkAttempts,
+        failoverTrail,
+        rationale: "The client disconnected before an answer arrived.",
+      });
+      return;
+    }
     if (rejectedAsTooLong.has(model)) continue; // the patrol ring lists one model twice
     const nowMs = Date.now();
     const skip = precheckCandidate(candidate);
@@ -744,6 +764,42 @@ export async function handleChatCompletions({
 
     let answered = false; // upstream said 200
     let bodyArrived = false; // ... and the whole body came through
+    let cacheHit = false;
+
+    // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
+    const endBroken = ({ errorCode, reason, streamedBytes, useGateway }) => {
+      const byClient = errorCode === "CLIENT_DISCONNECTED";
+      if (!byClient) ledger.markCooldown(provider.id, model.id, 30, reason);
+      failoverTrail.push(`${provider.id}/${model.id}:${reason}`);
+      const tokensOut = Math.ceil(streamedBytes / 16);
+      const neuronsDelta =
+        provider.id === "cloudflare" && !cacheHit
+          ? estimateCloudflareNeurons(model, estInTokens, tokensOut)
+          : 0;
+      const costUsd = isPaid ? estimatePaidCostUsd(model, estInTokens, tokensOut) : 0;
+      ledger.recordPartialUse({ neurons: neuronsDelta, costUsd });
+      recordAudit({
+        status: byClient ? "cancelled" : "error",
+        errorCode,
+        providerId: provider.id,
+        modelId: model.id,
+        tier: isPaid ? "paid-api" : "free",
+        trainsOnData: isPaid ? false : Boolean(provider.trainsOnData),
+        viaCfGateway: useGateway,
+        cacheHit,
+        attempts: networkAttempts,
+        tokensIn: estInTokens,
+        tokensOut,
+        neuronsDelta,
+        costUsd,
+        failoverTrail,
+        rationale: byClient
+          ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.`
+          : `${actualComposite} broke off its streamed answer (${reason}); the client connection was closed.`,
+        selection: { ...selection, chosen: actualComposite },
+      });
+      res.destroy();
+    };
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
       const modesToTry = tryGatewayFirst ? [true, false] : [false];
@@ -843,6 +899,8 @@ export async function handleChatCompletions({
         const upstreamBody = JSON.stringify(payloadObj);
 
         const controller = new AbortController();
+        upstreamAbort = controller;
+        if (clientGone) controller.abort();
         const headerTimeoutMs = isStream ? Math.min(timeoutMs, 35000) : timeoutMs;
         const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
         let upstreamResp;
@@ -855,6 +913,10 @@ export async function handleChatCompletions({
           });
         } catch (netErr) {
           clearTimeout(timer);
+          if (clientGone) {
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            return;
+          }
           if (useGateway) {
             // Gateway unreachable; retry direct immediately
             ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
@@ -992,7 +1054,7 @@ export async function handleChatCompletions({
 
         const cacheStatus =
           (upstreamResp.headers.get("cf-aig-cache-status") || "").toUpperCase();
-        const cacheHit = cacheStatus === "HIT";
+        cacheHit = cacheStatus === "HIT";
 
         const preliminaryRationale = buildRoutingRationale({
           effectiveTolerance,
@@ -1048,10 +1110,34 @@ export async function handleChatCompletions({
             ...commonOutHeaders,
           });
           let streamedBytes = 0;
-          const nodeStream = Readable.fromWeb(upstreamResp.body);
-          for await (const chunk of nodeStream) {
-            streamedBytes += chunk.length;
-            res.write(chunk);
+          let stalled = false;
+          const idleTimer = setTimeout(() => {
+            stalled = true;
+            controller.abort();
+          }, streamIdleMs);
+          try {
+            const nodeStream = Readable.fromWeb(upstreamResp.body);
+            for await (const chunk of nodeStream) {
+              if (clientGone) break;
+              idleTimer.refresh();
+              streamedBytes += chunk.length;
+              res.write(chunk);
+            }
+          } catch (streamErr) {
+            if (!clientGone) {
+              const reason = stalled
+                ? `stream-stalled(${Math.round(streamIdleMs / 1000)}s)`
+                : `stream-cut(${streamErr?.cause?.code || streamErr?.name || "error"})`;
+              const errorCode = stalled ? "UPSTREAM_STREAM_STALLED" : "UPSTREAM_STREAM_CUT";
+              endBroken({ errorCode, reason, streamedBytes, useGateway });
+              return;
+            }
+          } finally {
+            clearTimeout(idleTimer);
+          }
+          if (clientGone) {
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes, useGateway });
+            return;
           }
           bodyArrived = true;
           res.end();
@@ -1111,7 +1197,14 @@ export async function handleChatCompletions({
         }
 
         // Non-streaming JSON response
-        const rawText = await upstreamResp.text();
+        let rawText;
+        try {
+          rawText = await upstreamResp.text();
+        } catch (bodyErr) {
+          if (!clientGone) throw bodyErr;
+          endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+          return;
+        }
         bodyArrived = true;
         let tokensIn = estInTokens;
         let tokensOut = estOutTokens;
