@@ -3434,6 +3434,21 @@ test("95. The dashboard shows an unmeasured model as not measured", async () => 
   assert.equal(show({ suitabilityScore: 81.5 }, String), "81.5/100");
 });
 
+test("96. An internal error after the answer has begun does not end the process", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"] });
+  const real = rig.ledger.recordSuccess;
+  let thrown = 0;
+  rig.ledger.recordSuccess = () => {
+    thrown += 1;
+    throw new Error("ENOSPC: the ledger could not be written");
+  };
+  await rig.ask(NV_ULTRA, { stream: true }).catch(() => {}); // the client may or may not have the whole answer
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.equal(thrown, 1);
+  rig.ledger.recordSuccess = real;
+  await assertStillServing(rig, NV_ULTRA);
+});
+
 test("99. No test tried to reach anything but 127.0.0.1", () => {
   assert.deepEqual(outsideCalls, []);
 });
