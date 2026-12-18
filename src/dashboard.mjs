@@ -553,7 +553,7 @@ export function renderDashboardHtml() {
         </div>
         <button class="btn" id="theme-toggle-btn" type="button" onclick="toggleGcTheme()">Daylight Paper</button>
         <button class="btn operator-only" id="sync-models-btn" type="button" onclick="syncUpstreamModels()">Sync Models</button>
-        <button class="btn primary" id="refresh-btn" type="button" onclick="refresh(true)">Refresh Quotas</button>
+        <button class="btn primary" id="refresh-btn" type="button" title="Refresh Quotas updates Gemini/agy and OpenRouter only; Claude/ChatGPT figures are manual" onclick="refresh(true)">Refresh Quotas</button>
       </div>
     </header>
 
@@ -642,12 +642,12 @@ export function renderDashboardHtml() {
         <div class="glass-panel card">
           <h2><span>Anthropic Claude (Ultra &amp; Fable)</span><span class="badge slate" id="claude-badge">Claude</span></h2>
           <div id="claude-body" class="card-sub">Polling <code>claude</code> telemetry...</div>
-          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('claude')">Sync Claude Usage</button></div>
+          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('claude')">Paste Claude usage…</button></div>
         </div>
         <div class="glass-panel card">
           <h2><span>OpenAI ChatGPT &amp; Codex</span><span class="badge slate" id="codex-badge">ChatGPT/Codex</span></h2>
           <div id="codex-body" class="card-sub">Polling <code>codex</code> telemetry...</div>
-          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('codex')">Sync ChatGPT/Codex Usage</button></div>
+          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('codex')">Paste ChatGPT usage…</button></div>
         </div>
         <div class="glass-panel card">
           <h2><span>OpenRouter &amp; Paid Token Credits</span><span class="badge warn" id="or-badge">Checking</span></h2>
@@ -1200,7 +1200,7 @@ let latestData = null;
         const b = claude.localBurn || {};
         const claudeBars = renderBucketList(claude.buckets);
         claudeBody.innerHTML =
-          (claudeBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Sync Claude Usage</strong> to paste your claude.ai Ultra &amp; Fable % bars.</div></div>') +
+          (claudeBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Paste Claude usage…</strong> to paste your claude.ai Ultra &amp; Fable % bars.</div></div>') +
           '<div class="reset-sub" style="margin-top:6px;">Anthropic Claude CLI only • <strong>5h:</strong> ' +
           fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' tok) • <strong>7d:</strong> ' +
           fmtNum(b.turns7d) + ' turns' +
@@ -1218,7 +1218,7 @@ let latestData = null;
         const cb = codex.localBurn || {};
         const codexBars = renderBucketList(codex.buckets);
         codexBody.innerHTML =
-          (codexBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Sync ChatGPT/Codex Usage</strong> to paste your 5-hour &amp; Weekly % bars.</div></div>') +
+          (codexBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Paste ChatGPT usage…</strong> to paste your 5-hour &amp; Weekly % bars.</div></div>') +
           '<div class="reset-sub" style="margin-top:6px;">Shared across ChatGPT &amp; Codex (OpenAI only) • <strong>5h:</strong> ' +
           fmtNum(cb.sessions5h) + ' sess • <strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sess' +
           (cb.sessionsSinceSync ? ' • <strong>Since sync:</strong> +' + fmtNum(cb.sessionsSinceSync) + ' sess' : '') +
@@ -1958,8 +1958,8 @@ let latestData = null;
 
     async function calibrateTool(provider) {
       const label = provider === "claude"
-        ? "Paste your Anthropic Claude usage block (Ultra / Fable % from claude.ai Settings -> Usage):"
-        : "Paste your OpenAI ChatGPT / Codex usage block (5-hour limit / Weekly limit %):";
+        ? "Paste your Anthropic Claude usage block — copy it from claude.ai -> Settings -> Usage (or '/usage'):"
+        : "Paste your OpenAI ChatGPT / Codex usage block — copy it from chatgpt.com -> Settings -> Usage (or Codex /status):";
       const text = window.prompt(label, "");
       if (!text || !text.trim()) return;
       try {

@@ -803,7 +803,7 @@ async function runCalibrate() {
     if (resp.ok) {
       const json = await resp.json();
       if (wantJson) console.log(JSON.stringify(json.calibration, null, 2));
-      else console.log(`Calibrated ${provider} (${json.calibration.buckets.map((b) => `${b.name}: ${b.remainingPct}% left`).join(" | ")})`);
+      else console.log(`Calibrated ${provider} (${json.calibration.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
       return;
     }
     if (resp.status === 422) {
@@ -816,7 +816,7 @@ async function runCalibrate() {
   }
   const cal = saveSubscriptionCalibration(provider, text);
   if (wantJson) console.log(JSON.stringify(cal, null, 2));
-  else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.remainingPct}% left`).join(" | ")})`);
+  else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
 }
 
 if (subcmd === "status") {
