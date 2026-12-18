@@ -301,9 +301,18 @@ export function renderDashboardHtml() {
     }
     .jargon-popover {
       display: none;
+      position: fixed;
+      left: 50%;
+      bottom: 16px;
+      transform: translateX(-50%);
+      max-width: min(680px, 92vw);
+      z-index: 1000;
       padding: 14px 18px;
       margin-bottom: 16px;
       border-left: 3px solid var(--gc-gold-400);
+      background: var(--gc-navy-820);
+      box-shadow: 0 18px 46px rgba(0,0,0,0.5);
+      border-radius: 10px;
       animation: fadeSlide 0.16s ease-out;
     }
     .jargon-popover.open {
@@ -883,9 +892,29 @@ let latestData = null;
         tip: "Gas City Tip: gc-free-router enforces a local 9,500-Neuron safety watermark (95%) and seamlessly fails over to Groq or OVHcloud before any charge can occur."
       },
       "Critical τ=0": {
-        title: "Critical (τ = 0) Quality-Loss Tolerance Gate",
-        body: "Inspired by CC-TS model-advisor: tau (τ) measures how much reasoning quality loss you tolerate to save money. At Critical (τ = 0), downgrading to small/flash models (8B–32B) is strictly forbidden.",
-        tip: "Gas City Tip: Pass header 'x-gc-tolerance: critical' or virtual model 'gc-critical' for ADRs, threat models, and security reviews. If no frontier/≥70B model is ready, the router returns HTTP 503 instead of silently downgrading."
+        title: "Critical (τ=0) — Top-tier only",
+        body: "Only top-tier models may answer. In practice, the model name must contain 70b/120b/405b/550b, R1, Kimi-K3, Opus, Sonnet, GPT-5, Gemini-2.5-Pro, DeepSeek-V4 (non-flash), DeepSeek-chat or Qwen3-coder, or be flagged top-tier in the catalog. If none is available, the request fails (HTTP 503) instead of silently using a smaller model.",
+        tip: "Gas City Tip: Pass header 'x-gc-tolerance: critical' or virtual model 'gc-critical' for ADRs, threat models, and security reviews."
+      },
+      "Strict": {
+        title: "Strict (τ<0.02) — Prefer bigger models",
+        body: "The router tries the bigger standard/frontier models first and moves small fast models to the end of the queue, but it will still use them if nothing else is free. The recommendation panel hides the fast models completely, so the router and the panel behave differently.",
+        tip: "Gas City Tip: Use for careful work where a slightly slower but stronger model is worth it."
+      },
+      "Moderate": {
+        title: "Moderate (τ<0.05, default) — No quality filter",
+        body: "No quality filter. The router tries providers in its fixed priority order and uses the first one that has a key, is free and is not rate-limited. All current traffic uses this.",
+        tip: "Gas City Tip: This is the default for most work."
+      },
+      "Lenient": {
+        title: "Lenient (τ<0.10) — Fast models OK",
+        body: "Routing is identical to Moderate. Only the recommendation panel scores fast, cheap models a little higher.",
+        tip: "Gas City Tip: Use for patrol/background work where cost matters more than quality."
+      },
+      "The τ number": {
+        title: "About τ (the number)",
+        body: "τ is only a label borrowed from another tool. The router never measures or compares it. It just names the four settings above: Critical, Strict, Moderate and Lenient.",
+        tip: "Gas City Tip: Do not read meaning into the number — read the gate name instead."
       },
       "5h Window": {
         title: "5-Hour Rolling Subscription Quota Window",
@@ -986,16 +1015,14 @@ let latestData = null;
 
     function renderToleranceBadge(tol) {
       const t = String(tol || "moderate").toLowerCase();
-      if (t === "critical") {
-        return '<span class="badge critical" title="Zero quality-loss tolerance (no downgrade)">🔒 Critical τ=0</span>';
-      }
-      if (t === "strict") {
-        return '<span class="badge info" title="Strict quality gate (τ < 0.02)">Strict τ&lt;0.02</span>';
-      }
-      if (t === "lenient") {
-        return '<span class="badge slate" title="Lenient fast-patrol class (τ < 0.10)">Lenient τ&lt;0.10</span>';
-      }
-      return '<span class="badge slate" title="Default balanced gate (τ < 0.05)">Moderate τ&lt;0.05</span>';
+      const map = {
+        critical: { key: "Critical τ=0", cls: "badge critical", html: "🔒 Critical τ=0" },
+        strict: { key: "Strict", cls: "badge info", html: "Strict τ&lt;0.02" },
+        lenient: { key: "Lenient", cls: "badge slate", html: "Lenient τ&lt;0.10" },
+        moderate: { key: "Moderate", cls: "badge slate", html: "Moderate τ&lt;0.05" },
+      };
+      const m = map[t] || map.moderate;
+      return '<button type="button" class="' + m.cls + ' jargon-term" onclick="showJargon(\'' + m.key + '\', this)">' + m.html + '</button>';
     }
 
     function fmtCountdownMs(targetMs, nowMs) {
