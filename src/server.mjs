@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/server.mjs — Local Zero-Dependency Gas City Model, Spend & Policy Router (default 127.0.0.1:4010)
 import fs from "node:fs";
+import { VERSION } from "./version.mjs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -159,7 +160,7 @@ export function createRouterServer(options = {}) {
       if (req.method === "GET" && pathname === "/health") {
         const payload = {
           ...buildStatusPayload(env, ledger),
-          version: "2.3.1",
+          version: VERSION,
           localAi: localAiSupervisor.getStatus(),
         };
         res.writeHead(200, { "content-type": "application/json" });
@@ -686,7 +687,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
       console.log(
-        `[gc-free-router v2.2.0] Gas City & Standalone Universal Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
+        `[gc-free-router v${VERSION}] Gas City & Standalone Universal Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
       );
   });
 

@@ -1,4 +1,4 @@
-Compare the best Free Allowance, Subscription, and Paid API models for a Gas City role, task, and CC-TS quality-loss tolerance class.
+Compare the best Free Allowance, Subscription, and Paid API models for a Gas City role, task, and quality-loss tolerance class.
 
 Usage:
   gc freerouter recommend [--role mayor|polecat|refinery|witness|deacon|dog] [--task TYPE] [--tolerance critical|strict|moderate|lenient] [--project NAME] [--no-train] [--json]

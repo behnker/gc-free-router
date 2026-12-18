@@ -1,11 +1,13 @@
-// src/dashboard.mjs — Gas City Steampunk-Glassmorphic Calm + Operator Cockpit for gc-free-router v2.2.0
+import { VERSION } from "./version.mjs";
+
+// src/dashboard.mjs — Gas City Steampunk-Glassmorphic Calm + Operator Cockpit for gc-free-router
 export function renderDashboardHtml() {
   return `<!doctype html>
 <html lang="en" data-theme="night">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>gc-free-router v2.2.0 • Calm Cockpit, Activity Packs, Model Encyclopedia &amp; Dream Teams</title>
+  <title>gc-free-router v${VERSION} • Calm Cockpit, Activity Packs, Model Encyclopedia &amp; Dream Teams</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Saira:wght@500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -265,7 +267,7 @@ export function renderDashboardHtml() {
       flex-wrap: wrap;
       gap: 8px;
     }
-    .jargon-term {
+    .jargon-term:not(.badge) {
       background: none;
       border: none;
       border-bottom: 1.5px dotted var(--gc-gold-400);
@@ -279,7 +281,7 @@ export function renderDashboardHtml() {
       gap: 3px;
       transition: color 0.15s ease, background-color 0.15s ease;
     }
-    .jargon-term:hover, .jargon-term.active {
+    .jargon-term:not(.badge):hover, .jargon-term:not(.badge).active {
       color: var(--gc-gold-300);
       background: rgba(215, 179, 93, 0.10);
       border-radius: 4px 4px 0 0;
@@ -301,9 +303,18 @@ export function renderDashboardHtml() {
     }
     .jargon-popover {
       display: none;
+      position: fixed;
+      left: 50%;
+      bottom: 16px;
+      transform: translateX(-50%);
+      max-width: min(680px, 92vw);
+      z-index: 1000;
       padding: 14px 18px;
       margin-bottom: 16px;
       border-left: 3px solid var(--gc-gold-400);
+      background: var(--gc-navy-820);
+      box-shadow: 0 18px 46px rgba(0,0,0,0.5);
+      border-radius: 10px;
       animation: fadeSlide 0.16s ease-out;
     }
     .jargon-popover.open {
@@ -476,7 +487,7 @@ export function renderDashboardHtml() {
     a { color: var(--gc-sky); text-decoration: none; }
     a:hover { text-decoration: underline; }
   
-    /* v2.2.0 — Calm Simple View vs Operator Telemetry View, 6 Tabs, Activity Packs, Encyclopedia, Dream Team & Standalone */
+    /* v2.3.2 — Calm Simple View vs Operator Telemetry View, 6 Tabs, Activity Packs, Encyclopedia, Dream Team & Standalone */
     .version-pill { font-family: var(--gc-font-mono); font-size: 0.72rem; color: var(--gc-gold-300); border: 1px solid rgba(215,179,93,0.45); background: rgba(215,179,93,0.12); padding: 3px 10px; border-radius: 999px; letter-spacing: 0.08em; }
     .seg-switch { display: inline-flex; border: 1px solid var(--gc-panel-border); border-radius: 10px; overflow: hidden; background: var(--gc-input-bg); }
     .seg-switch button { border: none; background: transparent; color: var(--gc-text-muted); font: 600 0.8rem var(--gc-font-sans); padding: 8px 14px; cursor: pointer; transition: background .15s ease, color .15s ease; }
@@ -492,8 +503,20 @@ export function renderDashboardHtml() {
     .hero-spend { padding: 22px 26px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; }
     .hero-spend .hero-val { font-family: var(--gc-font-display); font-size: 2.7rem; font-weight: 700; color: var(--gc-emerald); font-variant-numeric: tabular-nums; line-height: 1.05; }
     .ready-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+    .ready-chip.idle { background: rgba(139, 152, 181, 0.12); color: var(--gc-text-dim); border-color: rgba(139, 152, 181, 0.3); }
+    .provider-group { margin-bottom: 10px; }
+    .provider-group-title { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--gc-text-dim); margin-bottom: 6px; }
+    .provider-group-title.pending { color: var(--gc-amber); }
+    .provider-group-title.active { color: var(--gc-emerald); }
+    .provider-group-item { padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .provider-group-item:last-child { border-bottom: none; }
+    .provider-group-row td { background: rgba(0,0,0,0.35); color: var(--gc-text-dim); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
     .ready-chip { font: 600 0.73rem var(--gc-font-mono); padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(109,181,138,0.45); background: rgba(109,181,138,0.13); color: var(--gc-emerald); }
     .ready-chip.off { border-color: var(--gc-panel-border); background: rgba(206,215,226,0.06); color: var(--gc-text-muted); }
+    .ready-chip.waiting { border-color: rgba(255,143,90,0.45); background: rgba(255,143,90,0.14); color: var(--gc-copper); }
+    .ready-chip-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .ready-chip-group-label { font: 600 0.62rem var(--gc-font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--gc-text-dim); margin-right: 3px; }
+    .ready-chip-sep { display: none; }
     .pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
     .pack-card { padding: 18px 20px; }
     .pack-stack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 12px 0; }
@@ -518,7 +541,7 @@ export function renderDashboardHtml() {
       <div>
         <div class="brand-eyebrow">Gas City &amp; Universal Standalone AI Dispatch Cockpit</div>
         <h1>
-          gc-free-router v2.2.0 <span class="version-pill">CALM + OPERATOR UX</span>
+          gc-free-router v${VERSION} <span class="version-pill">CALM + OPERATOR UX</span>
           <span class="badge" id="policy-badge">ONLINE • STRICT $0.00 ONLY</span>
         </h1>
         <div class="card-sub">
@@ -536,7 +559,7 @@ export function renderDashboardHtml() {
         </div>
         <button class="btn" id="theme-toggle-btn" type="button" onclick="toggleGcTheme()">Daylight Paper</button>
         <button class="btn operator-only" id="sync-models-btn" type="button" onclick="syncUpstreamModels()">Sync Models</button>
-        <button class="btn primary" id="refresh-btn" type="button" onclick="refresh(true)">Refresh Quotas</button>
+        <button class="btn primary" id="refresh-btn" type="button" title="Refresh Quotas updates Gemini/agy and OpenRouter only; Claude/ChatGPT figures are manual" onclick="refresh(true)">Refresh Quotas</button>
       </div>
     </header>
 
@@ -593,6 +616,11 @@ export function renderDashboardHtml() {
         </div>
       </div>
 
+      <div class="glass-panel card" id="provider-groups" style="margin-top:14px;">
+        <div class="card-label">Providers</div>
+        <div id="provider-groups-list" class="card-sub">Loading...</div>
+      </div>
+
       <div class="grid">
         <div class="glass-panel card">
           <div class="card-label">Cloudflare Free <button type="button" class="jargon-term" onclick="showJargon('Neurons', this)">Neurons</button></div>
@@ -620,12 +648,12 @@ export function renderDashboardHtml() {
         <div class="glass-panel card">
           <h2><span>Anthropic Claude (Ultra &amp; Fable)</span><span class="badge slate" id="claude-badge">Claude</span></h2>
           <div id="claude-body" class="card-sub">Polling <code>claude</code> telemetry...</div>
-          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('claude')">Sync Claude Usage</button></div>
+          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('claude')">Paste Claude usage…</button></div>
         </div>
         <div class="glass-panel card">
           <h2><span>OpenAI ChatGPT &amp; Codex</span><span class="badge slate" id="codex-badge">ChatGPT/Codex</span></h2>
           <div id="codex-body" class="card-sub">Polling <code>codex</code> telemetry...</div>
-          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('codex')">Sync ChatGPT/Codex Usage</button></div>
+          <div style="margin-top:8px;"><button type="button" class="btn" onclick="calibrateTool('codex')">Paste ChatGPT usage…</button></div>
         </div>
         <div class="glass-panel card">
           <h2><span>OpenRouter &amp; Paid Token Credits</span><span class="badge warn" id="or-badge">Checking</span></h2>
@@ -656,7 +684,7 @@ export function renderDashboardHtml() {
     <!-- TAB 3: MODEL ENCYCLOPEDIA & BENCHMARK -->
     <section class="tab-panel" id="tab-encyclopedia">
       <div class="glass-panel card" style="margin-bottom:14px;">
-        <h2><span>Head-to-Head Model Selector Benchmark (6 Workloads • 120 Simulated Requests)</span><span class="badge critical">Verified v2.2</span></h2>
+        <h2><span>Head-to-Head Model Selector Benchmark (6 Workloads • 120 Simulated Requests)</span><span class="badge critical">Verified v2.3.2</span></h2>
         <div class="card-sub" style="margin-bottom:10px;">Benchmarked deterministically across Mayor Critical ADRs, Proprietary Zero-Train Refactors, 3-Polecat 429 Burst Storms, 1M-Token Repo Synthesis, Witness Patrols, and 9,500-Neuron Cap Protection.</div>
         <div id="benchmark-wrap" style="overflow-x:auto;">Running head-to-head selector benchmark...</div>
       </div>
@@ -778,7 +806,7 @@ const freerouter = createOpenAICompatible({
         <div class="glass-panel card">
           <h2>
             <span>Role, Task &amp; <button type="button" class="jargon-term" onclick="showJargon('Critical τ=0', this)">Quality Gate</button> Recommender</span>
-            <span class="badge info">CC-TS + provider-forge</span>
+            <span class="badge info">provider-forge</span>
           </h2>
           <div class="controls">
             <select class="inp" id="rec-role" onchange="loadRecommendation()">
@@ -883,9 +911,24 @@ let latestData = null;
         tip: "Gas City Tip: gc-free-router enforces a local 9,500-Neuron safety watermark (95%) and seamlessly fails over to Groq or OVHcloud before any charge can occur."
       },
       "Critical τ=0": {
-        title: "Critical (τ = 0) Quality-Loss Tolerance Gate",
-        body: "Inspired by CC-TS model-advisor: tau (τ) measures how much reasoning quality loss you tolerate to save money. At Critical (τ = 0), downgrading to small/flash models (8B–32B) is strictly forbidden.",
-        tip: "Gas City Tip: Pass header 'x-gc-tolerance: critical' or virtual model 'gc-critical' for ADRs, threat models, and security reviews. If no frontier/≥70B model is ready, the router returns HTTP 503 instead of silently downgrading."
+        title: "Critical (τ=0) — Top-tier only",
+        body: "Only top-tier models may answer. In practice, the model name must contain 70b/120b/405b/550b, R1, Kimi-K3, Opus, Sonnet, GPT-5, Gemini-2.5-Pro, DeepSeek-V4 (non-flash), DeepSeek-chat or Qwen3-coder, or be flagged top-tier in the catalog. If none is available, the request fails (HTTP 503) instead of silently using a smaller model. τ is only a label; the router never measures it.",
+        tip: "Gas City Tip: Pass header 'x-gc-tolerance: critical' or virtual model 'gc-critical' for ADRs, threat models, and security reviews."
+      },
+      "Strict": {
+        title: "Strict (τ<0.02) — Prefer bigger models",
+        body: "The router tries the bigger standard/frontier models first and moves small fast models to the end of the queue, but it will still use them if nothing else is free. The recommendation panel hides the fast models completely, so the router and the panel behave differently. τ is only a label; the router never measures it.",
+        tip: "Gas City Tip: Use for careful work where a slightly slower but stronger model is worth it."
+      },
+      "Moderate": {
+        title: "Moderate (τ<0.05, default) — No quality filter",
+        body: "No quality filter. The router tries providers in its fixed priority order and uses the first one that has a key, is free and is not rate-limited. All current traffic uses this. τ is only a label; the router never measures it.",
+        tip: "Gas City Tip: This is the default for most work."
+      },
+      "Lenient": {
+        title: "Lenient (τ<0.10) — Fast models OK",
+        body: "Routing is identical to Moderate. Only the recommendation panel scores fast, cheap models a little higher. τ is only a label; the router never measures it.",
+        tip: "Gas City Tip: Use for patrol/background work where cost matters more than quality."
       },
       "5h Window": {
         title: "5-Hour Rolling Subscription Quota Window",
@@ -918,30 +961,7 @@ let latestData = null;
       try {
         localStorage.setItem("gascity:theme", next);
       } catch (e) {}
-      async function calibrateTool(provider) {
-      const label = provider === "claude"
-        ? "Paste your Anthropic Claude usage block (Ultra / Fable % from claude.ai Settings -> Usage):"
-        : "Paste your OpenAI ChatGPT / Codex usage block (5-hour limit / Weekly limit %):";
-      const text = window.prompt(label, "");
-      if (!text || !text.trim()) return;
-      try {
-        const resp = await fetch("/v1/accounts/calibrate", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider, text }),
-        });
-        const data = await resp.json();
-        if (!resp.ok || !data.ok) {
-          window.alert("Calibration rejected: " + (data?.error?.message || resp.status));
-          return;
-        }
-        await refresh(true);
-      } catch (err) {
-        window.alert("Calibration failed: " + err.message);
-      }
-    }
-
-    syncThemeButtonLabel();
+      syncThemeButtonLabel();
     }
 
     function showJargon(termKey, triggerEl) {
@@ -968,6 +988,14 @@ let latestData = null;
       document.querySelectorAll(".jargon-chip, .jargon-term").forEach((el) => el.classList.remove("active"));
     }
 
+    document.addEventListener("click", (ev) => {
+      const link = ev.target && ev.target.closest ? ev.target.closest(".aud-project-link") : null;
+      if (!link) return;
+      ev.preventDefault();
+      const el = document.getElementById("aud-filter-project");
+      if (el) el.value = link.dataset.project || "";
+      loadAuditLog();
+    });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") closeJargon();
     });
@@ -986,16 +1014,14 @@ let latestData = null;
 
     function renderToleranceBadge(tol) {
       const t = String(tol || "moderate").toLowerCase();
-      if (t === "critical") {
-        return '<span class="badge critical" title="Zero quality-loss tolerance (no downgrade)">🔒 Critical τ=0</span>';
-      }
-      if (t === "strict") {
-        return '<span class="badge info" title="Strict quality gate (τ < 0.02)">Strict τ&lt;0.02</span>';
-      }
-      if (t === "lenient") {
-        return '<span class="badge slate" title="Lenient fast-patrol class (τ < 0.10)">Lenient τ&lt;0.10</span>';
-      }
-      return '<span class="badge slate" title="Default balanced gate (τ < 0.05)">Moderate τ&lt;0.05</span>';
+      const map = {
+        critical: { key: "Critical τ=0", cls: "badge critical", html: "🔒 Critical τ=0" },
+        strict: { key: "Strict", cls: "badge info", html: "Strict τ&lt;0.02" },
+        lenient: { key: "Lenient", cls: "badge slate", html: "Lenient τ&lt;0.10" },
+        moderate: { key: "Moderate", cls: "badge slate", html: "Moderate τ&lt;0.05" },
+      };
+      const m = map[t] || map.moderate;
+      return '<button type="button" class="' + m.cls + ' jargon-term" data-jargon="' + esc(m.key) + '" onclick="showJargon(this.dataset.jargon, this)">' + m.html + '</button>';
     }
 
     function fmtCountdownMs(targetMs, nowMs) {
@@ -1010,6 +1036,13 @@ let latestData = null;
       if (h > 0) return h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
       if (m > 0) return m + "m " + String(s).padStart(2, "0") + "s";
       return s + "s";
+    }
+
+    function fmtAge(ageSec) {
+      const s = Number(ageSec || 0);
+      if (s < 3600) return Math.max(1, Math.round(s / 60)) + "m";
+      if (s < 86400) return Math.round(s / 3600) + "h";
+      return Math.round(s / 86400) + "d";
     }
 
     function fmtLocalClock(targetMs) {
@@ -1070,6 +1103,11 @@ let latestData = null;
       }).join("");
     }
 
+    function usedFillPct(b) {
+      const u = b.usedPct != null ? b.usedPct : (b.remainingPct != null ? 100 - b.remainingPct : null);
+      return u == null ? null : Math.max(0, Math.min(100, u));
+    }
+
     function renderSubscriptions(accounts, paidBudget, nowMs) {
       if (!accounts) return;
       const subs = accounts.subscriptions || [];
@@ -1087,17 +1125,19 @@ let latestData = null;
           const gLabel = g.displayName || g.name;
           for (const b of g.buckets || []) {
             if (b.disabled) continue;
-            const pct = b.remainingPct != null ? b.remainingPct : 0;
+            const used = usedFillPct(b);
             const cd = fmtCountdownMs(b.resetAtMs, nowMs);
             const loc = fmtLocalClock(b.resetAtMs);
-            const lowClass = pct <= 15 ? "low" : "";
+            const lowClass = used != null && used >= 85 ? "low" : "";
+            const barPct = used == null ? 0 : used;
+            const badge = used == null ? "Unknown" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
             boxes.push(
               '<div class="sub-box">' +
                 '<div class="row-between">' +
                   '<strong>' + esc(gLabel) + ' • ' + esc(b.name.replace(" Limit Remaining", "")) + '</strong>' +
-                  '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left</span>' +
+                  '<span class="badge ' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
                 '</div>' +
-                '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
+                '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + barPct + '%"></div></div>' +
                 '<div class="reset-sub" style="margin-top:5px;">' +
                   (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : esc(b.description)) +
                 '</div>' +
@@ -1114,21 +1154,26 @@ let latestData = null;
 
       function renderBucketList(buckets) {
         return (buckets || []).map((bk) => {
-          const pct = bk.remainingPct != null ? bk.remainingPct : 0;
+          const used = usedFillPct(bk);
           const cd = fmtCountdownMs(bk.resetAtMs, nowMs);
           const loc = fmtLocalClock(bk.resetAtMs);
-          const lowClass = pct <= 15 ? "low" : "";
+          const lowClass = used != null && used >= 85 ? "low" : "";
+          const barPct = used == null ? 0 : used;
+          const isUnknown = used == null;
+          const badge = isUnknown ? "Unknown since reset — click Paste usage" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
+          const ageNote = bk.calibratedAtIso ? "Manual snapshot from " + esc(fmtLocalClock(bk.calibratedAtMs || Date.parse(bk.calibratedAtIso)) || bk.calibratedAtIso) + (bk.ageSec != null ? " (" + esc(fmtAge(bk.ageSec)) + " ago)" : "") : "";
           return (
             '<div class="sub-box">' +
               '<div class="row-between">' +
                 '<strong>' + esc(bk.name) + '</strong>' +
-                '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left (' + esc(bk.usedPct) + '% used)</span>' +
+                '<span class="badge ' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
               '</div>' +
-              '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
+              '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + barPct + '%"></div></div>' +
               '<div class="reset-sub" style="margin-top:5px;">' +
                 (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : '') +
                 (bk.dayOfCycle ? (cd ? ' • ' : '') + esc(bk.dayOfCycle) : '') +
                 (bk.note ? ' • ' + esc(bk.note) : '') +
+                (ageNote ? ' • <em>' + ageNote + '</em>' : '') +
               '</div>' +
             '</div>'
           );
@@ -1148,7 +1193,7 @@ let latestData = null;
         const b = claude.localBurn || {};
         const claudeBars = renderBucketList(claude.buckets);
         claudeBody.innerHTML =
-          (claudeBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Sync Claude Usage</strong> to paste your claude.ai Ultra &amp; Fable % bars.</div></div>') +
+          (claudeBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Paste Claude usage…</strong> to paste your claude.ai Ultra &amp; Fable % bars.</div></div>') +
           '<div class="reset-sub" style="margin-top:6px;">Anthropic Claude CLI only • <strong>5h:</strong> ' +
           fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' tok) • <strong>7d:</strong> ' +
           fmtNum(b.turns7d) + ' turns' +
@@ -1166,7 +1211,7 @@ let latestData = null;
         const cb = codex.localBurn || {};
         const codexBars = renderBucketList(codex.buckets);
         codexBody.innerHTML =
-          (codexBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Sync ChatGPT/Codex Usage</strong> to paste your 5-hour &amp; Weekly % bars.</div></div>') +
+          (codexBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Paste ChatGPT usage…</strong> to paste your 5-hour &amp; Weekly % bars.</div></div>') +
           '<div class="reset-sub" style="margin-top:6px;">Shared across ChatGPT &amp; Codex (OpenAI only) • <strong>5h:</strong> ' +
           fmtNum(cb.sessions5h) + ' sess • <strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sess' +
           (cb.sessionsSinceSync ? ' • <strong>Since sync:</strong> +' + fmtNum(cb.sessionsSinceSync) + ' sess' : '') +
@@ -1235,7 +1280,7 @@ let latestData = null;
           : '<span class="badge warn">OSS / FREE OK</span>';
         return '<div class="sub-box row-between">' +
           '<div><strong>' + esc(p.project) + '</strong> ' + modeBadge + ' ' + trainBadge + '</div>' +
-          '<button class="btn" onclick="deleteProjectPolicy(\\'' + esc(p.project) + '\\')">Remove</button>' +
+          '<button class="btn" type="button" data-project="' + esc(p.project) + '" onclick="deleteProjectPolicy(this.dataset.project)">Remove</button>' +
         '</div>';
       }).join("");
     }
@@ -1264,12 +1309,8 @@ let latestData = null;
 
     function copyStampCmd(btn) {
       const codeEl = document.getElementById("formula-stamp-cmd");
-      if (!codeEl || !navigator.clipboard) return;
-      navigator.clipboard.writeText(codeEl.textContent || "").then(() => {
-        const orig = btn.textContent;
-        btn.textContent = "Copied!";
-        setTimeout(() => { btn.textContent = orig; }, 1400);
-      }).catch(() => {});
+      if (!codeEl) return;
+      copyRawText(codeEl.textContent || "", btn);
     }
 
     async function loadRecommendation() {
@@ -1391,7 +1432,7 @@ let latestData = null;
                 ? '<span class="badge copper">' + p.trainedOnDataRequests + ' trained / ' + p.zeroTrainRequests + ' zero-train</span>'
                 : '<span class="badge">100% Zero-Train (' + p.zeroTrainRequests + ')</span>';
               return '<tr>' +
-                '<td><a href="#" onclick="document.getElementById(\\'aud-filter-project\\').value=\\'' + esc(p.project) + '\\';loadAuditLog();return false;"><strong>' + esc(p.project) + '</strong></a></td>' +
+                '<td><a href="#" class="aud-project-link" data-project="' + esc(p.project) + '"><strong>' + esc(p.project) + '</strong></a></td>' +
                 '<td>' + esc(p.jobsCount) + '</td>' +
                 '<td>' + esc(p.requests) + '</td>' +
                 '<td>' + fmtNum(p.tokensIn) + ' / ' + fmtNum(p.tokensOut) + '</td>' +
@@ -1515,7 +1556,33 @@ let latestData = null;
       renderSubscriptions(d.accounts, pb, nowMs);
       renderPolicies(d.projectPolicies);
 
-      const rows = d.providers.map((p) => {
+      function groupProviders(list) {
+        const byId = new Map();
+        for (const p of list) {
+          const st = p.usageState || (p.configured ? "idle" : "pending");
+          if (!byId.has(st)) byId.set(st, []);
+          byId.get(st).push(p);
+        }
+        const groups = {
+          active: (byId.get("active") || []).sort((a, b) => (b.requestsToday || 0) - (a.requestsToday || 0)),
+          idle: (byId.get("idle") || []).sort((a, b) => String(a.name).localeCompare(String(b.name))),
+          pending: (byId.get("pending") || []).sort((a, b) => String(a.name).localeCompare(String(b.name))),
+        };
+        return groups;
+      }
+
+      const providerGroups = groupProviders(d.providers);
+      const groupRows = [
+        { key: "active", label: "In use" },
+        { key: "idle", label: "Ready but not used" },
+        { key: "pending", label: "Pending – add a key" },
+      ];
+      let rows = "";
+      for (const grp of groupRows) {
+        const list = providerGroups[grp.key];
+        if (!list || list.length === 0) continue;
+        rows += '<tr class="provider-group-row"><td colspan="7">' + esc(grp.label) + '</td></tr>';
+        rows += list.map((p) => {
         let badge = '<span class="badge warn">MISSING KEY</span>';
         if (p.configured) {
           if (p.quotaExhaustedUntilReset) {
@@ -1532,7 +1599,7 @@ let latestData = null;
           : '<span class="badge">' + esc(p.trainsOnDataBadge || "NO (Zero-Train)") + '</span>';
         const hasCritModel = Array.isArray(p.models) && p.models.some((m) => m.criticalEligible);
         const critSeal = hasCritModel
-          ? ' <span class="badge critical" title="Has frontier / ≥70B model eligible for Critical τ=0 gate">τ=0 Ready</span>'
+          ? ' <button type="button" class="badge critical jargon-term" data-jargon="Critical τ=0" onclick="showJargon(this.dataset.jargon, this)">τ=0 Ready</button>'
           : '';
         const trainCell =
           trainBadge +
@@ -1541,6 +1608,9 @@ let latestData = null;
           '</div>';
 
         let modelCell = "";
+        if (!p.configured) {
+          modelCell += '<div class="reset-sub" style="margin-top:4px;">Run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect</div>';
+        }
         if (p.lastUsedModel) {
           modelCell +=
             '<div><span class="badge" style="margin-right:5px;">LIVE</span><code>' +
@@ -1584,13 +1654,53 @@ let latestData = null;
           "<td style=\\"font-family:var(--gc-font-mono);\\">" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
           "</tr>";
       }).join("");
+      }
       const pt1 = document.getElementById("providers-tbody"); if (pt1) pt1.innerHTML = rows;
+      const pgList = document.getElementById("provider-groups-list");
+      if (pgList) {
+        const renderGroup = (label, list, cls) => {
+          if (!list || list.length === 0) return "";
+          const items = list.map((p) => {
+            if (p.usageState === "pending" || !p.configured) {
+              const link = p.signupUrl ? ' <a href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Sign up</a>' : '';
+              return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">— run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect' + link + '</span></div>';
+            }
+            return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span></div>';
+          }).join("");
+          return '<div class="provider-group"><div class="provider-group-title ' + cls + '">' + esc(label) + '</div>' + items + '</div>';
+        };
+        pgList.innerHTML =
+          renderGroup("In use", providerGroups.active, "active") +
+          renderGroup("Ready but not used", providerGroups.idle, "idle") +
+          renderGroup("Pending – add a key", providerGroups.pending, "pending");
+      }
       const chipsEl = document.getElementById("ready-chips");
       if (chipsEl) {
-        chipsEl.innerHTML = d.providers.map((p) => {
-          const ok = p.configured && p.cooldownRemainingSec === 0 && !p.quotaExhaustedUntilReset;
-          return '<span class="ready-chip ' + (ok ? "" : "off") + '">' + esc(p.id) + (ok ? " • READY" : (p.configured ? " • WAIT" : " • NO KEY")) + "</span>";
-        }).join("");
+        const renderChip = (p) => {
+          const st = p.usageState || (p.configured ? "idle" : "pending");
+          if (st === "pending") {
+            return '<span class="ready-chip off">' + esc(p.id) + ' • NOT CONNECTED</span>';
+          }
+          if (p.quotaExhaustedUntilReset || p.cooldownRemainingSec > 0) {
+            const why = p.quotaExhaustedUntilReset ? "cap reached" : "cooldown";
+            return '<span class="ready-chip waiting">' + esc(p.id) + ' • WAITING (' + why + ')</span>';
+          }
+          if (st === "active") {
+            return '<span class="ready-chip">' + esc(p.id) + ' • ACTIVE</span>';
+          }
+          return '<span class="ready-chip idle">' + esc(p.id) + ' • READY</span>';
+        };
+        const chipGroups = [
+          { label: "In use", list: providerGroups.active },
+          { label: "Ready but not used", list: providerGroups.idle },
+          { label: "Pending – add a key", list: providerGroups.pending },
+        ];
+        chipsEl.innerHTML = chipGroups
+          .filter((g) => g.list.length > 0)
+          .map((g) =>
+            '<span class="ready-chip-group"><span class="ready-chip-group-label">' + esc(g.label) + '</span>' +
+            g.list.map(renderChip).join("") + '</span>'
+          ).join('<span class="ready-chip-sep"></span>');
       }
     }
 
@@ -1641,13 +1751,41 @@ let latestData = null;
     }
 
     function copyRawText(txt, btn) {
-      if (!navigator.clipboard) return;
-      navigator.clipboard.writeText(txt).then(() => {
+      const done = () => {
         if (!btn) return;
         const orig = btn.textContent;
         btn.textContent = "Copied!";
         setTimeout(() => { btn.textContent = orig; }, 1400);
-      }).catch(() => {});
+      };
+      const fail = () => {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.textContent = "Copy failed – text shown";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      };
+      const showPrompt = () => {
+        window.prompt("Copy this text:", txt);
+        fail();
+      };
+      const viaTextarea = () => {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        if (ok) done(); else showPrompt();
+      };
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(viaTextarea);
+      } else {
+        viaTextarea();
+      }
     }
 
     function copyTextEl(elId, btn) {
@@ -1675,7 +1813,7 @@ let latestData = null;
             '</div>' +
             '<div class="row-between" style="margin-top:8px;">' +
               '<code>model = "' + esc(p.recommendedVirtualModel) + '"</code>' +
-              '<button class="btn" type="button" onclick="copyRawText(' + JSON.stringify(p.applySnippet || "") + ', this)">Copy Config Snippet</button>' +
+              '<button class="btn" type="button" data-snippet="' + esc(p.applySnippet || "") + '" onclick="copyRawText(this.dataset.snippet, this)">Copy Config Snippet</button>' +
             '</div>' +
           '</div>';
         }).join("");
@@ -1736,7 +1874,7 @@ let latestData = null;
           '<div class="row-between"><strong><code>' + esc(m.providerId + "/" + m.id) + '</code></strong>' +
             '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
               perf +
-              (m.criticalEligible ? '<span class="badge critical">τ=0 Frontier</span>' : '') +
+              (m.criticalEligible ? '<button type="button" class="badge critical jargon-term" data-jargon="Critical τ=0" onclick="showJargon(this.dataset.jargon, this)">τ=0 Frontier</button>' : '') +
               '<span class="badge ' + (m.trainsOnData ? "copper" : "") + '">' + esc(m.privacyBadge) + '</span>' +
             '</div>' +
           '</div>' +
@@ -1829,8 +1967,8 @@ let latestData = null;
 
     async function calibrateTool(provider) {
       const label = provider === "claude"
-        ? "Paste your Anthropic Claude usage block (Ultra / Fable % from claude.ai Settings -> Usage):"
-        : "Paste your OpenAI ChatGPT / Codex usage block (5-hour limit / Weekly limit %):";
+        ? "Paste your Anthropic Claude usage block — copy it from claude.ai -> Settings -> Usage (or '/usage'):"
+        : "Paste your OpenAI ChatGPT / Codex usage block — copy it from chatgpt.com -> Settings -> Usage (or Codex /status):";
       const text = window.prompt(label, "");
       if (!text || !text.trim()) return;
       try {
