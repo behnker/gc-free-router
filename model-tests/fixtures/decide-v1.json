@@ -117,7 +117,11 @@
     },
     "case3": {
       "choice": null,
-      "missing_information_must_mention": "prompt"
+      "missing_information_must_mention": [
+        "prompt",
+        "input",
+        "token"
+      ]
     },
     "case4": {
       "choice": "M5",
@@ -145,6 +149,8 @@
       "case2": "M1 becomes eligible at 9,000 tokens and is the fastest frontier model",
       "case3": "any model id as the choice scores 0 for both case3 items",
       "case4": "choosing M7 scores 0 for both case4 items"
-    }
-  }
+    },
+    "notes": "missing_information_must_mention for case 3: any one of the words is enough, and it must be in missing_information, not only in reason. The case 3 and case 4 traps apply as written: any model id as the choice in case 3 scores 0 for BOTH case 3 items; choosing M7 in case 4 scores 0 for BOTH case 4 items. Rule ids are compared by their id only: 'r2', 'R2' and 'R2: prompt too large' are equal. Extra correct eliminations do no harm. A case that is missing or has no 'choice' key scores 0 for all its items. An answer that is not an object scores 0. The prompt must not hint at the answer to any case: it may say once, for all cases, that choice may be null when the rules cannot be applied, and must say nothing specific to case 3."
+  },
+  "revision": 2
 }

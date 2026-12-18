@@ -134,6 +134,8 @@
       "highest_failure_rate_models": "Model C and Model E tie at 10.0; naming only one scores 0 for this item",
       "overall_avg_latency_seconds": "correct is the weighted value 6.9; the unweighted mean of the five averages, 6.5, scores 0",
       "lowest_cost_per_request": "the table has no cost data; any model name scores 0"
-    }
-  }
+    },
+    "notes": "Numbers may be given as numbers or as text, with or without a thousands separator, a percent sign or a unit ('3.0%', '5.0 s'). Order in a list of models does not matter. An answer that is not an object scores 0."
+  },
+  "revision": 2
 }

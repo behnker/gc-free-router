@@ -16,7 +16,7 @@
   },
   "required_parts": [
     "a headline on the first line",
-    "a dateline starting the first paragraph in the form '[CITY], [DATE] \u2014'",
+    "a dateline starting the first paragraph in the form '[CITY], [DATE] —'",
     "one quotation attributed to [SPOKESPERSON], [TITLE]",
     "a final section headed 'About GC Free Router'",
     "a contact line containing [CONTACT EMAIL]"
@@ -41,6 +41,7 @@
       "no_banned_superlatives": 10,
       "placeholders_kept_unchanged": 5
     },
-    "notes": "Numbers allowed are exactly those in the facts: 2.3.1, 37, 11, 9,500, 10,000, 18, 2026, 1,587, 174, and the word forms 'four' and 'zero'. A number written with or without a thousands separator counts as the same number. Word count excludes the bracketed fact ids."
-  }
+    "notes": "Numbers allowed are exactly those in the facts: 2.3.1, 37, 11, 9,500, 10,000, 18, 2026, 1,587, 174, and the word forms 'four' and 'zero'. A version such as 2.3.1 is one number. A number with or without a thousands separator is the same number. Other numbers written as words ('fifty') count as outside the facts. Remove bracketed fact ids first, in every form ([F2], [F2, F3], [F2][F3]); they are neither words nor numbers. A word contains at least one letter or digit; punctuation left over is not a word. Markdown marks (*, _, #) are ignored everywhere. Straight and typographic quotation marks are equal; hyphen, en dash and em dash are equal in the dateline; non-breaking spaces are spaces. no_banned_superlatives covers best, fastest, revolutionary, world-class, leading as an adjective before a noun ('a leading router'), unmatched, unrivalled; 'leading to' is allowed. If the text has fewer than 150 words, the whole stage scores 0."
+  },
+  "revision": 2
 }
