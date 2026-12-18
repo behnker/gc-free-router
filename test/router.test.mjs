@@ -2653,10 +2653,14 @@ const until = async (cond) => {
   assert.ok(cond(), "condition not reached in time");
 };
 
-// behave(provider, model, body) may return { status, headers, usage, text, cut, hold }; default is a 200.
-async function spreadRig(t, { keys = [], ovh = true, behave = () => ({}), env = {} } = {}) {
+// behave(provider, model, body) may return { status, headers, usage, text, cut, hold }, or for an answer that
+// breaks off { cutAt: "headers" | "middle" }, { stall } (headers, then nothing), { silent } (nothing at all).
+async function spreadRig(
+  t,
+  { keys = [], ovh = true, behave = () => ({}), env = {}, streamIdleMs, localRing = false } = {}
+) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-rig-"));
-  const rig = { hits: [], behave };
+  const rig = { hits: [], behave, upstreamClosed: 0, received: "" };
   const mock = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -2664,6 +2668,15 @@ async function spreadRig(t, { keys = [], ovh = true, behave = () => ({}), env = 
     const provider = req.url.split("/")[1];
     rig.hits.push(`${provider}/${body.model}`);
     const r = rig.behave(provider, body.model, body) || {};
+    if (r.silent || r.stall || r.cutAt) {
+      res.once("close", () => (rig.upstreamClosed += r.cutAt ? 0 : 1));
+      if (r.silent) return;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.flushHeaders();
+      if (r.cutAt === "middle") res.write('data: {"choices":[{"delta":{"content":"tok"}}]}\n\n');
+      if (r.cutAt) setTimeout(() => res.destroy(), 20);
+      return;
+    }
     if (body.stream && !r.status) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write('data: {"choices":[{"delta":{"content":"tok"}}]}\n\n');
@@ -2698,6 +2711,14 @@ async function spreadRig(t, { keys = [], ovh = true, behave = () => ({}), env = 
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
     envOverrides: { ...envOverrides, ...env },
+    ...(streamIdleMs ? { streamIdleMs } : {}),
+    ...(localRing
+      ? {
+          localAiSupervisor: {
+            getStatus: () => ({ mode: "external", contextLimit: 8192, endpoint: `http://127.0.0.1:${mockPort}/local` }),
+          },
+        }
+      : {}),
   });
   const port = await startServer(router.server);
   t.after(async () => {
@@ -2719,18 +2740,24 @@ async function spreadRig(t, { keys = [], ovh = true, behave = () => ({}), env = 
         .trim()
         .split("\n")
         .map((l) => JSON.parse(l)),
-    ask: async (model, { agent = "a", tokens = 5, headers = {}, stream = false } = {}) => {
+    ask: async (model, { agent = "a", tokens = 5, headers = {}, stream = false, extra = [], signal } = {}) => {
       const resp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
         method: "POST",
+        signal,
         headers: { "content-type": "application/json", "x-gc-agent": agent, ...headers },
         body: JSON.stringify({
           model,
           stream,
           max_tokens: 700,
-          messages: [{ role: "user", content: "x".repeat(tokens * 4) }],
+          messages: [{ role: "user", content: "x".repeat(tokens * 4) }, ...extra],
         }),
       });
-      const text = await resp.text();
+      let text = "";
+      const decoder = new TextDecoder();
+      for await (const chunk of resp.body) {
+        text += decoder.decode(chunk, { stream: true });
+        rig.received = text;
+      }
       return {
         status: resp.status,
         served: `${resp.headers.get("x-gc-provider")}/${resp.headers.get("x-gc-model")}`,
@@ -2942,7 +2969,7 @@ test("66. Training providers are never spread to, and never see private work eve
   assert.match((await rig.ask("gc-free-coding", { agent: "open" })).served, /^google\//, "open work may still fall back");
 });
 
-test("67. Fallback order: chosen, ready no-train, no-train short of headroom, training; nobody is lost", async (t) => {
+test("67. Fallback order: chosen, ready, short of headroom, over the context limit, training; nobody is lost", async (t) => {
   for (const [model, ring] of [["gc-free-coding", "coding"], ["gc-free-patrol", "patrol"]]) {
     const rig = await spreadRig(t, {
       keys: ["cloudflare", "google", "nvidia", "openrouter"],
@@ -2953,10 +2980,11 @@ test("67. Fallback order: chosen, ready no-train, no-train short of headroom, tr
     const expected = [...new Set(RING_PRIORITIES[ring].map(([p, m]) => `${p}/${m}`))].filter((c) => {
       const [p, ...rest] = c.split("/");
       const m = PROVIDERS[p].models.find((x) => x.id === rest.join("/"));
-      if (![...Object.keys(PROVIDER_KEYS), "ovhcloud"].includes(p) || p === "groq" || m.contextWindow < 33800) return false;
+      if (![...Object.keys(PROVIDER_KEYS), "ovhcloud"].includes(p) || p === "groq") return false;
       return p !== "cloudflare" || estimateCloudflareNeurons(m, 33010, 700) <= 1200;
     });
-    const group = (c) => (TRAINERS.test(c) ? 2 : c.startsWith("cloudflare/") ? 1 : 0);
+    const tooLong = (c) => /qwen2\.5-coder|fp8-fast/.test(c); // 32k and 24k windows
+    const group = (c) => (TRAINERS.test(c) ? 3 : tooLong(c) ? 2 : c.startsWith("cloudflare/") ? 1 : 0);
     const [chosen, ...rest] = rig.hits;
     assert.equal(group(chosen), 0);
     assert.deepEqual(
@@ -3155,6 +3183,255 @@ test("79. Recommender: DeepSeek V4.1 Flash on Cloudflare has no scores and says 
   assert.match(rec.rationale, /not measured/);
   const ranked = recommendModels({ role: "witness" }).rankings.freeTop5;
   assert.ok(!ranked.some((c) => c.id === CF_DEEPSEEK), "an unmeasured model never outranks a measured one");
+});
+
+// ---- Broken answers: the router process must survive each of these ----
+
+const askBroken = (rig, model, opts) =>
+  rig.ask(model, { stream: true, ...opts }).then(
+    () => assert.fail("a broken answer must not look complete"),
+    (err) => err
+  );
+// Everything is given back, and the same process still answers.
+async function assertStillServing(rig, model) {
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.equal(rig.ledger.reservedNeurons, 0);
+  rig.behave = () => ({});
+  rig.clearCooldowns();
+  assert.equal((await rig.ask(model, { stream: true })).status, 200);
+  assert.equal((await rig.ask(model)).status, 200);
+}
+
+for (const [n, cutAt, agent] of [[80, "headers", "cut-early"], [81, "middle", "cut-midway"]]) {
+  test(`${n}. A streamed answer cut ${cutAt === "headers" ? "right after the headers" : "midway"} closes that client only and counts as a provider failure`, async (t) => {
+    for (const model of [CF_DEEPSEEK, "gc-free-private"]) {
+      const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false, behave: () => ({ cutAt }) });
+      await askBroken(rig, model, { agent });
+      assert.ok(!rig.received.includes("[DONE]"));
+      await until(() => rig.ledger.inflight.size === 0);
+      assert.equal(rig.hits.length, 1, "a begun answer is not continued by another provider");
+      const entry = rig.audit().at(-1);
+      assert.deepEqual(
+        [entry.status, entry.errorCode, entry.providerId, entry.selection.chosen],
+        ["error", "UPSTREAM_STREAM_CUT", "cloudflare", rig.hits[0]]
+      );
+      assert.match(entry.rationale, /broke off.*stream-cut/);
+      assert.equal(rig.ledger.state.providers.cloudflare.errorsToday, 1);
+      assert.equal(rig.ledger.state.providers.cloudflare.requestsToday, 0);
+      assert.ok(rig.ledger.getCooldownRemainingSec("cloudflare", entry.modelId) > 0);
+      assert.ok(rig.ledger.state.cloudflareNeuronsUsed > 0, "what Cloudflare has already used is booked");
+      assert.equal(rig.spreadState.pins.size, 0);
+      await assertStillServing(rig, model);
+    }
+  });
+}
+
+test("82. A stream that stalls after the headers is ended and counts as a provider failure", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], behave: () => ({ stall: true }), streamIdleMs: 100 });
+  await askBroken(rig, NV_ULTRA);
+  await until(() => rig.upstreamClosed === 1);
+  await until(() => rig.ledger.inflight.size === 0);
+  const entry = rig.audit().at(-1);
+  assert.deepEqual([entry.status, entry.errorCode, entry.providerId], ["error", "UPSTREAM_STREAM_STALLED", "nvidia"]);
+  assert.equal(rig.ledger.state.providers.nvidia.errorsToday, 1);
+  await assertStillServing(rig, NV_ULTRA);
+});
+
+test("83. A client that disconnects aborts the upstream request and is no provider failure", async (t) => {
+  // while streaming, while a JSON body is on its way, and before the provider has answered at all
+  for (const [stream, behaviour] of [[true, { stall: true }], [false, { stall: true }], [true, { silent: true }], [false, { silent: true }]]) {
+    const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], behave: () => behaviour });
+    const client = new AbortController();
+    const pending = rig.ask("gc-free-private", { stream, signal: client.signal }).catch((e) => e);
+    await until(() => rig.hits.length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    client.abort();
+    await pending;
+    await until(() => rig.upstreamClosed === 1);
+    await until(() => rig.ledger.inflight.size === 0);
+    assert.equal(rig.hits.length, 1, "nobody else is asked for a client that has left");
+    const entry = rig.audit().at(-1);
+    assert.deepEqual([entry.status, entry.errorCode, entry.providerId], ["cancelled", "CLIENT_DISCONNECTED", "nvidia"]);
+    assert.equal(rig.ledger.state.providers.nvidia.errorsToday, 0);
+    assert.deepEqual(rig.ledger.state.modelCooldowns, {});
+    assert.equal(rig.spreadState.pins.size, 0);
+    await assertStillServing(rig, "gc-free-private");
+  }
+});
+
+test("84. A broken paid answer still counts against the daily paid cap", async (t) => {
+  const rig = await spreadRig(t, {
+    keys: ["openrouter"],
+    env: { GC_PAID_DAILY_CAP_USD: "5.00" },
+    behave: () => ({ cutAt: "middle" }),
+  });
+  await askBroken(rig, "gc-paid-budget", { tokens: 33000 });
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.ok(rig.ledger.state.paidCostUsdToday >= 0.0089); // 33k x $0.27 per 1M
+  assert.equal(rig.audit().at(-1).costUsd, rig.ledger.state.paidCostUsdToday);
+});
+
+test("85. The local AI ring survives a cut answer and a client that disconnects", async (t) => {
+  const rig = await spreadRig(t, { localRing: true });
+  for (const cutAt of ["headers", "middle"]) {
+    rig.behave = () => ({ cutAt });
+    await askBroken(rig, "gc-local");
+    assert.ok(!rig.received.includes("[DONE]"));
+  }
+  rig.behave = () => ({ stall: true });
+  const client = new AbortController();
+  const pending = rig.ask("gc-local", { stream: true, signal: client.signal }).catch((e) => e);
+  await until(() => rig.hits.length === 3);
+  await new Promise((r) => setTimeout(r, 30));
+  client.abort();
+  await pending;
+  await until(() => rig.upstreamClosed === 1);
+  rig.behave = () => ({});
+  assert.equal((await rig.ask("gc-local", { stream: true })).status, 200);
+});
+
+// ---- Requests above the catalogue context limit, and orders when the floor is not met ----
+
+test("86. A request above every catalogue limit is served by a no-train model, never refused here or sent to training", async (t) => {
+  const tools = [
+    { role: "assistant", content: "", tool_calls: [{ id: "1", type: "function", function: { name: "f", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "1", content: "r" },
+  ];
+  const rig = await spreadRig(t, { keys: ["cloudflare", "google", "nvidia", "openrouter"] });
+  for (const model of ["gc-free-private", "gc-free-private-patrol", "gc-free-dgk", "gc-free-coding", "gc-free-patrol"]) {
+    for (const tokens of [130000, 300000]) {
+      for (const extra of [[], tools]) {
+        assert.equal((await rig.ask(model, { tokens, extra, agent: `${model}${tokens}${extra.length}` })).status, 200);
+      }
+    }
+  }
+  assert.equal(rig.hits.length, 20);
+  assert.deepEqual(rig.hits.filter((h) => TRAINERS.test(h)), []);
+});
+
+test("87. A rejection as too long moves on to the next model without cooldown or failure, training last", async (t) => {
+  const rig = await spreadRig(t, {
+    keys: ["google", "nvidia"],
+    behave: (p) => (p === "google" ? {} : { status: 400 }),
+  });
+  for (const [model, status] of [["gc-free-private-patrol", 503], ["gc-free-patrol", 200]]) {
+    rig.hits.length = 0;
+    assert.equal((await rig.ask(model, { tokens: 130000 })).status, status);
+    const noTrain = [...new Set(RING_PRIORITIES.patrol.filter(([p]) => p === "nvidia" || p === "ovhcloud").map((c) => c.join("/")))];
+    assert.deepEqual(rig.hits, status === 200 ? [...noTrain, "google/gemini-3.1-flash-lite"] : noTrain, "each once, in ring order");
+    assert.deepEqual(rig.ledger.state.modelCooldowns, {});
+    assert.equal(rig.ledger.state.providers.nvidia.errorsToday, 0);
+  }
+  // A rejected request that did fit is treated as on main: 45 seconds of cooldown.
+  await rig.ask("gc-free-private-patrol");
+  assert.ok(rig.ledger.state.providers.nvidia.errorsToday > 0);
+});
+
+test("88. Models over their limit come after those that fit, and expected output counts towards the size", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "google"], ovh: false, behave: () => ({ status: 500 }) });
+  // 32,500 in + 700 out: too much for the 32k and 24k models, although the 32k one is first in the ring.
+  await rig.ask("gc-free-coding", { tokens: 32500 });
+  assert.deepEqual(rig.hits.map((h) => h.split("/").at(-1)), [
+    "deepseek-v4.1-flash-1214",
+    "glm-5.3",
+    "qwen2.5-coder-32b-instruct",
+    "llama-3.3-70b-instruct-fp8-fast",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+  ]);
+});
+
+test("89. Without a model at the floor: ready no-train, then short of headroom, then training; not the ring's first entry", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "google", "groq"], ovh: false, behave: () => ({ status: 500 }) });
+  for (const m of ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]) rig.ledger.markCooldown("groq", m, 600, "test");
+  for (const m of PROVIDERS.cloudflare.models) {
+    if (!m.id.includes("deepseek")) rig.ledger.markCooldown("cloudflare", m.id, 600, "test");
+  }
+  rig.ledger.state.cloudflareNeuronsUsed = 9200; // 10k tokens cost 273: once fits, twice does not
+  await rig.ask("gc-free-coding", { tokens: 10000 });
+  assert.deepEqual(rig.hits, [
+    "groq/openai/gpt-oss-20b",
+    CF_DEEPSEEK,
+    "google/gemini-3.5-flash",
+    "google/gemini-3.1-flash-lite",
+  ]);
+});
+
+test("90. A pin does not hold an agent on a model below the floor", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false });
+  await rig.ask("gc-free-private", { agent: "low" });
+  const [key] = rig.spreadState.pins.keys();
+  const now = Date.now();
+  rig.spreadState.pins.set(key, {
+    providerId: "nvidia",
+    modelId: "nvidia/nemotron-3.5-lightning-30b-a3b",
+    firstMs: now,
+    lastMs: now,
+  });
+  const r = await rig.ask("gc-free-private", { agent: "low" });
+  assert.equal(r.served, "nvidia/thinkingmachines/inkling-2-mini");
+  assert.notEqual(r.selection, "sticky");
+});
+
+test("91. Strict raises the patrol floor only while a model above fast is ready, not merely eligible", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "nvidia"], ovh: false });
+  for (const m of PROVIDERS.nvidia.models) {
+    if (m.tierClass !== "fast") rig.ledger.markCooldown("nvidia", m.id, 600, "test");
+  }
+  const headers = { "x-gc-tolerance": "strict" };
+  // Cloudflare's frontier model is eligible but short of headroom, then not eligible at all.
+  for (const used of [9200, 9499]) {
+    rig.ledger.state.cloudflareNeuronsUsed = used;
+    rig.hits.length = 0;
+    for (let i = 0; i < 6; i += 1) await rig.ask("gc-free-patrol", { agent: `${used}-${i}`, tokens: 10000, headers });
+    assert.deepEqual(Object.keys(countBy(rig.hits.map((h) => h.split("/")[0]))).sort(), ["groq", "nvidia"], "fast work is spread");
+    assert.equal(rig.audit().at(-1).selection.floorTier, "fast");
+  }
+});
+
+test("92. Skipped candidates are checked again even when nothing was eligible", async (t) => {
+  const rig = await spreadRig(t, { keys: ["google", "nvidia"], ovh: false });
+  // Every cooldown of Google and NVIDIA runs out between the pre-check and the attempt.
+  const cooling = RING_PRIORITIES.coding.filter(([p]) => ["google", "nvidia", "ovhcloud"].includes(p)).length;
+  let checks = 0;
+  rig.ledger.getCooldownRemainingSec = (id) => ((checks += 1) <= cooling || id === "ovhcloud" ? 1 : 0);
+  const r = await rig.ask("gc-free-coding");
+  assert.deepEqual([r.status, r.served], [200, "nvidia/thinkingmachines/inkling-2-mini"], "no-train first");
+});
+
+test("93. A training provider whose cooldown ends during the failover still takes open work, never private work", async (t) => {
+  for (const [model, status] of [["gc-free-coding", 200], ["gc-free-private", 503]]) {
+    const rig = await spreadRig(t, { keys: ["google", "nvidia"], ovh: false });
+    for (const m of PROVIDERS.google.models) rig.ledger.markCooldown("google", m.id, 600, "test");
+    rig.behave = (provider) => {
+      if (provider === "google") return {};
+      for (const m of PROVIDERS.google.models) delete rig.ledger.state.modelCooldowns[`google/${m.id}`];
+      return { status: 500 };
+    };
+    assert.equal((await rig.ask(model)).status, status);
+    assert.equal(rig.hits.filter((h) => h.startsWith("google/")).length, status === 200 ? 1 : 0);
+  }
+});
+
+test("94. Zero requests remaining blocks a provider only until its reset time", async (t) => {
+  const rig = await spreadRig(t, { keys: ["groq"], ovh: true });
+  const groq = rig.ledger.state.providers.groq;
+  for (const [resetInMs, served] of [[60000, "ovhcloud"], [-1000, "groq"]]) {
+    rig.spreadState.pins.clear();
+    rig.spreadState.recent.clear();
+    groq.remainingRequestsHeader = "0";
+    groq.resetRequestsAtMs = Date.now() + resetInMs;
+    assert.equal((await rig.ask("gc-free-private")).served.split("/")[0], served);
+  }
+});
+
+test("95. The dashboard shows an unmeasured model as not measured", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const [, expr] = html.match(/badge info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
+  const show = new Function("f", "esc", `return ${expr}`);
+  assert.equal(show({ suitabilityScore: null }, String), "not measured");
+  assert.equal(show({ suitabilityScore: 81.5 }, String), "81.5/100");
 });
 
 test("99. No test tried to reach anything but 127.0.0.1", () => {
