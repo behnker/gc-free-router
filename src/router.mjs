@@ -524,7 +524,14 @@ export async function handleChatCompletions({
     candidateList = [...strong, ...fast];
   }
 
-  // --- Spread pre-pass (before the failover loop) ---
+  // Spreading applies to the free virtual rings only: never to an exact model, never to the paid ring.
+  // When it does not apply (or GC_ROUTER_SPREAD=0) the loop below walks the ring top-down.
+  const spreadAllowed =
+    Boolean(spreadState) &&
+    isSpreadEnabled(env) &&
+    resolved.isVirtual &&
+    !resolved.allowPaid;
+
   const hasMultiTurnToolHistory =
     Array.isArray(body.messages) &&
     body.messages.some(
@@ -534,7 +541,9 @@ export async function handleChatCompletions({
         (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
     );
 
+  // Returns null when the candidate may be tried now, otherwise the reason it is skipped.
   const precheckCandidate = ({ provider, model, isPaid }) => {
+    // Enforce Critical (τ=0) no-downgrade quality gate before any lightweight network call
     if (
       effectiveTolerance === "critical" &&
       !inferCriticalEligibility(model.id, model.criticalEligible)
@@ -556,9 +565,12 @@ export async function handleChatCompletions({
     if (cdSec > 0) {
       return `skipped(cooldown-${cdSec}s)`;
     }
+    // Google AI Studio thinking models require proprietary thought_signature echoed back on Turn 2+ tool_calls,
+    // which generic OpenAI-compatible clients (Kilo/Aider/Continue) do not store; skip Google on multi-turn tool histories.
     if (resolved.isVirtual && provider.id === "google" && hasMultiTurnToolHistory) {
       return "skipped(openai-tool-thought-signature-incompat)";
     }
+    // Groq Free Developer Tier enforces a 12k TPM window per model; route 11k+ token prompts straight to 128k+ providers.
     if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
       return `skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`;
     }
@@ -569,36 +581,34 @@ export async function handleChatCompletions({
         return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
       }
     }
-    if (resolved.isVirtual && estInTokens + estOutTokens > (model.contextWindow || 128000)) {
+    if (spreadAllowed && estInTokens + estOutTokens > (model.contextWindow || 128000)) {
       return `skipped(context-${estInTokens}tok>${model.contextWindow || 128000})`;
     }
     return null;
   };
 
-  const failoverTrailPre = [];
-  const eligible = [];
-  for (const c of candidateList) {
-    const skip = precheckCandidate(c);
-    if (skip) {
-      if (skip.includes("ineligible-critical-tau0")) {
-        ineligibleCriticalSkips += 1;
-      }
-      failoverTrailPre.push(`${c.provider.id}/${c.model.id}:${skip}`);
-    } else {
-      eligible.push(c);
-    }
-  }
-  failoverTrail.push(...failoverTrailPre);
+  // Each candidate's skip is written down once, even though the loop checks it a second time.
+  const notedSkips = new Set();
+  const noteSkip = (c, skip) => {
+    if (notedSkips.has(c)) return;
+    notedSkips.add(c);
+    if (skip === "skipped(ineligible-critical-tau0)") ineligibleCriticalSkips += 1;
+    failoverTrail.push(`${c.provider.id}/${c.model.id}:${skip}`);
+  };
 
-  const spreadAllowed =
-    isSpreadEnabled(env) && resolved.isVirtual && !resolved.allowPaid;
   let selection = {
     mode: "waterfall",
-    baseline: eligible[0] ? `${eligible[0].provider.id}/${eligible[0].model.id}` : null,
-    chosen: eligible[0] ? `${eligible[0].provider.id}/${eligible[0].model.id}` : null,
-    floorTier: eligible[0] ? (eligible[0].model.tierClass || "standard") : null,
+    baseline: null, // filled in with the first candidate that passes the checks
+    chosen: null,
+    floorTier: null,
     peers: [],
-    reason: "spreading disabled or not applicable",
+    reason: spreadAllowed
+      ? "fewer than two eligible candidates"
+      : !resolved.isVirtual
+        ? "exact model requested"
+        : resolved.allowPaid
+          ? "paid ring is never spread"
+          : "spreading is switched off",
   };
 
   const spreadKey = [
@@ -609,7 +619,20 @@ export async function handleChatCompletions({
     effectivePrivacy,
   ].join("|");
 
-  if (spreadAllowed && spreadState && eligible.length > 1) {
+  const eligible = [];
+  const skipped = [];
+  if (spreadAllowed) {
+    for (const c of candidateList) {
+      const skip = precheckCandidate(c);
+      if (skip) {
+        noteSkip(c, skip);
+        skipped.push(c);
+      } else {
+        eligible.push(c);
+      }
+    }
+  }
+  if (eligible.length > 1) {
     const nowMs = Date.now();
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
@@ -624,12 +647,9 @@ export async function handleChatCompletions({
       }
       return true;
     };
-    const inflightMap = {};
-    for (const [pid, count] of ledger.getInflight()) {
-      inflightMap[pid] = count;
-    }
     const spreadResult = orderForSpread({
       eligible,
+      skipped,
       allowTraining: false,
       sameTierOnly: false,
       state: spreadState,
@@ -637,11 +657,12 @@ export async function handleChatCompletions({
       nowMs,
       headroomOk,
       floorTier: RING_FLOOR_TIER[resolved.ring] || null,
-      inflight: inflightMap,
+      strict: effectiveTolerance === "strict",
+      inflight: Object.fromEntries(ledger.inflight),
     });
     candidateList = spreadResult.ordered;
     selection = spreadResult.selection;
-    for (const e of spreadResult.selection.excluded || []) {
+    for (const e of selection.excluded) {
       failoverTrail.push(`${e.composite}:${e.reason}`);
     }
   }
@@ -660,15 +681,19 @@ export async function handleChatCompletions({
     : null;
 
   try {
-  for (const { provider, model, isPaid } of candidateList) {
+  for (const candidate of candidateList) {
+    const { provider, model, isPaid } = candidate;
     const nowMs = Date.now();
-    const precheck = precheckCandidate({ provider, model, isPaid });
-    if (precheck) {
-      const entry = `${provider.id}/${model.id}:${precheck}`;
-      if (!failoverTrail.includes(entry)) {
-        failoverTrail.push(entry);
-      }
+    const skip = precheckCandidate(candidate);
+    if (skip) {
+      noteSkip(candidate, skip);
       continue;
+    }
+    const actualComposite = `${provider.id}/${model.id}`;
+    if (!selection.chosen) {
+      selection.baseline = actualComposite;
+      selection.chosen = actualComposite;
+      selection.floorTier = model.tierClass || "standard";
     }
     const cfg = isProviderConfigured(provider, env);
 
@@ -716,6 +741,8 @@ export async function handleChatCompletions({
       cfReservation = res.reserved;
     }
 
+    let answered = false; // upstream said 200
+    let bodyArrived = false; // ... and the whole body came through
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
       const modesToTry = tryGatewayFirst ? [true, false] : [false];
@@ -972,29 +999,21 @@ export async function handleChatCompletions({
           failoverTrail,
         });
 
-        // Spread bookkeeping on success
-        if (spreadState && spreadAllowed) {
-          spreadState.noteServed(provider.id, spreadKey, model.id, Date.now());
-        }
-        const actualComposite = `${provider.id}/${model.id}`;
-        const auditSelection =
-          spreadAllowed && selection
-            ? {
-                ...selection,
-                chosen: actualComposite,
-                failoverFrom: selection.chosen && selection.chosen !== actualComposite ? selection.chosen : null,
-              }
-            : null;
-        const spreadSuffix =
-          spreadAllowed && selection && selection.chosen
-            ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline}${
-                auditSelection.failoverFrom ? `; failover from ${auditSelection.failoverFrom}` : ""
-              })`
-            : "";
+        answered = true;
+        const auditSelection = {
+          ...selection,
+          chosen: actualComposite,
+          failoverFrom: selection.chosen !== actualComposite ? selection.chosen : null,
+        };
+        const spreadSuffix = spreadAllowed
+          ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline}${
+              auditSelection.failoverFrom ? `; failover from ${auditSelection.failoverFrom}` : ""
+            })`
+          : "";
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
           "x-gc-model": model.id,
-          "x-gc-selection": selection ? selection.mode : "waterfall",
+          "x-gc-selection": selection.mode,
           "x-gc-tier": isPaid ? "paid-api" : "free",
           "x-gc-tolerance": effectiveTolerance,
           "x-gc-rationale": sanitizeHeaderAscii(preliminaryRationale),
@@ -1025,6 +1044,7 @@ export async function handleChatCompletions({
             streamedBytes += chunk.length;
             res.write(chunk);
           }
+          bodyArrived = true;
           res.end();
 
           const approxOutTokens = Math.max(8, Math.ceil(streamedBytes / 16));
@@ -1035,10 +1055,6 @@ export async function handleChatCompletions({
           const streamCostUsd = isPaid
             ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
             : 0;
-          if (provider.id === "cloudflare" && cfReservation > 0) {
-            ledger.correctCloudflareNeurons(cfReservation, actualNeurons);
-            cfReservation = 0;
-          }
           const streamRationale = buildRoutingRationale({
             effectiveTolerance,
             toleranceProfile,
@@ -1087,6 +1103,7 @@ export async function handleChatCompletions({
 
         // Non-streaming JSON response
         const rawText = await upstreamResp.text();
+        bodyArrived = true;
         let tokensIn = estInTokens;
         let tokensOut = estOutTokens;
         let reportedCostUsd = null;
@@ -1108,14 +1125,6 @@ export async function handleChatCompletions({
             ? reportedCostUsd
             : estimatePaidCostUsd(model, tokensIn, tokensOut)
           : 0;
-        const actualNeurons =
-          provider.id === "cloudflare"
-            ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
-            : 0;
-        if (provider.id === "cloudflare" && cfReservation > 0) {
-          ledger.correctCloudflareNeurons(cfReservation, actualNeurons);
-          cfReservation = 0;
-        }
         const finalRationale = buildRoutingRationale({
           effectiveTolerance,
           toleranceProfile,
@@ -1132,6 +1141,10 @@ export async function handleChatCompletions({
         commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
+        const actualNeurons =
+          provider.id === "cloudflare"
+            ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
+            : 0;
         ledger.recordSuccess({
           providerId: provider.id,
           modelId: model.id,
@@ -1171,11 +1184,13 @@ export async function handleChatCompletions({
         return;
       }
     } finally {
-      if (cfReservation > 0) {
-        ledger.releaseCloudflareNeurons(cfReservation);
-        cfReservation = 0;
-      }
+      // Runs once per attempt, in the same tick as recordSuccess(), which books the real neurons.
+      ledger.releaseCloudflareNeurons(cfReservation);
       ledger.releaseInflight(provider.id);
+      // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
+      if (spreadAllowed && answered) {
+        spreadState.noteServed(provider.id, bodyArrived ? spreadKey : null, model.id);
+      }
     }
   }
 

@@ -108,6 +108,9 @@ export class QuotaLedger {
   constructor(ledgerFilePath = DEFAULT_LEDGER_FILE) {
     this.ledgerFilePath = ledgerFilePath;
     this.inflight = new Map();
+    // Neurons promised to Cloudflare requests still in flight. Memory only, like `inflight`:
+    // nothing is left over after a restart, and a UTC day change cannot release them from the wrong day.
+    this.reservedNeurons = 0;
     this.gatewayUnavailableUntilMs = 0;
     this.state = this._loadOrInit();
   }
@@ -228,10 +231,11 @@ export class QuotaLedger {
   canSpendCloudflareNeurons(estimatedNeurons, env = {}, nowMs = Date.now()) {
     this.ensureCurrentUtcDay(nowMs);
     const watermark = this.getNeuronWatermark(env);
-    const projected = this.state.cloudflareNeuronsUsed + estimatedNeurons;
+    const used = this.state.cloudflareNeuronsUsed + this.reservedNeurons;
+    const projected = used + estimatedNeurons;
     return {
       allowed: projected <= watermark,
-      used: Number(this.state.cloudflareNeuronsUsed.toFixed(2)),
+      used: Number(used.toFixed(2)),
       projected: Number(projected.toFixed(2)),
       watermark,
       dailyFreeLimit: CF_NEURON_DAILY_FREE_LIMIT,
@@ -274,39 +278,17 @@ export class QuotaLedger {
     return new Map(this.inflight);
   }
 
+  // Holds the estimate while a request is in flight. Release it exactly once when the request ends;
+  // recordSuccess() is the only place that books the real figure.
   reserveCloudflareNeurons(estimatedNeurons, env = {}, nowMs = Date.now()) {
-    this.ensureCurrentUtcDay(nowMs);
-    const est = Math.max(0, Number(estimatedNeurons) || 0);
-    const watermark = this.getNeuronWatermark(env);
-    const projected = this.state.cloudflareNeuronsUsed + est;
-    if (projected > watermark) {
-      return { allowed: false, used: this.state.cloudflareNeuronsUsed, projected, watermark, reserved: 0 };
-    }
-    this.state.cloudflareNeuronsUsed = Number(projected.toFixed(4));
-    this.save();
-    return { allowed: true, used: this.state.cloudflareNeuronsUsed - est, projected, watermark, reserved: est };
+    const budget = this.canSpendCloudflareNeurons(estimatedNeurons, env, nowMs);
+    if (!budget.allowed) return { ...budget, reserved: 0 };
+    this.reservedNeurons = Number((this.reservedNeurons + estimatedNeurons).toFixed(4));
+    return { ...budget, reserved: estimatedNeurons };
   }
 
-  correctCloudflareNeurons(reserved, actualNeurons, nowMs = Date.now()) {
-    this.ensureCurrentUtcDay(nowMs);
-    const res = Math.max(0, Number(reserved) || 0);
-    const actual = Math.max(0, Number(actualNeurons) || 0);
-    this.state.cloudflareNeuronsUsed = Number(
-      Math.max(0, this.state.cloudflareNeuronsUsed - res + actual).toFixed(4)
-    );
-    this.save();
-    return this.state.cloudflareNeuronsUsed;
-  }
-
-  releaseCloudflareNeurons(reserved, nowMs = Date.now()) {
-    this.ensureCurrentUtcDay(nowMs);
-    const res = Math.max(0, Number(reserved) || 0);
-    if (res <= 0) return this.state.cloudflareNeuronsUsed;
-    this.state.cloudflareNeuronsUsed = Number(
-      Math.max(0, this.state.cloudflareNeuronsUsed - res).toFixed(4)
-    );
-    this.save();
-    return this.state.cloudflareNeuronsUsed;
+  releaseCloudflareNeurons(reserved) {
+    this.reservedNeurons = Number(Math.max(0, this.reservedNeurons - reserved).toFixed(4));
   }
 
   acquireInflight(providerId, maxConcurrency = 4) {

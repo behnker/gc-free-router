@@ -707,15 +707,16 @@ export const PAID_OPENROUTER_MODELS = [
   },
 ];
 
-// Ordered waterfall sequences per capability ring
 // Floor tier per ring: the level each ring "had" before spreading was introduced.
 // Spreading never picks a provider below this floor, regardless of ring order.
+// Strict tolerance raises a "fast" floor to "standard" (see orderForSpread).
 export const RING_FLOOR_TIER = {
   coding: "standard",
   patrol: "fast",
   dgk: "frontier",
 };
 
+// Ordered waterfall sequences per capability ring
 export const RING_PRIORITIES = {
   coding: [
     ["google", "gemini-3.5-flash"],

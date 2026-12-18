@@ -60,8 +60,14 @@ export class SpreadState {
   }
 }
 
+// Picks who goes FIRST and orders everybody else behind it:
+//   chosen -> ready no-train -> no-train short of headroom -> no-train that failed a pre-check
+//   -> training providers (present only where the ring and the privacy filter already allowed them).
+// No candidate is ever removed. `skipped` holds the ones that failed a pre-check; the router checks
+// each candidate again when its turn comes, so one whose cooldown has ended by then still gets tried.
 export function orderForSpread({
   eligible,
+  skipped = [],
   allowTraining,
   sameTierOnly,
   state,
@@ -69,14 +75,28 @@ export function orderForSpread({
   nowMs = Date.now(),
   headroomOk,
   floorTier = null,
+  strict = false,
   inflight = {},
 }) {
   if (!eligible || eligible.length === 0) {
-    return { ordered: eligible || [], selection: { mode: "waterfall", baseline: null, chosen: null, floorTier: null, peers: [], reason: "no eligible candidates", excluded: [] } };
+    return { ordered: skipped, selection: { mode: "waterfall", baseline: null, chosen: null, floorTier: null, peers: [], reason: "no eligible candidates", excluded: [] } };
   }
   const baseline = eligible[0];
-  const floorRank = floorTier ? (TIER_RANK[floorTier] ?? 1) : (baseline ? (TIER_RANK[baseline.model.tierClass || "standard"] ?? 1) : 1);
-  const floorClass = floorTier || (baseline ? (baseline.model.tierClass || "standard") : "standard");
+  const compositeOf = (c) => `${c.provider.id}/${c.model.id}`;
+  const rankOf = (c) => TIER_RANK[c.model.tierClass || "standard"] ?? 1;
+  const isTraining = (c) => !allowTraining && Boolean(c.provider.trainsOnData);
+
+  const noTrain = eligible.filter((c) => !isTraining(c));
+  const ready = noTrain.filter((c) => !headroomOk || headroomOk(c));
+  const short = noTrain.filter((c) => !ready.includes(c));
+  const training = eligible.filter(isTraining);
+
+  let floorClass = floorTier || baseline.model.tierClass || "standard";
+  // Strict work never goes to a "fast" model while a ready no-train model above that level exists.
+  if (strict && floorClass === "fast" && ready.some((c) => rankOf(c) >= TIER_RANK.standard)) {
+    floorClass = "standard";
+  }
+  const floorRank = TIER_RANK[floorClass] ?? 1;
 
   // one model per provider in ring order
   const seenProviders = new Set();
@@ -84,78 +104,67 @@ export function orderForSpread({
   const excluded = [];
   for (const c of eligible) {
     if (seenProviders.has(c.provider.id)) continue;
-    const tier = TIER_RANK[c.model.tierClass || "standard"] ?? 1;
+    const tier = rankOf(c);
     const passesTier = sameTierOnly ? tier === floorRank : tier >= floorRank;
     if (!passesTier) {
-      excluded.push({ composite: `${c.provider.id}/${c.model.id}`, reason: `skipped(downtier-${c.model.tierClass || "standard"}-below-${floorClass})` });
+      excluded.push({ composite: compositeOf(c), reason: `skipped(downtier-${c.model.tierClass || "standard"}-below-${floorClass})` });
       continue;
     }
-    if (!allowTraining && c.provider.trainsOnData) {
-      excluded.push({ composite: `${c.provider.id}/${c.model.id}`, reason: "skipped(training-provider)" });
+    if (training.includes(c)) {
+      excluded.push({ composite: compositeOf(c), reason: "skipped(training-provider)" });
       continue;
     }
-    if (headroomOk && !headroomOk(c)) {
-      excluded.push({ composite: `${c.provider.id}/${c.model.id}`, reason: "skipped(headroom)" });
+    if (short.includes(c)) {
+      excluded.push({ composite: compositeOf(c), reason: "skipped(headroom)" });
       continue;
     }
     seenProviders.add(c.provider.id);
     peers.push(c);
   }
 
-  if (peers.length === 0) {
-    return {
-      ordered: eligible,
-      selection: { mode: "waterfall", baseline: `${baseline.provider.id}/${baseline.model.id}`, chosen: `${baseline.provider.id}/${baseline.model.id}`, floorTier: floorClass, peers: [], reason: "no peers qualify", excluded },
-    };
-  }
+  const scoreOf = (p) =>
+    state.score(p.provider.id, p.provider.spreadWeight ?? 1, nowMs, inflight[p.provider.id] || 0);
 
   let chosen = null;
   let mode = null;
   const pin = key ? state.getPin(key, nowMs) : null;
   if (pin) {
-    const pinnedPeer = peers.find((p) => p.provider.id === pin.providerId && p.model.id === pin.modelId);
-    if (pinnedPeer) {
-      chosen = pinnedPeer;
-      mode = "sticky";
-    }
+    chosen = peers.find((p) => p.provider.id === pin.providerId && p.model.id === pin.modelId) || null;
+    if (chosen) mode = "sticky";
   }
   if (!chosen) {
-    let bestScore = Infinity;
-    let bestIdx = -1;
-    for (let i = 0; i < peers.length; i += 1) {
-      const p = peers[i];
-      const weight = p.provider.spreadWeight ?? 1;
-      const s = state.score(p.provider.id, weight, nowMs, (inflight && inflight[p.provider.id]) || 0);
-      if (s < bestScore) {
-        bestScore = s;
-        bestIdx = i;
-      }
+    for (const p of peers) {
+      if (!chosen || scoreOf(p) < scoreOf(chosen)) chosen = p;
     }
-    chosen = peers[bestIdx];
+    // No peer at the floor: the first candidate in fallback order goes first.
+    if (!chosen) chosen = ready[0] || short[0] || training[0];
     mode = chosen === baseline ? "waterfall" : "spread";
   }
 
-  const chosenComposite = `${chosen.provider.id}/${chosen.model.id}`;
-  const baselineComposite = `${baseline.provider.id}/${baseline.model.id}`;
-  const ordered = [chosen, ...eligible.filter((c) => c !== chosen)];
-  const peerScores = peers.map((p) => ({
-    p: p.provider.id,
-    score: Number(state.score(p.provider.id, p.provider.spreadWeight ?? 1, nowMs, (inflight && inflight[p.provider.id]) || 0).toFixed(2)),
-  }));
+  const chosenComposite = compositeOf(chosen);
+  const rest = [
+    ...ready,
+    ...short,
+    ...skipped.filter((c) => !isTraining(c)),
+    ...training,
+    ...skipped.filter(isTraining),
+  ].filter((c) => c !== chosen);
   const reason = mode === "sticky"
     ? `sticky pin to ${chosenComposite}`
-    : mode === "spread"
-      ? `least used of ${peers.length} no-train peers >= ${floorClass}`
-      : `waterfall pick retained`;
+    : peers.length === 0
+      ? `no peers qualify`
+      : mode === "spread"
+        ? `least used of ${peers.length} no-train peers >= ${floorClass}`
+        : `waterfall pick retained`;
 
   return {
-    ordered,
+    ordered: [chosen, ...rest],
     selection: {
       mode,
-      baseline: baselineComposite,
+      baseline: compositeOf(baseline),
       chosen: chosenComposite,
       floorTier: floorClass,
-      peers: peerScores,
+      peers: peers.map((p) => ({ p: p.provider.id, score: Number(scoreOf(p).toFixed(2)) })),
       reason,
       excluded,
     },
