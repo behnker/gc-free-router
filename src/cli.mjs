@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
-import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
+import { AccountsTelemetryCache, formatSubscriptionBucket, saveSubscriptionCalibration } from "./accounts.mjs";
+import { VERSION } from "./version.mjs";
 import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
   PROVIDERS,
@@ -93,7 +94,7 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.3.1) ===");
+  console.log(`=== Gas City Model, Spend & Policy Cockpit (gc-free-router v${VERSION}) ===`);
   console.log(
     `Daemon:       ${
       daemon.running
@@ -132,23 +133,14 @@ async function runStatus() {
           const gPrefix = g.toolScope === "antigravity-internal-3p" ? "AGY-hosted-3P" : g.name.split(" ")[0];
           for (const b of g.buckets || []) {
             if (b.disabled) continue;
-            parts.push(
-              `${gPrefix} ${b.window}: ${b.remainingPct}% left${
-                b.resetInHuman ? ` (resets in ${b.resetInHuman})` : ""
-              }`
-            );
+            parts.push(`${gPrefix} ${b.window}: ${formatSubscriptionBucket(b)}`);
           }
         }
         console.log(`  • Antigravity (agy):    ${parts.join(" | ")}`);
       } else if (sub.provider === "claude") {
         const b = sub.localBurn || {};
         const bk = (sub.buckets || [])
-          .map(
-            (w) =>
-              `${w.name}: ${w.remainingPct}% left (${w.usedPct}% used${
-                w.resetInHuman ? `, resets in ${w.resetInHuman}` : ""
-              })`
-          )
+          .map((w) => `${w.name}: ${formatSubscriptionBucket(w)}`)
           .join(" | ");
         console.log(
           `  • Anthropic Claude:     ${
@@ -158,12 +150,7 @@ async function runStatus() {
       } else if (sub.provider === "codex") {
         const cb = sub.localBurn || {};
         const bk = (sub.buckets || [])
-          .map(
-            (w) =>
-              `${w.name}: ${w.remainingPct}% left${
-                w.resetInHuman ? ` (resets in ${w.resetInHuman})` : ""
-              }`
-          )
+          .map((w) => `${w.name}: ${formatSubscriptionBucket(w)}`)
           .join(" | ");
         console.log(
           `  • ChatGPT + Codex:      ${
@@ -803,7 +790,7 @@ async function runCalibrate() {
     if (resp.ok) {
       const json = await resp.json();
       if (wantJson) console.log(JSON.stringify(json.calibration, null, 2));
-      else console.log(`Calibrated ${provider} (${json.calibration.buckets.map((b) => `${b.name}: ${b.remainingPct}% left`).join(" | ")})`);
+      else console.log(`Calibrated ${provider} (${json.calibration.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
       return;
     }
     if (resp.status === 422) {
@@ -816,7 +803,7 @@ async function runCalibrate() {
   }
   const cal = saveSubscriptionCalibration(provider, text);
   if (wantJson) console.log(JSON.stringify(cal, null, 2));
-  else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.remainingPct}% left`).join(" | ")})`);
+  else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
 }
 
 if (subcmd === "status") {

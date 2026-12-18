@@ -319,6 +319,11 @@ export function buildStatusPayload(
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
+      usageState: !cfg.configured
+        ? "pending"
+        : pState.requestsToday > 0
+          ? "active"
+          : "idle",
       models: modelStatuses,
     };
   });

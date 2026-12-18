@@ -26,11 +26,26 @@ function stopServer(server) {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
+const BLANK_PROVIDER_KEYS = {
+  CLOUDFLARE_API_TOKEN: "",
+  GROQ_API_KEY: "",
+  GEMINI_API_KEY: "",
+  NVIDIA_API_KEY: "",
+  ZAI_API_KEY: "",
+  KILO_API_KEY: "",
+  OPENCODE_API_KEY: "",
+  TOKENROUTER_API_KEY: "",
+  BLOCKRUN_API_KEY: "",
+  OPENROUTER_API_KEY: "",
+  OVHCLOUD_API_KEY: "",
+};
+
 test("1. Strict $0-only policy blocks paid/unlisted models with 403", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-test-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -72,6 +87,7 @@ test("2. Zero-key setup falls through cleanly to OVHcloud keyless anonymous sand
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
       GEMINI_API_KEY: "",
@@ -149,6 +165,7 @@ test("3. Automatic 429 + Retry-After cooldown failover works for both JSON and S
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "test-gemini-key",
       GROQ_API_KEY: "test-groq-key",
@@ -230,6 +247,7 @@ test("4. Cloudflare 9,500-Neuron watermark prevents Workers Paid overage billing
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       CF_NEURON_WATERMARK: "9500",
       CLOUDFLARE_API_TOKEN: "test-cf-key",
@@ -295,6 +313,7 @@ test("5. Privacy filter (gc-free-private) blocks oss-only providers & CF Gateway
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GEMINI_API_KEY: "gemini-secret",
       GROQ_API_KEY: "groq-upstream-secret",
       CLOUDFLARE_API_TOKEN: "cf-gateway-token",
@@ -355,6 +374,7 @@ test("6. Z.AI maxConcurrency=1 guardrail overflows simultaneous request to backu
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CLOUDFLARE_API_TOKEN: "",
       GROQ_API_KEY: "",
       GEMINI_API_KEY: "",
@@ -458,6 +478,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     ledgerFilePath: path.join(tmpDir, "ledger1.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0",
       GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
@@ -470,6 +491,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger2.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0.05",
       GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
@@ -542,6 +564,7 @@ test("9. Active model & trainsOnData telemetry populated AND repo contains zero 
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -613,6 +636,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GROQ_API_KEY: "test-groq",
       GEMINI_API_KEY: "",
@@ -707,6 +731,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GC_PAID_DAILY_CAP_USD: "5.00",
       GEMINI_API_KEY: "gem-key",
@@ -802,6 +827,7 @@ test("12. Role suitability recommender & upstream model discovery retired-ID ski
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GROQ_API_KEY: "groq-key",
     },
   });
@@ -883,6 +909,7 @@ test("13. Critical (τ=0) quality gate refuses lightweight criticalEligible:fals
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "gem-key",
       GROQ_API_KEY: "groq-key",
@@ -978,6 +1005,7 @@ test("14. /v1/recommend?role=mayor&tolerance=critical returns tolerance, plain-E
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GROQ_API_KEY: "groq-key",
     },
   });
@@ -1028,6 +1056,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -1038,7 +1067,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     const html = await resp.text();
 
     // v2.1.0 / v2.2.0 header & Google Fonts
-    assert.match(html, /gc-free-router v2\.[12]\.0/);
+    assert.match(html, /gc-free-router v2\.3\.2/);
     assert.match(html, /Space\+Grotesk/);
     assert.match(html, /Saira/);
     assert.match(html, /IBM\+Plex\+Mono/);
@@ -1078,6 +1107,7 @@ test("16. /v1/model-guide exposes complete Model Capability & Unsuitability Ency
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1105,6 +1135,7 @@ test("17. /v1/collections exposes all 7 Templated Activity Packs across Free, Pa
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1132,6 +1163,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1167,6 +1199,7 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1175,8 +1208,8 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
     const data = await resp.json();
     const entries = Object.values(data.results);
     assert.equal(entries.length, 6);
-    const fr = entries.find((e) => /FreeRouter v2\.2/i.test(e.label));
-    assert.ok(fr, "Expected FreeRouter v2.2 entry in benchmark results");
+    const fr = entries.find((e) => /FreeRouter v2\.3/i.test(e.label));
+    assert.ok(fr, "Expected FreeRouter v2.3 entry in benchmark results");
     assert.equal(fr.qualityGatePassPct, 100);
     assert.equal(fr.privacyCompliancePct, 100);
     assert.equal(fr.simulatedDailyCostUsd, 0);
@@ -1195,7 +1228,7 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
 test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and package.json bin entries without Gas City dependency", async () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.2.0");
+  assert.equal(pkg.version, "2.3.2");
   assert.ok(pkg.bin && pkg.bin["gc-free-router"] === "./src/cli.mjs");
   assert.ok(pkg.bin && pkg.bin["gc-freerouter-server"] === "./src/server.mjs");
   assert.equal(pkg.dependencies, undefined);
@@ -1254,10 +1287,13 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   assert.throws(() => parseClaudeUsageText(codexText, nowMs), /Tool mismatch/);
   assert.throws(() => parseCodexUsageText(claudeText, nowMs), /Tool mismatch/);
 
-  // Auto roll-forward after reset time passes
+  // After reset passes: current figure unknown, not silently reset to 100%
   const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
-  assert.equal(afterReset[0].remainingPct, 100);
+  assert.equal(afterReset[0].remainingPct, null);
+  assert.equal(afterReset[0].usedPct, null);
   assert.equal(afterReset[0].rolledAfterReset, true);
+  assert.equal(afterReset[0].stale, true);
+  assert.equal(afterReset[0].source, "manual-paste");
 
   // Separate keys in calibration store
   const tmpCal = path.join(os.tmpdir(), `gc-cal-${Date.now()}.json`);
@@ -1267,4 +1303,216 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   assert.equal(saved.claude.buckets[0].usedPct, 72);
   assert.equal(saved.codex.buckets[0].remainingPct, 100);
   fs.rmSync(tmpCal, { force: true });
+});
+
+test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons, gate explanation, provider grouping", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-accept-"));
+  const { createRouterServer: createServer } = await import("../src/server.mjs");
+  const { server } = createServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(resp.status, 200);
+    const html = await resp.text();
+    assert.match(html, /Unknown since reset/);
+    assert.ok(!html.includes("Sync Claude Usage"), "must not still say Sync Claude Usage");
+
+    const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+    const rendered = renderDashboardHtml();
+
+    // Issue 4: dictionary keys exist and triggers match; no CC-TS
+    const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
+    assert.ok(dictMatch, "JARGON_DICTIONARY must be present");
+    const JARGON_DICTIONARY = new Function("return " + dictMatch[1])();
+    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient"]) {
+      assert.ok(JARGON_DICTIONARY[key], `dictionary missing ${key}`);
+    }
+    for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
+      assert.ok(!String(info.body).includes("CC-TS"), `dictionary body for ${key} must not mention CC-TS`);
+    }
+    for (const m of rendered.matchAll(/showJargon\('([^']+)'/g)) {
+      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
+    }
+    // R2: badge output for every gate must carry a data-jargon key that exists in the dictionary
+    const badgeStart2 = rendered.indexOf("function renderToleranceBadge");
+    const badgeEnd2 = rendered.indexOf("function fmtCountdownMs");
+    const badgeSeg2 = rendered.slice(badgeStart2, badgeEnd2).trim();
+    const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const renderToleranceBadge = new Function("esc", "return " + badgeSeg2)(esc);
+    for (const [gate, expected] of [["critical","Critical τ=0"],["strict","Strict"],["moderate","Moderate"],["lenient","Lenient"]]) {
+      const html = renderToleranceBadge(gate);
+      assert.ok(html.includes("data-jargon=\"" + expected + "\""), `badge for ${gate} must carry data-jargon="${expected}"`);
+      assert.ok(JARGON_DICTIONARY[expected], `dictionary missing badge key ${expected}`);
+    }
+    assert.match(rendered, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
+
+    // Issue 5: no inline JSON-in-handler; copy path is data-snippet
+    assert.ok(!/onclick="[^"]*' \+ JSON\.stringify\(/.test(rendered), "inline JSON must not be spliced into onclick");
+    assert.match(rendered, /data-snippet=/);
+    assert.match(rendered, /copyRawText\(this\.dataset\.snippet, this\)/);
+    assert.match(rendered, /execCommand\("copy"\)/);
+    const copyHelpers = rendered.slice(rendered.indexOf("function copyRawText"), rendered.indexOf("function copyTextEl"));
+    assert.ok(!copyHelpers.includes(".catch(() => {})"), "copy helpers must not swallow errors silently");
+
+    // Issue 2: usedFillPct semantics
+    const fnMatch = rendered.match(/function usedFillPct\(b\)[\s\S]*?\n    \}/);
+    assert.ok(fnMatch, "usedFillPct must exist");
+    const usedFillPct = new Function("return " + fnMatch[0])();
+    assert.equal(usedFillPct({ remainingPct: 4.6 }), 95.4);
+    assert.equal(usedFillPct({ usedPct: 72, remainingPct: 28 }), 72);
+    assert.equal(usedFillPct({ usedPct: null, remainingPct: null }), null);
+
+    // Issue 2: bars must not fill with remainingPct
+    assert.ok(!rendered.includes("style=\"width:' + Math.min(100, pct)"), "bars must not fill with remainingPct");
+
+    // Issue 4: renderToleranceBadge produces a clickable button
+    const badgeStart = rendered.indexOf("function renderToleranceBadge");
+    const badgeEnd = rendered.indexOf("function fmtCountdownMs");
+    const badgeSeg = rendered.slice(badgeStart, badgeEnd);
+    assert.ok(badgeSeg.length > 0, "renderToleranceBadge must exist");
+    assert.match(badgeSeg, /showJargon\(/);
+
+    // Issue 3: groupProviders ordering
+    const groupMatch = rendered.match(/function groupProviders\(list\)[\s\S]*?\n      \}/);
+    assert.ok(groupMatch, "groupProviders must exist");
+    const groupProviders = new Function("return " + groupMatch[0])();
+    const list = [
+      { id: "a", name: "A", configured: true, usageState: "active", requestsToday: 5 },
+      { id: "b", name: "B", configured: true, usageState: "active", requestsToday: 20 },
+      { id: "c", name: "C", configured: true, usageState: "idle", requestsToday: 0 },
+      { id: "d", name: "D", configured: false, usageState: "pending", requestsToday: 0 },
+    ];
+    const groups = groupProviders(list);
+    assert.deepEqual(groups.active.map((p) => p.id), ["b", "a"]);
+    assert.deepEqual(groups.idle.map((p) => p.id), ["c"]);
+    assert.deepEqual(groups.pending.map((p) => p.id), ["d"]);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("23. Acceptance: honest telemetry figures and null handling", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v23-honesty-"));
+  const calFile = path.join(tmpDir, "cal.json");
+  const { parseClaudeUsageText, parseCodexUsageText, hydrateCalibratedBuckets, saveSubscriptionCalibration, collectClaudeSubscription } = await import("../src/accounts.mjs");
+  const nowMs = new Date("2026-12-19T10:30:00+01:00").getTime();
+
+  // A: after reset, no invented 100%
+  const claudeText = [
+    "Your usage",
+    "Ultra",
+    "On track.",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "72%",
+    "Fable",
+    "Up to 50% of your weekly limit",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "20% of Fable limit",
+  ].join("\n");
+  const claude = parseClaudeUsageText(claudeText, nowMs);
+  const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
+  assert.equal(afterReset[0].usedPct, null);
+  assert.equal(afterReset[0].remainingPct, null);
+  assert.equal(afterReset[0].stale, true);
+
+  // B: collectClaudeSubscription with a fresh paste → source + ageSec
+  saveSubscriptionCalibration("claude", claudeText, calFile, nowMs);
+  const live = await collectClaudeSubscription(nowMs, calFile);
+  for (const b of live.buckets) {
+    assert.equal(b.source, "manual-paste");
+    assert.ok(typeof b.ageSec === "number" && b.ageSec >= 0, "ageSec must be numeric");
+  }
+
+  // C: unqualified % means used for Codex
+  const codex = parseCodexUsageText("5-hour limit\n30%\nWeekly limit\n10%", nowMs);
+  assert.equal(codex.buckets[0].usedPct, 30);
+  assert.equal(codex.buckets[1].usedPct, 10);
+  assert.equal(codex.buckets[0].remainingPct, 70);
+});
+
+test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status exposes it", async () => {
+  const { buildStatusPayload } = await import("../src/router.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v23-state-"));
+  const envFile = path.join(tmpDir, ".env");
+  fs.writeFileSync(envFile, "NVIDIA_API_KEY=nv-test\nGROQ_API_KEY=gq-test\n");
+  const ledgerFile = path.join(tmpDir, "ledger.json");
+  const { createRouterServer: createServer } = await import("../src/server.mjs");
+  const { loadEnv } = await import("../src/env.mjs");
+  const env = loadEnv(envFile, { ...BLANK_PROVIDER_KEYS, NVIDIA_API_KEY: "nv-test", GROQ_API_KEY: "gq-test" });
+  const { server, ledger } = createServer({
+    envFilePath: envFile,
+    ledgerFilePath: ledgerFile,
+    accountsCache: null,
+    envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
+      NVIDIA_API_KEY: "nv-test",
+      GROQ_API_KEY: "gq-test",
+    },
+  });
+  try {
+    ledger.state.providers["nvidia"].requestsToday = 3;
+    ledger.state.providers["groq"].requestsToday = 0;
+    ledger.state.providers["nvidia"].lastUsedModel = "zai/glm-4.7";
+    const payload = buildStatusPayload(env, ledger);
+    const byId = new Map(payload.providers.map((p) => [p.id, p]));
+    assert.equal(byId.get("nvidia").usageState, "active");
+    assert.equal(byId.get("groq").usageState, "idle");
+    // S4: lastUsedModel alone must not mark a provider active
+    ledger.state.providers["groq"].lastUsedModel = "llama-3.3-70b";
+    ledger.state.providers["groq"].requestsToday = 0;
+    const payloadIdle = buildStatusPayload(env, ledger);
+    const byIdIdle = new Map(payloadIdle.providers.map((p) => [p.id, p]));
+    assert.equal(byIdIdle.get("groq").usageState, "idle");
+    assert.equal(byId.get("zai").usageState, "pending");
+    assert.equal(byId.get("nvidia").usageState, "active");
+    // GET /v1/status exposes the same
+    const port = await startServer(server);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/v1/status`);
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      for (const p of body.providers) {
+        assert.ok(["active", "idle", "pending"].includes(p.usageState), `usageState missing on ${p.id}`);
+      }
+    } finally {
+      await stopServer(server);
+    }
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("26. formatSubscriptionBucket prints unknown since reset for null figures", async () => {
+  const { formatSubscriptionBucket } = await import("../src/accounts.mjs");
+  assert.equal(formatSubscriptionBucket({ usedPct: null, remainingPct: null, resetInHuman: "136h 43m" }), "unknown since reset (resets in 136h 43m)");
+  assert.equal(formatSubscriptionBucket({ usedPct: null, remainingPct: null }), "unknown since reset");
+  assert.equal(formatSubscriptionBucket({ usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" }), "72% used • 28% left (resets in 7d 0h)");
+});
+
+test("27. Chips group providers in view order with waiting state (B2)", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  assert.ok(html.includes("In use"), "chip groups render the In use group");
+  assert.ok(html.includes("Ready but not used"), "chip groups render the Ready group");
+  assert.ok(html.includes("Pending – add a key"), "chip groups render the Pending group");
+  assert.ok(html.includes("WAITING ("), "chips show waiting in plain words");
+  assert.ok(html.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
+  assert.ok(!html.includes("aud-filter-project\\').value="), "no inline splice of project names into handlers");
+});
+
+test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors in emitted page)", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(scripts.length >= 1, "expected at least one <script> block");
+  for (const src of scripts) {
+    new Function(src); // throws on syntax error
+  }
 });
