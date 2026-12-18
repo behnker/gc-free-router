@@ -1097,6 +1097,11 @@ let latestData = null;
       }).join("");
     }
 
+    function usedFillPct(b) {
+      const u = b.usedPct != null ? b.usedPct : (b.remainingPct != null ? 100 - b.remainingPct : null);
+      return u == null ? null : Math.max(0, Math.min(100, u));
+    }
+
     function renderSubscriptions(accounts, paidBudget, nowMs) {
       if (!accounts) return;
       const subs = accounts.subscriptions || [];
@@ -1114,17 +1119,19 @@ let latestData = null;
           const gLabel = g.displayName || g.name;
           for (const b of g.buckets || []) {
             if (b.disabled) continue;
-            const pct = b.remainingPct != null ? b.remainingPct : 0;
+            const used = usedFillPct(b);
             const cd = fmtCountdownMs(b.resetAtMs, nowMs);
             const loc = fmtLocalClock(b.resetAtMs);
-            const lowClass = pct <= 15 ? "low" : "";
+            const lowClass = used != null && used >= 85 ? "low" : "";
+            const barPct = used == null ? 0 : used;
+            const badge = used == null ? "Unknown" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
             boxes.push(
               '<div class="sub-box">' +
                 '<div class="row-between">' +
                   '<strong>' + esc(gLabel) + ' • ' + esc(b.name.replace(" Limit Remaining", "")) + '</strong>' +
-                  '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left</span>' +
+                  '<span class="badge ' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
                 '</div>' +
-                '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
+                '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + barPct + '%"></div></div>' +
                 '<div class="reset-sub" style="margin-top:5px;">' +
                   (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : esc(b.description)) +
                 '</div>' +
@@ -1141,21 +1148,26 @@ let latestData = null;
 
       function renderBucketList(buckets) {
         return (buckets || []).map((bk) => {
-          const pct = bk.remainingPct != null ? bk.remainingPct : 0;
+          const used = usedFillPct(bk);
           const cd = fmtCountdownMs(bk.resetAtMs, nowMs);
           const loc = fmtLocalClock(bk.resetAtMs);
-          const lowClass = pct <= 15 ? "low" : "";
+          const lowClass = used != null && used >= 85 ? "low" : "";
+          const barPct = used == null ? 0 : used;
+          const isUnknown = used == null;
+          const badge = isUnknown ? "Unknown since reset — click Paste usage" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
+          const ageNote = bk.calibratedAtIso ? "Manual snapshot from " + esc(bk.calibratedAtIso) + (bk.ageSec != null ? " (" + esc(Math.round(bk.ageSec / 60)) + "m ago)" : "") : "";
           return (
             '<div class="sub-box">' +
               '<div class="row-between">' +
                 '<strong>' + esc(bk.name) + '</strong>' +
-                '<span class="badge ' + (pct <= 15 ? "danger" : "info") + '">' + esc(pct) + '% left (' + esc(bk.usedPct) + '% used)</span>' +
+                '<span class="badge ' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
               '</div>' +
-              '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + Math.min(100, pct) + '%"></div></div>' +
+              '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + barPct + '%"></div></div>' +
               '<div class="reset-sub" style="margin-top:5px;">' +
                 (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : '') +
                 (bk.dayOfCycle ? (cd ? ' • ' : '') + esc(bk.dayOfCycle) : '') +
                 (bk.note ? ' • ' + esc(bk.note) : '') +
+                (ageNote ? ' • <em>' + ageNote + '</em>' : '') +
               '</div>' +
             '</div>'
           );
