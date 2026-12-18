@@ -308,14 +308,8 @@ const FREE_MODEL_SCORES = {
     longContext: 68,
     speed: 86,
   },
-  "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
-    architecture: 62,
-    coding: 66,
-    review: 65,
-    patrol: 95,
-    longContext: 75,
-    speed: 96,
-  },
+  // Not measured for these roles yet: no scores, ranked behind every scored model.
+  "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214": null,
   "zai/glm-4.7-flash": {
     architecture: 77,
     coding: 82,
@@ -577,7 +571,11 @@ const SUBSCRIPTION_CANDIDATES = [
   },
 ];
 
+const scoreText = (cand) =>
+  cand?.suitabilityScore === null ? "not measured" : `${cand?.suitabilityScore ?? 0}/100`;
+
 function computeWeightedScore(scores, weights) {
+  if (!scores) return null;
   let total = 0;
   let weightSum = 0;
   for (const [axis, w] of Object.entries(weights)) {
@@ -623,7 +621,9 @@ export function recommendModels({
     });
     const beadStampCommand = buildBeadStampCommand(formulaMetadata);
     const privacyLabel = cand.trainsOnData ? "Trains on Free Tier" : "Zero-Train";
-    const candRationale = `${toleranceProfile.shortLabel}: ${cand.label} scores ${cand.suitabilityScore}/100 for ${roleProfile.id} (${privacyLabel}, ${cand.costSummary}).`;
+    const candRationale = `${toleranceProfile.shortLabel}: ${cand.label} ${
+      cand.suitabilityScore === null ? "suitability not measured" : `scores ${cand.suitabilityScore}/100`
+    } for ${roleProfile.id} (${privacyLabel}, ${cand.costSummary}).`;
     return {
       ...cand,
       tolerance: effectiveTolerance,
@@ -648,7 +648,7 @@ export function recommendModels({
       if (enforceNoTrain && provider.trainsOnData) continue;
       if (!isModelEligibleForTolerance(m, effectiveTolerance)) continue;
       const compositeId = `${provider.id}/${m.id}`;
-      const scores = FREE_MODEL_SCORES[compositeId] || {
+      const scores = compositeId in FREE_MODEL_SCORES ? FREE_MODEL_SCORES[compositeId] : {
         architecture: 75,
         coding: 78,
         review: 76,
@@ -699,7 +699,7 @@ export function recommendModels({
       );
     }
   }
-  freeCandidates.sort((a, b) => b.suitabilityScore - a.suitabilityScore);
+  freeCandidates.sort((a, b) => (b.suitabilityScore ?? -1) - (a.suitabilityScore ?? -1));
 
   // 2. Score all Subscription models (factoring in live agy/claude/codex status & tolerance)
   const subs = statusPayload?.accounts?.subscriptions || [];
@@ -783,7 +783,7 @@ export function recommendModels({
     recommendedChoice = bestFreeReadyNow || bestFreeOverall;
     rationale = `Project policy is locked to 'free-only' ($0.00) under ${toleranceProfile.label}. ${
       bestFreeReadyNow
-        ? `Route to ${bestFreeReadyNow.id} (score ${bestFreeReadyNow.suitabilityScore}/100, trainsOnData=${bestFreeReadyNow.trainsOnData ? "YES" : "NO"}).`
+        ? `Route to ${bestFreeReadyNow.id} (score ${scoreText(bestFreeReadyNow)}, trainsOnData=${bestFreeReadyNow.trainsOnData ? "YES" : "NO"}).`
         : "Add a qualifying free provider key or wait for quota cooldown reset."
     }`;
   } else if (projectMode === "subscription-only") {
@@ -795,20 +795,20 @@ export function recommendModels({
   } else if (effectiveTolerance === "critical") {
     recommendedChoice =
       bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow || bestFreeOverall;
-    rationale = `Critical (τ=0) no-downgrade quality gate for ${roleProfile.id}: selected frontier '${recommendedChoice?.label || "frontier tier"}' (${recommendedChoice?.id || "gc-critical"}, score ${recommendedChoice?.suitabilityScore || 0}/100, Zero-Train). Lightweight <70B/flash tiers are strictly excluded.`;
+    rationale = `Critical (τ=0) no-downgrade quality gate for ${roleProfile.id}: selected frontier '${recommendedChoice?.label || "frontier tier"}' (${recommendedChoice?.id || "gc-critical"}, score ${scoreText(recommendedChoice)}, Zero-Train). Lightweight <70B/flash tiers are strictly excluded.`;
   } else if (effectiveTolerance === "lenient") {
     recommendedChoice = bestFreeReadyNow || bestFreeOverall || bestSubscriptionReadyNow;
-    rationale = `Lenient (τ<0.10) quality class for ${roleProfile.id}: '${recommendedChoice?.id}' (score ${recommendedChoice?.suitabilityScore}/100, $0.00 free allowance) handles fast lookups, patrols, and summaries while preserving 100% of frontier subscription quota.`;
+    rationale = `Lenient (τ<0.10) quality class for ${roleProfile.id}: '${recommendedChoice?.id}' (score ${scoreText(recommendedChoice)}, $0.00 free allowance) handles fast lookups, patrols, and summaries while preserving 100% of frontier subscription quota.`;
   } else if (effectiveTolerance === "strict") {
     if (roleProfile.id === "mayor") {
       recommendedChoice = bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow;
-      rationale = `Strict (τ<0.02) architecture & review gate for Mayor: keep Mayor on frontier subscription '${recommendedChoice?.label}' (score ${recommendedChoice?.suitabilityScore}/100, Zero-Train); fast <30B models excluded.`;
+      rationale = `Strict (τ<0.02) architecture & review gate for Mayor: keep Mayor on frontier subscription '${recommendedChoice?.label}' (score ${scoreText(recommendedChoice)}, Zero-Train); fast <30B models excluded.`;
     } else if (bestFreeReadyNow && bestFreeReadyNow.suitabilityScore >= 86) {
       recommendedChoice = bestFreeReadyNow;
       rationale = `Strict (τ<0.02) Optimum Mix: '${bestFreeReadyNow.id}' scores ${bestFreeReadyNow.suitabilityScore}/100 (≥30B/70B+ tier, $0.00, trainsOnData=${bestFreeReadyNow.trainsOnData ? "YES" : "NO"}); lightweight <30B fast models excluded.`;
     } else {
       recommendedChoice = bestSubscriptionReadyNow || bestPaidApi || bestFreeReadyNow;
-      rationale = `Strict (τ<0.02) gate for ${roleProfile.id}: '${recommendedChoice?.label}' provides ${recommendedChoice?.suitabilityScore}/100 suitability with zero data training and strong multi-file reasoning.`;
+      rationale = `Strict (τ<0.02) gate for ${roleProfile.id}: '${recommendedChoice?.label}' provides ${scoreText(recommendedChoice)} suitability with zero data training and strong multi-file reasoning.`;
     }
   } else {
     // Moderate (τ < 0.05, default) — Optimum Mix philosophy by Gas City Role!
@@ -836,7 +836,7 @@ export function recommendModels({
         }' (score ${bestSubscriptionReadyNow?.suitabilityScore}/100) for hardest multi-file refactors.`;
       } else {
         recommendedChoice = bestSubscriptionReadyNow || bestFreeReadyNow || bestPaidApi;
-        rationale = `For complex ${roleProfile.id} work, '${recommendedChoice?.label}' gives ${recommendedChoice?.suitabilityScore}/100 suitability with zero data training.`;
+        rationale = `For complex ${roleProfile.id} work, '${recommendedChoice?.label}' gives ${scoreText(recommendedChoice)} suitability with zero data training.`;
       }
     }
   }
