@@ -214,6 +214,7 @@ export class AuditStore {
       failoverTrail: Array.isArray(record.failoverTrail)
         ? record.failoverTrail
         : [],
+      selection: record.selection || null,
     };
 
     try {

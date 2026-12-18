@@ -1365,7 +1365,7 @@ let latestData = null;
         if (f) {
           html += '<div class="sub-box"><div class="row-between">' +
             '<span><strong>Best Qualifying Free:</strong> <code>' + esc(f.id) + '</code></span>' +
-            '<span><span class="badge info">' + esc(f.suitabilityScore) + '/100</span> ' +
+            '<span><span class="badge info">' + (f.suitabilityScore == null ? "not measured" : esc(f.suitabilityScore) + "/100") + '</span> ' +
             '<span class="badge ' + (f.trainsOnData ? "copper" : "") + '">' + (f.trainsOnData ? "Trains: YES" : "Zero-Train") + '</span></span>' +
           '</div><div class="reset-sub">' + esc(f.readyNow ? "READY NOW • $0.00" : "Add key / waiting reset • $0.00") + '</div></div>';
         }

@@ -5,6 +5,7 @@ import {
   PolicyError,
   PROVIDERS,
   VIRTUAL_MODELS,
+  RING_FLOOR_TIER,
   estimateCloudflareNeurons,
   estimatePaidCostUsd,
   inferCriticalEligibility,
@@ -19,6 +20,7 @@ import {
   parseRetryAfterSeconds,
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
+import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
 
 function sanitizeHeaderAscii(value) {
   return String(value || "")
@@ -392,6 +394,8 @@ export async function handleChatCompletions({
   policyStore = null,
   discoveryStore = null,
   timeoutMs = 45000,
+  streamIdleMs = 300000, // same as the limit fetch() already applies between two chunks
+  spreadState = null,
 }) {
   const startedAtMs = Date.now();
   const clientCtx = extractClientContext(reqHeaders, urlContext);
@@ -512,6 +516,15 @@ export async function handleChatCompletions({
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
   let networkAttempts = 0;
+
+  // A client that leaves is no provider failure: stop the upstream request and try nobody else.
+  let clientGone = false;
+  let upstreamAbort = null;
+  res.once("close", () => {
+    if (res.writableFinished) return;
+    clientGone = true;
+    upstreamAbort?.abort();
+  });
   let ineligibleCriticalSkips = 0;
 
   let candidateList = resolved.candidates;
@@ -519,6 +532,148 @@ export async function handleChatCompletions({
     const strong = candidateList.filter((c) => (c.model.tierClass || "standard") !== "fast");
     const fast = candidateList.filter((c) => c.model.tierClass === "fast");
     candidateList = [...strong, ...fast];
+  }
+
+  // Spreading applies to the free virtual rings only: never to an exact model, never to the paid ring.
+  // When it does not apply (or GC_ROUTER_SPREAD=0) the loop below walks the ring top-down.
+  const spreadAllowed =
+    Boolean(spreadState) &&
+    isSpreadEnabled(env) &&
+    resolved.isVirtual &&
+    !resolved.allowPaid;
+
+  const hasMultiTurnToolHistory =
+    Array.isArray(body.messages) &&
+    body.messages.some(
+      (m) =>
+        m &&
+        typeof m === "object" &&
+        (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
+    );
+
+  // Returns null when the candidate may be tried now, otherwise the reason it is skipped.
+  const precheckCandidate = ({ provider, model, isPaid }) => {
+    // Enforce Critical (τ=0) no-downgrade quality gate before any lightweight network call
+    if (
+      effectiveTolerance === "critical" &&
+      !inferCriticalEligibility(model.id, model.criticalEligible)
+    ) {
+      return "skipped(ineligible-critical-tau0)";
+    }
+    const cfg = isProviderConfigured(provider, env);
+    if (!cfg.configured) {
+      return "skipped(no-key)";
+    }
+    if (
+      !isPaid &&
+      discoveryStore &&
+      discoveryStore.isRetiredUpstream(provider.id, model.id)
+    ) {
+      return "skipped(retired-upstream)";
+    }
+    const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, Date.now());
+    if (cdSec > 0) {
+      return `skipped(cooldown-${cdSec}s)`;
+    }
+    // Google AI Studio thinking models require proprietary thought_signature echoed back on Turn 2+ tool_calls,
+    // which generic OpenAI-compatible clients (Kilo/Aider/Continue) do not store; skip Google on multi-turn tool histories.
+    if (resolved.isVirtual && provider.id === "google" && hasMultiTurnToolHistory) {
+      return "skipped(openai-tool-thought-signature-incompat)";
+    }
+    // Groq Free Developer Tier enforces a 12k TPM window per model; route 11k+ token prompts straight to 128k+ providers.
+    if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
+      return `skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`;
+    }
+    if (provider.id === "cloudflare") {
+      const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, Date.now());
+      if (!budget.allowed) {
+        return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
+      }
+    }
+    return null;
+  };
+
+  const fitsContext = ({ model }) =>
+    estInTokens + estOutTokens <= (model.contextWindow || 128000);
+
+  // Each candidate's skip is written down once, even though the loop checks it a second time.
+  const notedSkips = new Set();
+  const noteSkip = (c, skip) => {
+    if (notedSkips.has(c)) return;
+    notedSkips.add(c);
+    if (skip === "skipped(ineligible-critical-tau0)") ineligibleCriticalSkips += 1;
+    failoverTrail.push(`${c.provider.id}/${c.model.id}:${skip}`);
+  };
+
+  let selection = {
+    mode: "waterfall",
+    baseline: null, // filled in with the first candidate that passes the checks
+    chosen: null,
+    floorTier: null,
+    peers: [],
+    reason: spreadAllowed
+      ? "no eligible candidates"
+      : !resolved.isVirtual
+        ? "exact model requested"
+        : resolved.allowPaid
+          ? "paid ring is never spread"
+          : "spreading is switched off",
+  };
+
+  const spreadKey = [
+    clientCtx.project,
+    clientCtx.agent,
+    clientCtx.job,
+    requestedModel,
+    effectivePrivacy,
+  ].join("|");
+
+  const eligible = [];
+  const skipped = [];
+  if (spreadAllowed) {
+    for (const c of candidateList) {
+      const skip = precheckCandidate(c);
+      if (skip) {
+        noteSkip(c, skip);
+        skipped.push(c);
+      } else {
+        eligible.push(c);
+      }
+    }
+    const nowMs = Date.now();
+    const headroomOk = ({ provider, model }) => {
+      if (provider.id === "cloudflare") {
+        const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+        const budget = ledger.canSpendCloudflareNeurons(estNeurons * 2, env, nowMs);
+        if (!budget.allowed) return false;
+      }
+      const pState = ledger.state.providers[provider.id] || {};
+      if (pState.remainingRequestsHeader === "0") {
+        const resetAt = pState.resetRequestsAtMs;
+        if (!resetAt || resetAt > nowMs) return false;
+      }
+      return true;
+    };
+    const spreadResult = orderForSpread({
+      eligible,
+      skipped,
+      allowTraining: false,
+      sameTierOnly: false,
+      state: spreadState,
+      key: spreadKey,
+      nowMs,
+      headroomOk,
+      fitsContext,
+      floorTier: RING_FLOOR_TIER[resolved.ring] || null,
+      strict: effectiveTolerance === "strict",
+      inflight: Object.fromEntries(ledger.inflight),
+    });
+    candidateList = spreadResult.ordered;
+    selection = spreadResult.selection;
+    if (selection.peers.length > 0) {
+      for (const e of selection.excluded) failoverTrail.push(`${e.composite}:${e.reason}`);
+    }
   }
 
   const reqId = inflightTracker
@@ -534,39 +689,34 @@ export async function handleChatCompletions({
       })
     : null;
 
+  const rejectedAsTooLong = new Set();
   try {
-  for (const { provider, model, isPaid } of candidateList) {
-    // Enforce Critical (τ=0) no-downgrade quality gate before any lightweight network call
-    if (
-      effectiveTolerance === "critical" &&
-      !inferCriticalEligibility(model.id, model.criticalEligible)
-    ) {
-      ineligibleCriticalSkips += 1;
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(ineligible-critical-tau0)`);
-      continue;
+  for (const candidate of candidateList) {
+    const { provider, model, isPaid } = candidate;
+    if (clientGone) {
+      recordAudit({
+        status: "cancelled",
+        errorCode: "CLIENT_DISCONNECTED",
+        attempts: networkAttempts,
+        failoverTrail,
+        rationale: "The client disconnected before an answer arrived.",
+      });
+      return;
     }
-
+    if (rejectedAsTooLong.has(model)) continue; // the patrol ring lists one model twice
     const nowMs = Date.now();
+    const skip = precheckCandidate(candidate);
+    if (skip) {
+      noteSkip(candidate, skip);
+      continue;
+    }
+    const actualComposite = `${provider.id}/${model.id}`;
+    if (!selection.chosen) {
+      selection.baseline = actualComposite;
+      selection.chosen = actualComposite;
+      selection.floorTier = model.tierClass || "standard";
+    }
     const cfg = isProviderConfigured(provider, env);
-    if (!cfg.configured) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(no-key)`);
-      continue;
-    }
-
-    if (
-      !isPaid &&
-      discoveryStore &&
-      discoveryStore.isRetiredUpstream(provider.id, model.id)
-    ) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(retired-upstream)`);
-      continue;
-    }
-
-    const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, nowMs);
-    if (cdSec > 0) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(cooldown-${cdSec}s)`);
-      continue;
-    }
 
     if (isPaid) {
       const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
@@ -591,40 +741,6 @@ export async function handleChatCompletions({
       }
     }
 
-    let estNeurons = 0;
-    const hasMultiTurnToolHistory =
-      Array.isArray(body.messages) &&
-      body.messages.some(
-        (m) =>
-          m &&
-          typeof m === "object" &&
-          (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
-      );
-
-    // Google AI Studio thinking models require proprietary thought_signature echoed back on Turn 2+ tool_calls,
-    // which generic OpenAI-compatible clients (Kilo/Aider/Continue) do not store; skip Google on multi-turn tool histories.
-    if (resolved.isVirtual && provider.id === "google" && hasMultiTurnToolHistory) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(openai-tool-thought-signature-incompat)`);
-      continue;
-    }
-
-    // Groq Free Developer Tier enforces a 12k TPM window per model; route 11k+ token prompts straight to 128k+ providers.
-    if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
-      failoverTrail.push(`${provider.id}/${model.id}:skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`);
-      continue;
-    }
-
-    if (provider.id === "cloudflare") {
-      estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
-      const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, nowMs);
-      if (!budget.allowed) {
-        failoverTrail.push(
-          `${provider.id}/${model.id}:skipped(neuron-watermark-${budget.used}/${budget.watermark})`
-        );
-        continue;
-      }
-    }
-
     if (!ledger.acquireInflight(provider.id, provider.maxConcurrency)) {
       failoverTrail.push(
         `${provider.id}/${model.id}:skipped(concurrency-cap-${provider.maxConcurrency})`
@@ -632,6 +748,58 @@ export async function handleChatCompletions({
       continue;
     }
 
+    let cfReservation = 0;
+    if (provider.id === "cloudflare" && !isPaid) {
+      const estCfNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const res = ledger.reserveCloudflareNeurons(estCfNeurons, env, nowMs);
+      if (!res.allowed) {
+        ledger.releaseInflight(provider.id);
+        failoverTrail.push(
+          `${provider.id}/${model.id}:skipped(neuron-watermark-reserved-${res.used}/${res.watermark})`
+        );
+        continue;
+      }
+      cfReservation = res.reserved;
+    }
+
+    let answered = false; // upstream said 200
+    let bodyArrived = false; // ... and the whole body came through
+    let cacheHit = false;
+
+    // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
+    const endBroken = ({ errorCode, reason, streamedBytes, useGateway }) => {
+      const byClient = errorCode === "CLIENT_DISCONNECTED";
+      if (!byClient) ledger.markCooldown(provider.id, model.id, 30, reason);
+      failoverTrail.push(`${provider.id}/${model.id}:${reason}`);
+      const tokensOut = Math.ceil(streamedBytes / 16);
+      const neuronsDelta =
+        provider.id === "cloudflare" && !cacheHit
+          ? estimateCloudflareNeurons(model, estInTokens, tokensOut)
+          : 0;
+      const costUsd = isPaid ? estimatePaidCostUsd(model, estInTokens, tokensOut) : 0;
+      ledger.recordPartialUse({ neurons: neuronsDelta, costUsd });
+      recordAudit({
+        status: byClient ? "cancelled" : "error",
+        errorCode,
+        providerId: provider.id,
+        modelId: model.id,
+        tier: isPaid ? "paid-api" : "free",
+        trainsOnData: isPaid ? false : Boolean(provider.trainsOnData),
+        viaCfGateway: useGateway,
+        cacheHit,
+        attempts: networkAttempts,
+        tokensIn: estInTokens,
+        tokensOut,
+        neuronsDelta,
+        costUsd,
+        failoverTrail,
+        rationale: byClient
+          ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.`
+          : `${actualComposite} broke off its streamed answer (${reason}); the client connection was closed.`,
+        selection: { ...selection, chosen: actualComposite },
+      });
+      res.destroy();
+    };
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
       const modesToTry = tryGatewayFirst ? [true, false] : [false];
@@ -731,6 +899,8 @@ export async function handleChatCompletions({
         const upstreamBody = JSON.stringify(payloadObj);
 
         const controller = new AbortController();
+        upstreamAbort = controller;
+        if (clientGone) controller.abort();
         const headerTimeoutMs = isStream ? Math.min(timeoutMs, 35000) : timeoutMs;
         const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
         let upstreamResp;
@@ -743,6 +913,10 @@ export async function handleChatCompletions({
           });
         } catch (netErr) {
           clearTimeout(timer);
+          if (clientGone) {
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            return;
+          }
           if (useGateway) {
             // Gateway unreachable; retry direct immediately
             ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
@@ -849,6 +1023,14 @@ export async function handleChatCompletions({
               upstreamResp.status === 413 ||
               upstreamResp.status === 422)
           ) {
+            // A request above the catalogue limit was a try: no cooldown, no failure for the provider.
+            if (spreadAllowed && !fitsContext(candidate)) {
+              rejectedAsTooLong.add(model);
+              failoverTrail.push(
+                `${provider.id}/${model.id}:http-${upstreamResp.status}-over-context-limit`
+              );
+              break;
+            }
             ledger.markCooldown(
               provider.id,
               model.id,
@@ -872,7 +1054,7 @@ export async function handleChatCompletions({
 
         const cacheStatus =
           (upstreamResp.headers.get("cf-aig-cache-status") || "").toUpperCase();
-        const cacheHit = cacheStatus === "HIT";
+        cacheHit = cacheStatus === "HIT";
 
         const preliminaryRationale = buildRoutingRationale({
           effectiveTolerance,
@@ -888,9 +1070,21 @@ export async function handleChatCompletions({
           failoverTrail,
         });
 
+        answered = true;
+        const auditSelection = {
+          ...selection,
+          chosen: actualComposite,
+          failoverFrom: selection.chosen !== actualComposite ? selection.chosen : null,
+        };
+        const spreadSuffix = spreadAllowed
+          ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline}${
+              auditSelection.failoverFrom ? `; failover from ${auditSelection.failoverFrom}` : ""
+            })`
+          : "";
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
           "x-gc-model": model.id,
+          "x-gc-selection": selection.mode,
           "x-gc-tier": isPaid ? "paid-api" : "free",
           "x-gc-tolerance": effectiveTolerance,
           "x-gc-rationale": sanitizeHeaderAscii(preliminaryRationale),
@@ -916,11 +1110,36 @@ export async function handleChatCompletions({
             ...commonOutHeaders,
           });
           let streamedBytes = 0;
-          const nodeStream = Readable.fromWeb(upstreamResp.body);
-          for await (const chunk of nodeStream) {
-            streamedBytes += chunk.length;
-            res.write(chunk);
+          let stalled = false;
+          const idleTimer = setTimeout(() => {
+            stalled = true;
+            controller.abort();
+          }, streamIdleMs);
+          try {
+            const nodeStream = Readable.fromWeb(upstreamResp.body);
+            for await (const chunk of nodeStream) {
+              if (clientGone) break;
+              idleTimer.refresh();
+              streamedBytes += chunk.length;
+              res.write(chunk);
+            }
+          } catch (streamErr) {
+            if (!clientGone) {
+              const reason = stalled
+                ? `stream-stalled(${Math.round(streamIdleMs / 1000)}s)`
+                : `stream-cut(${streamErr?.cause?.code || streamErr?.name || "error"})`;
+              const errorCode = stalled ? "UPSTREAM_STREAM_STALLED" : "UPSTREAM_STREAM_CUT";
+              endBroken({ errorCode, reason, streamedBytes, useGateway });
+              return;
+            }
+          } finally {
+            clearTimeout(idleTimer);
           }
+          if (clientGone) {
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes, useGateway });
+            return;
+          }
+          bodyArrived = true;
           res.end();
 
           const approxOutTokens = Math.max(8, Math.ceil(streamedBytes / 16));
@@ -943,7 +1162,7 @@ export async function handleChatCompletions({
             cacheHit,
             actualCostUsd: streamCostUsd,
             failoverTrail,
-          });
+          }) + spreadSuffix;
           ledger.recordSuccess({
             providerId: provider.id,
             modelId: model.id,
@@ -972,12 +1191,21 @@ export async function handleChatCompletions({
             costUsd: streamCostUsd,
             failoverTrail,
             rationale: streamRationale,
+            selection: auditSelection,
           });
           return;
         }
 
         // Non-streaming JSON response
-        const rawText = await upstreamResp.text();
+        let rawText;
+        try {
+          rawText = await upstreamResp.text();
+        } catch (bodyErr) {
+          if (!clientGone) throw bodyErr;
+          endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+          return;
+        }
+        bodyArrived = true;
         let tokensIn = estInTokens;
         let tokensOut = estOutTokens;
         let reportedCostUsd = null;
@@ -1011,7 +1239,7 @@ export async function handleChatCompletions({
           cacheHit,
           actualCostUsd,
           failoverTrail,
-        });
+        }) + spreadSuffix;
         commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
@@ -1047,6 +1275,7 @@ export async function handleChatCompletions({
           costUsd: actualCostUsd,
           failoverTrail,
           rationale: finalRationale,
+          selection: auditSelection,
         });
 
         res.writeHead(200, {
@@ -1057,7 +1286,13 @@ export async function handleChatCompletions({
         return;
       }
     } finally {
+      // Runs once per attempt, in the same tick as recordSuccess(), which books the real neurons.
+      ledger.releaseCloudflareNeurons(cfReservation);
       ledger.releaseInflight(provider.id);
+      // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
+      if (spreadAllowed && answered) {
+        spreadState.noteServed(provider.id, bodyArrived ? spreadKey : null, model.id);
+      }
     }
   }
 

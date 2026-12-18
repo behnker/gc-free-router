@@ -40,7 +40,7 @@ OPENAI_BASE_URL=http://127.0.0.1:4010/v1`,
     freeTierStack: [
       { role: "architect", modelId: "@cf/zai-org/glm-5.3", note: "Zero-train frontier coding", cost: "$0.00", zeroTrain: true },
       { role: "sprinter", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Fast zero-train implementation", cost: "$0.00", zeroTrain: true },
-      { role: "scout", modelId: "@cf/meta/llama-3.1-8b-instruct-fast", note: "High-speed patrol & triage", cost: "$0.00", zeroTrain: true },
+      { role: "scout", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "High-speed patrol & triage", cost: "$0.00", zeroTrain: true },
     ],
     paidApiStack: [
       { role: "architect", modelId: "anthropic/claude-sonnet-4.6", note: "Frontier multi-file reasoning", estCostPerTask: "$0.15" },
@@ -94,7 +94,7 @@ OPENAI_BASE_URL=http://127.0.0.1:4010/v1`,
     freeTierStack: [
       { role: "architect", modelId: "openai/gpt-oss-120b", note: "React/motion architecture on Groq LPU", cost: "$0.00", zeroTrain: true },
       { role: "sprinter", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Sub-second CSS/SVG iteration", cost: "$0.00", zeroTrain: true },
-      { role: "scout", modelId: "@cf/meta/llama-3.1-8b-instruct-fast", note: "High-RPM glassmorphism tweaks", cost: "$0.00", zeroTrain: true },
+      { role: "scout", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "High-RPM glassmorphism tweaks", cost: "$0.00", zeroTrain: true },
     ],
     paidApiStack: [
       { role: "architect", modelId: "anthropic/claude-sonnet-4.6", note: "Complex motion systems", estCostPerTask: "$0.10" },

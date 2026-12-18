@@ -449,7 +449,7 @@ async function runRecommend() {
   const p = rec.comparison.bestPaidApi;
   if (f) {
     console.log(
-      `  1. Best Free Model:         ${f.id.padEnd(42)} score=${f.suitabilityScore}/100 | trainsOnData=${f.trainsOnData ? "YES" : "NO "} | ${f.readyNow ? "READY NOW ($0)" : "needs key/reset ($0)"}`
+      `  1. Best Free Model:         ${f.id.padEnd(42)} score=${f.suitabilityScore === null ? "not measured" : `${f.suitabilityScore}/100`} | trainsOnData=${f.trainsOnData ? "YES" : "NO "} | ${f.readyNow ? "READY NOW ($0)" : "needs key/reset ($0)"}`
     );
   }
   if (s) {
