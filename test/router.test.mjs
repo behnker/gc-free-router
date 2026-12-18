@@ -8,11 +8,31 @@ import path from "node:path";
 import test from "node:test";
 import { createRouterServer } from "../src/server.mjs";
 import {
+  estimateCloudflareNeurons,
+  inferCriticalEligibility,
+  PROVIDERS,
+  RING_PRIORITIES,
+} from "../src/catalog.mjs";
+import {
   nextPacificMidnightMs,
   nextUtcMidnightMs,
   parseResetHeaderToMs,
+  QuotaLedger,
 } from "../src/ledger.mjs";
+import { recommendModels } from "../src/recommender.mjs";
 import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
+
+// No test may leave this machine. OVHcloud works without a key, so it is blocked unless a test mocks it;
+// any other call that is not aimed at 127.0.0.1 is refused here and reported by the last test.
+process.env.GC_MOCK_OVHCLOUD_BASE_URL = "http://127.0.0.1:9/v1";
+const outsideCalls = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const { hostname } = new URL(input instanceof Request ? input.url : input);
+  if (hostname === "127.0.0.1") return realFetch(input, init);
+  outsideCalls.push(hostname);
+  return Promise.reject(new TypeError(`test blocked a call to ${hostname}`));
+};
 
 function startServer(server) {
   return new Promise((resolve) => {
@@ -41,12 +61,12 @@ const BLANK_PROVIDER_KEYS = {
   OVHCLOUD_API_KEY: "",
 };
 
-
 test("1. Strict $0-only policy blocks paid/unlisted models with 403", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-test-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -498,6 +518,7 @@ test("8. OpenRouter credit balance polling & daily paid USD cap enforces 403 whe
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger2.json"),
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       OPENROUTER_API_KEY: "or-key",
       GC_PAID_DAILY_CAP_USD: "0.05",
       GC_MOCK_OPENROUTER_BASE_URL: `http://127.0.0.1:${orPort}/api/v1`,
@@ -570,6 +591,7 @@ test("9. Active model & trainsOnData telemetry populated AND repo contains zero 
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -641,6 +663,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GROQ_API_KEY: "test-groq",
       GEMINI_API_KEY: "",
@@ -735,6 +758,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GC_PAID_DAILY_CAP_USD: "5.00",
       GEMINI_API_KEY: "gem-key",
@@ -830,6 +854,7 @@ test("12. Role suitability recommender & upstream model discovery retired-ID ski
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GROQ_API_KEY: "groq-key",
     },
   });
@@ -911,6 +936,7 @@ test("13. Critical (τ=0) quality gate refuses lightweight criticalEligible:fals
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       CF_GATEWAY_ENABLED: "0",
       GEMINI_API_KEY: "gem-key",
       GROQ_API_KEY: "groq-key",
@@ -1006,6 +1032,7 @@ test("14. /v1/recommend?role=mayor&tolerance=critical returns tolerance, plain-E
     discoveryFilePath: path.join(tmpDir, "discovery.json"),
     accountsCache: null,
     envOverrides: {
+      ...BLANK_PROVIDER_KEYS,
       GROQ_API_KEY: "groq-key",
     },
   });
@@ -1056,6 +1083,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
 
@@ -1106,6 +1134,7 @@ test("16. /v1/model-guide exposes complete Model Capability & Unsuitability Ency
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1133,6 +1162,7 @@ test("17. /v1/collections exposes all 7 Templated Activity Packs across Free, Pa
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1160,6 +1190,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -1189,12 +1220,13 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
   }
 });
 
-test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter v2.3 beats all 5 baseline selectors", async () => {
+test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter v2.2 beats all 5 baseline selectors", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-bench-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
   });
   const port = await startServer(server);
   try {
@@ -2597,4 +2629,534 @@ test("55. Sticky pin reason and audit selection name the actual provider with fa
     await stopServer(cf);
     await stopServer(nvidia);
   }
+});
+
+// ---- Spread tests against a running router: one mock server plays every provider ----
+
+const PROVIDER_KEYS = {
+  cloudflare: "CLOUDFLARE_API_TOKEN",
+  groq: "GROQ_API_KEY",
+  google: "GEMINI_API_KEY",
+  nvidia: "NVIDIA_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+};
+const CF_DEEPSEEK = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+const NV_ULTRA = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+const TRAINERS = /^(google|openrouter)\//;
+const tierOf = (composite) => {
+  const [id, ...rest] = composite.split("/");
+  return PROVIDERS[id].models.find((m) => m.id === rest.join("/")).tierClass;
+};
+const countBy = (list) => list.reduce((o, x) => ({ ...o, [x]: (o[x] || 0) + 1 }), {});
+const until = async (cond) => {
+  for (let i = 0; i < 1000 && !cond(); i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(cond(), "condition not reached in time");
+};
+
+// behave(provider, model, body) may return { status, headers, usage, text, cut, hold }; default is a 200.
+async function spreadRig(t, { keys = [], ovh = true, behave = () => ({}), env = {} } = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-rig-"));
+  const rig = { hits: [], behave };
+  const mock = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const provider = req.url.split("/")[1];
+    rig.hits.push(`${provider}/${body.model}`);
+    const r = rig.behave(provider, body.model, body) || {};
+    if (body.stream && !r.status) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"tok"}}]}\n\n');
+      if (r.hold) await r.hold;
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (r.hold) await r.hold;
+    res.writeHead(r.status || 200, { "content-type": "application/json", ...r.headers });
+    if (r.cut) {
+      res.write('{"choices":');
+      setTimeout(() => res.destroy(), 10);
+      return;
+    }
+    res.end(
+      r.text ||
+        JSON.stringify(
+          (r.status || 200) === 200
+            ? { choices: [{ message: { role: "assistant", content: "ok" } }], usage: r.usage }
+            : { error: { message: "mock failure" } }
+        )
+    );
+  });
+  const mockPort = await startServer(mock);
+  const envOverrides = { ...BLANK_PROVIDER_KEYS, CF_GATEWAY_ENABLED: "0", CF_NEURON_WATERMARK: "9500" };
+  for (const id of [...Object.keys(PROVIDER_KEYS), "ovhcloud"]) {
+    envOverrides[`GC_MOCK_${id.toUpperCase()}_BASE_URL`] = `http://127.0.0.1:${mockPort}/${id}`;
+  }
+  for (const id of keys) envOverrides[PROVIDER_KEYS[id]] = "test-key";
+  const router = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+    envOverrides: { ...envOverrides, ...env },
+  });
+  const port = await startServer(router.server);
+  t.after(async () => {
+    router.server.closeAllConnections();
+    mock.closeAllConnections();
+    await Promise.all([stopServer(router.server), stopServer(mock)]);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  Object.assign(rig, {
+    ledger: router.ledger,
+    spreadState: router.spreadState,
+    ledgerFile: path.join(tmpDir, "ledger.json"),
+    clearCooldowns: () => {
+      router.ledger.state.modelCooldowns = {};
+    },
+    audit: () =>
+      fs
+        .readFileSync(path.join(tmpDir, "audit.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l)),
+    ask: async (model, { agent = "a", tokens = 5, headers = {}, stream = false } = {}) => {
+      const resp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-gc-agent": agent, ...headers },
+        body: JSON.stringify({
+          model,
+          stream,
+          max_tokens: 700,
+          messages: [{ role: "user", content: "x".repeat(tokens * 4) }],
+        }),
+      });
+      const text = await resp.text();
+      return {
+        status: resp.status,
+        served: `${resp.headers.get("x-gc-provider")}/${resp.headers.get("x-gc-model")}`,
+        selection: resp.headers.get("x-gc-selection"),
+        error: resp.status === 200 ? null : JSON.parse(text).error,
+      };
+    },
+  });
+  if (!ovh) {
+    for (const m of PROVIDERS.ovhcloud.models) router.ledger.markCooldown("ovhcloud", m.id, 3600, "test");
+  }
+  return rig;
+}
+
+const gate = () => {
+  let open;
+  const promise = new Promise((r) => (open = r));
+  return { promise, open };
+};
+
+test("56. Cloudflare neurons are booked once: JSON, stream, cache hit, failure, and 12 large requests a day", async (t) => {
+  const usage = { prompt_tokens: 33000, completion_tokens: 700 };
+  const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ usage }) });
+  const used = () => rig.ledger.state.cloudflareNeuronsUsed;
+
+  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+  assert.equal(used(), 778.5); // 33 x 22 + 0.7 x 75
+  await rig.ask(CF_DEEPSEEK, { tokens: 33000, stream: true });
+  assert.ok(Math.abs(used() - 778.5 - rig.audit().at(-1).neuronsDelta) < 0.01);
+
+  const before = used();
+  rig.behave = () => ({ usage, headers: { "cf-aig-cache-status": "HIT" } });
+  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+  assert.equal(used(), before, "a gateway cache hit costs nothing");
+  rig.behave = () => ({ status: 500 });
+  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 503);
+  assert.equal(used(), before, "a failed request costs nothing");
+  assert.equal(rig.ledger.reservedNeurons, 0);
+
+  rig.clearCooldowns();
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  rig.behave = () => ({ usage });
+  let served = 0;
+  while (served < 20 && (await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status === 200) served += 1;
+  assert.equal(served, 12);
+  assert.equal(used(), 9342);
+});
+
+test("57. Eight simultaneous Cloudflare requests cannot pass the 9,500 cap, and patrol work is served elsewhere", async (t) => {
+  for (const model of [CF_DEEPSEEK, "gc-free-patrol"]) {
+    const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
+    rig.ledger.state.cloudflareNeuronsUsed = 7900;
+    const hold = gate();
+    rig.behave = () => ({ hold: hold.promise });
+    // NVIDIA looks busy, so the spread would like to send everything to Cloudflare.
+    for (let i = 0; i < 100; i += 1) rig.spreadState.noteServed("nvidia", null, "m");
+    const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(model, { tokens: 33000, agent: `r${i}` })));
+    const expected = model === CF_DEEPSEEK ? 2 : 8;
+    await until(() => rig.hits.length >= expected);
+    hold.open();
+    const results = await all;
+    const cfHits = rig.hits.filter((h) => h === CF_DEEPSEEK).length;
+    assert.equal(results.filter((r) => r.status === 200).length, expected);
+    assert.ok(cfHits >= 1 && cfHits <= 2, `${cfHits} Cloudflare requests, only 2 fit`);
+    const real = rig.audit().reduce((s, e) => s + (e.neuronsDelta || 0), 7900);
+    assert.ok(Math.abs(rig.ledger.state.cloudflareNeuronsUsed - real) < 0.01, "ledger equals the real use");
+    assert.ok(real <= 9500, `${real} neurons used`);
+    assert.equal(rig.ledger.reservedNeurons, 0);
+    assert.equal(rig.ledger.inflight.size, 0);
+  }
+});
+
+test("58. A failed Cloudflare request gives its reservation and its slot back", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"] });
+  rig.ledger.state.cloudflareNeuronsUsed = 8500; // one 779-neuron request fits, two do not
+  for (const failure of [{ status: 500 }, { status: 429 }, { status: 400 }, { status: 403 }, { cut: true }]) {
+    rig.behave = () => failure;
+    assert.notEqual((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+    assert.equal(rig.ledger.reservedNeurons, 0, JSON.stringify(failure));
+    assert.equal(rig.ledger.inflight.size, 0, JSON.stringify(failure));
+    rig.clearCooldowns();
+  }
+  rig.behave = () => ({});
+  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+});
+
+test("59. A finished or failed request releases only its own reservation and slot", async (t) => {
+  for (const first of [{}, { status: 500 }]) {
+    const rig = await spreadRig(t, { keys: ["cloudflare"] });
+    const holds = [gate(), gate()];
+    rig.behave = () => ({ ...(rig.hits.length === 1 ? first : {}), hold: holds[rig.hits.length - 1]?.promise });
+    const a = rig.ask(CF_DEEPSEEK, { tokens: 33000 });
+    await until(() => rig.hits.length === 1);
+    const b = rig.ask(CF_DEEPSEEK, { tokens: 33000 });
+    await until(() => rig.hits.length === 2);
+    const oneReservation = rig.ledger.reservedNeurons / 2;
+    assert.ok(oneReservation > 700);
+    holds[0].open();
+    await a;
+    assert.ok(Math.abs(rig.ledger.reservedNeurons - oneReservation) < 0.01, "the second request is still reserved");
+    assert.equal(rig.ledger.inflight.get("cloudflare"), 1, "the second request still holds its slot");
+    // With B still in flight, a third request must not fit under the cap.
+    rig.clearCooldowns();
+    rig.ledger.state.cloudflareNeuronsUsed = 8500;
+    assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 503);
+    assert.equal(rig.hits.length, 2);
+    holds[1].open();
+    assert.equal((await b).status, 200);
+    assert.equal(rig.ledger.reservedNeurons, 0);
+    assert.equal(rig.ledger.inflight.size, 0);
+  }
+});
+
+test("60. A refused reservation does not keep the in-flight slot", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
+  rig.ledger.reserveCloudflareNeurons = () => ({ allowed: false, used: 9500, watermark: 9500, reserved: 0 });
+  for (let i = 0; i < 3; i += 1) {
+    const r = await rig.ask(CF_DEEPSEEK);
+    assert.equal(r.status, 503);
+    assert.match(r.error.failoverTrail.join(), /neuron-watermark-reserved/);
+    assert.equal(rig.ledger.inflight.size, 0);
+  }
+  assert.equal((await rig.ask("gc-free-patrol")).served.split("/")[0], "nvidia");
+});
+
+test("61. Reservations do not survive a restart and stay out of the saved ledger", async (t) => {
+  const hold = gate();
+  const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ hold: hold.promise }) });
+  const pending = rig.ask(CF_DEEPSEEK, { tokens: 33000 });
+  await until(() => rig.hits.length === 1);
+  assert.ok(rig.ledger.reservedNeurons > 700);
+  rig.ledger.save();
+  const restarted = new QuotaLedger(rig.ledgerFile);
+  assert.equal(restarted.state.cloudflareNeuronsUsed, 0);
+  assert.equal(restarted.reservedNeurons, 0);
+  hold.open();
+  await pending;
+});
+
+test("62. Patrol floor is the ring's own: fast models share the load although the frontier entry is listed first", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "nvidia"] });
+  for (let i = 0; i < 12; i += 1) await rig.ask("gc-free-patrol", { agent: `p${i}` });
+  const byProvider = countBy(rig.hits.map((h) => h.split("/")[0]));
+  for (const id of ["cloudflare", "groq", "nvidia", "ovhcloud"]) {
+    assert.ok(byProvider[id] >= 1, `${id} got no patrol work: ${JSON.stringify(byProvider)}`);
+  }
+  assert.equal(rig.audit().at(-1).selection.floorTier, "fast");
+});
+
+test("63. Strict patrol work never goes to a fast model while a ready model above it exists", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "nvidia"] });
+  const headers = { "x-gc-tolerance": "strict" };
+  for (let i = 0; i < 12; i += 1) assert.equal((await rig.ask("gc-free-patrol", { agent: `s${i}`, headers })).status, 200);
+  assert.deepEqual(rig.hits.filter((h) => tierOf(h) === "fast"), []);
+  assert.ok(new Set(rig.hits.map((h) => h.split("/")[0])).size >= 3, "strict work is still spread");
+
+  const fastOnly = await spreadRig(t, { keys: ["groq"], ovh: false });
+  assert.equal((await fastOnly.ask("gc-free-patrol", { headers })).served, "groq/openai/gpt-oss-20b");
+});
+
+test("64. Coding floor: a provider whose standard model is cooling down offers its frontier model, not its fast one", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"] });
+  rig.ledger.markCooldown("ovhcloud", "DeepSeek-V4.1-Flash-1017", 600, "test");
+  for (const model of ["gc-free-private", "gc-free-coding"]) {
+    for (let i = 0; i < 8; i += 1) await rig.ask(model, { agent: `c${i}` });
+  }
+  assert.ok(rig.hits.includes("ovhcloud/Meta-Llama-3_3-70B-Instruct"));
+  assert.deepEqual(rig.hits.filter((h) => tierOf(h) === "fast"), []);
+});
+
+test("65. DGK floor: only frontier models are chosen while one is ready", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "nvidia"] });
+  for (let i = 0; i < 14; i += 1) await rig.ask("gc-free-dgk", { agent: `d${i}` });
+  assert.deepEqual(rig.hits.filter((h) => tierOf(h) !== "frontier"), []);
+  assert.ok(rig.hits.includes(NV_ULTRA));
+});
+
+test("66. Training providers are never spread to, and never see private work even when all else fails", async (t) => {
+  const rig = await spreadRig(t, { keys: ["google", "openrouter", "nvidia"] });
+  for (const model of ["gc-free-coding", "gc-free-patrol"]) {
+    for (let i = 0; i < 12; i += 1) assert.equal((await rig.ask(model, { agent: `o${i}` })).status, 200);
+  }
+  assert.deepEqual(rig.hits.filter((h) => TRAINERS.test(h)), []);
+  assert.ok(rig.audit().every((e) => e.selection.peers.every((p) => !TRAINERS.test(`${p.p}/`))));
+
+  rig.behave = (provider) => (TRAINERS.test(`${provider}/`) ? {} : { status: 503 });
+  for (const [model, headers] of [
+    ["gc-free-private", {}],
+    ["gc-free-private-patrol", {}],
+    ["gc-free-dgk", {}],
+    ["gc-free-coding", { "x-gc-privacy": "private" }],
+    ["gc-free-patrol", { "x-gc-privacy": "private", "x-gc-tolerance": "strict" }],
+  ]) {
+    rig.clearCooldowns();
+    rig.spreadState.pins.clear();
+    for (const privacy of ["private", "oss"]) {
+      const now = Date.now();
+      rig.spreadState.pins.set(`unassigned|a|ad-hoc|${model}|${privacy}`, {
+        providerId: "google",
+        modelId: "gemini-3.5-flash",
+        firstMs: now,
+        lastMs: now,
+      });
+    }
+    assert.equal((await rig.ask(model, { headers })).status, 503);
+  }
+  assert.deepEqual(rig.hits.filter((h) => TRAINERS.test(h)), []);
+  rig.clearCooldowns();
+  assert.match((await rig.ask("gc-free-coding", { agent: "open" })).served, /^google\//, "open work may still fall back");
+});
+
+test("67. Fallback order: chosen, ready no-train, no-train short of headroom, training; nobody is lost", async (t) => {
+  for (const [model, ring] of [["gc-free-coding", "coding"], ["gc-free-patrol", "patrol"]]) {
+    const rig = await spreadRig(t, {
+      keys: ["cloudflare", "google", "nvidia", "openrouter"],
+      behave: () => ({ status: 500 }),
+    });
+    rig.ledger.state.cloudflareNeuronsUsed = 8300; // the request fits once, not twice
+    assert.equal((await rig.ask(model, { tokens: 33000 })).status, 503);
+    const expected = [...new Set(RING_PRIORITIES[ring].map(([p, m]) => `${p}/${m}`))].filter((c) => {
+      const [p, ...rest] = c.split("/");
+      const m = PROVIDERS[p].models.find((x) => x.id === rest.join("/"));
+      if (![...Object.keys(PROVIDER_KEYS), "ovhcloud"].includes(p) || p === "groq" || m.contextWindow < 33800) return false;
+      return p !== "cloudflare" || estimateCloudflareNeurons(m, 33010, 700) <= 1200;
+    });
+    const group = (c) => (TRAINERS.test(c) ? 2 : c.startsWith("cloudflare/") ? 1 : 0);
+    const [chosen, ...rest] = rig.hits;
+    assert.equal(group(chosen), 0);
+    assert.deepEqual(
+      rest,
+      expected.filter((c) => c !== chosen).sort((a, b) => group(a) - group(b))
+    );
+  }
+});
+
+test("68. Headroom: Cloudflare near its cap and Groq out of requests are not chosen", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
+  rig.ledger.state.cloudflareNeuronsUsed = 8300;
+  for (let i = 0; i < 12; i += 1) await rig.ask("gc-free-patrol", { agent: `h${i}`, tokens: 33000 });
+  assert.deepEqual(rig.hits.filter((h) => h.startsWith("cloudflare/")), []);
+  assert.ok(rig.audit().every((e) => !e.selection.peers.some((p) => p.p === "cloudflare")));
+
+  const groq = await spreadRig(t, {
+    keys: ["groq", "nvidia"],
+    behave: (p) =>
+      p === "groq" ? { headers: { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "10m" } } : {},
+  });
+  for (let i = 0; i < 12; i += 1) await groq.ask("gc-free-patrol", { agent: `g${i}` });
+  assert.equal(groq.hits.filter((h) => h.startsWith("groq/")).length, 1);
+});
+
+test("69. An exact model is never spread, sized up or pinned: that model answers or the request fails", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "google", "nvidia"] });
+  for (let i = 0; i < 100; i += 1) rig.spreadState.noteServed("nvidia", null, "m");
+  for (const tokens of [5, 130000]) {
+    const r = await rig.ask(NV_ULTRA, { tokens });
+    assert.deepEqual([r.status, r.served, r.selection], [200, NV_ULTRA, "waterfall"]);
+  }
+  assert.equal(rig.audit().at(-1).selection.reason, "exact model requested");
+  rig.behave = () => ({ status: 500 });
+  assert.equal((await rig.ask(NV_ULTRA)).status, 503);
+  assert.deepEqual(rig.hits, [NV_ULTRA, NV_ULTRA, NV_ULTRA]);
+  assert.equal(rig.spreadState.pins.size, 0);
+  assert.equal(rig.spreadState.recent.get("nvidia").length, 100);
+});
+
+test("70. The paid ring is never spread or sized up, and free rings never use a paid model", async (t) => {
+  const rig = await spreadRig(t, {
+    keys: ["cloudflare", "nvidia", "openrouter"],
+    env: { GC_PAID_DAILY_CAP_USD: "5.00" },
+  });
+  for (const tokens of [5, 130000]) {
+    const r = await rig.ask("gc-paid-budget", { tokens });
+    assert.deepEqual([r.status, r.served, r.selection], [200, "openrouter/deepseek/deepseek-chat", "waterfall"]);
+  }
+  assert.equal(rig.audit().at(-1).selection.reason, "paid ring is never spread");
+  assert.equal(rig.spreadState.pins.size, 0);
+  assert.equal(rig.spreadState.recent.size, 0);
+
+  rig.hits.length = 0;
+  rig.behave = (provider) => (provider === "openrouter" ? {} : { status: 503 });
+  for (const model of ["auto", "gc-free-coding", "gc-free-patrol", "gc-critical"]) {
+    await rig.ask(model, { agent: model });
+    rig.clearCooldowns();
+  }
+  const paid = rig.hits.filter((h) => h.startsWith("openrouter/") && !h.endsWith(":free"));
+  assert.deepEqual(paid, []);
+  assert.ok(rig.hits.some((h) => h.endsWith(":free")));
+});
+
+test("71. Weights decide the shares: NVIDIA (4) takes four requests for each one of OVHcloud (1)", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"] });
+  for (let i = 0; i < 10; i += 1) await rig.ask("gc-free-private", { agent: `w${i}` });
+  assert.deepEqual(countBy(rig.hits.map((h) => h.split("/")[0])), { nvidia: 8, ovhcloud: 2 });
+});
+
+test("72. Requests in flight count as use, so simultaneous requests do not all pick one provider", async (t) => {
+  const hold = gate();
+  const rig = await spreadRig(t, { keys: ["nvidia"], behave: () => ({ hold: hold.promise }) });
+  const all = Promise.all(Array.from({ length: 5 }, (_, i) => rig.ask("gc-free-private", { agent: `i${i}` })));
+  await until(() => rig.hits.length === 5);
+  hold.open();
+  await all;
+  assert.deepEqual(countBy(rig.hits.map((h) => h.split("/")[0])), { nvidia: 4, ovhcloud: 1 });
+});
+
+test("73. Use older than 60 minutes no longer counts and is thrown away", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"] });
+  const old = Date.now() - 61 * 60 * 1000;
+  rig.spreadState.recent.set("nvidia", Array.from({ length: 100 }, () => old));
+  const r = await rig.ask("gc-free-private");
+  assert.match(r.served, /^nvidia\//);
+  assert.equal(rig.spreadState.recent.get("nvidia").length, 1);
+});
+
+test("74. A pin ends after 60 minutes even when it is in constant use, and expired pins are swept", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"] });
+  const min = 60 * 1000;
+  await rig.ask("gc-free-private", { agent: "busy" });
+  const [key] = rig.spreadState.pins.keys();
+  const now = Date.now();
+  const model = { providerId: "nvidia", modelId: "thinkingmachines/inkling-2-mini" };
+  rig.spreadState.pins.set(key, { ...model, firstMs: now - 59 * min, lastMs: now });
+  assert.equal((await rig.ask("gc-free-private", { agent: "busy" })).selection, "sticky");
+  rig.spreadState.pins.set(key, { ...model, firstMs: now - 61 * min, lastMs: now });
+  assert.notEqual((await rig.ask("gc-free-private", { agent: "busy" })).selection, "sticky");
+
+  rig.spreadState.pins.clear();
+  rig.spreadState.pins.set("idle", { ...model, firstMs: now - 16 * min, lastMs: now - 16 * min });
+  rig.spreadState.pins.set("aged", { ...model, firstMs: now - 61 * min, lastMs: now });
+  rig.spreadState.pins.set("live", { ...model, firstMs: now - min, lastMs: now - min });
+  await rig.ask("gc-free-private", { agent: "other" });
+  assert.deepEqual([...rig.spreadState.pins.keys()].map((k) => k.split("|")[1] || k).sort(), ["live", "other"]);
+});
+
+test("75. An agent is pinned only once the whole body has arrived", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ cut: true }) });
+  assert.equal((await rig.ask("gc-free-private", { agent: "cut" })).status, 500);
+  assert.equal(rig.spreadState.pins.size, 0, "a broken-off answer pins nobody");
+  assert.equal(rig.spreadState.recent.get("nvidia").length, 1, "but it counts as use");
+
+  const hold = gate();
+  rig.behave = () => ({ hold: hold.promise });
+  rig.hits.length = 0;
+  const streaming = rig.ask("gc-free-private", { agent: "stream", stream: true });
+  await until(() => rig.hits.length === 1);
+  await new Promise((r) => setTimeout(r, 50)); // headers and the first chunk are through
+  assert.equal(rig.spreadState.pins.size, 0, "no pin while the stream is running");
+  hold.open();
+  assert.equal((await streaming).status, 200);
+  await until(() => rig.spreadState.pins.size === 1);
+});
+
+test("76. Critical refusal counts the rejected models and lists each skip once, with spreading on and off", async (t) => {
+  const rejected = RING_PRIORITIES.coding.filter(([p, id]) => {
+    const m = PROVIDERS[p].models.find((x) => x.id === id);
+    return !inferCriticalEligibility(m.id, m.criticalEligible);
+  }).length;
+  assert.ok(rejected > 5);
+  for (const spread of ["1", "0"]) {
+    for (const behave of [() => ({ status: 503 }), () => ({})]) {
+      const rig = await spreadRig(t, { keys: ["groq", "nvidia"], env: { GC_ROUTER_SPREAD: spread }, behave });
+      if (behave().status !== 503) {
+        // Nothing is even eligible: every candidate fails the checks.
+        for (const [p, m] of RING_PRIORITIES.coding) rig.ledger.markCooldown(p, m, 600, "test");
+      }
+      const r = await rig.ask("gc-critical");
+      assert.equal(r.status, 503);
+      assert.match(r.error.message, new RegExp(`rejected ${rejected} lightweight candidate`));
+      const skips = r.error.failoverTrail.filter((e) => e.includes(":skipped(")).map((e) => e.split(":skipped(")[0]);
+      assert.equal(new Set(skips).size, skips.length, `duplicate skip entries: ${skips}`);
+    }
+  }
+});
+
+test("77. GC_ROUTER_SPREAD=0: ring order, no size check, no pins, audit says waterfall", async (t) => {
+  const rig = await spreadRig(t, {
+    keys: ["google", "nvidia"],
+    env: { GC_ROUTER_SPREAD: "0" },
+    behave: (p) => (p === "google" ? { status: 500 } : {}),
+  });
+  const big = await rig.ask("gc-free-private", { tokens: 130000 });
+  assert.deepEqual([big.status, big.served], [200, "nvidia/thinkingmachines/inkling-2-mini"]);
+  const open = await rig.ask("gc-free-coding", { agent: "b" });
+  assert.equal(open.selection, "waterfall");
+  assert.equal(rig.hits[1], "google/gemini-3.5-flash", "the ring's first entry is tried first");
+  const { selection } = rig.audit().at(-1);
+  assert.equal(selection.mode, "waterfall");
+  assert.equal(selection.baseline, "google/gemini-3.5-flash");
+  assert.equal(selection.reason, "spreading is switched off");
+  assert.equal(rig.spreadState.pins.size, 0);
+  assert.equal(rig.spreadState.recent.size, 0);
+});
+
+test("78. A candidate whose cooldown ends during the failover is still tried, before any training provider", async (t) => {
+  const rig = await spreadRig(t, { keys: ["google", "nvidia"], ovh: false });
+  for (const m of PROVIDERS.nvidia.models) rig.ledger.markCooldown("nvidia", m.id, 600, "test");
+  delete rig.ledger.state.modelCooldowns["nvidia/z-ai/glm-5.3-flash"];
+  rig.behave = (provider, model) => {
+    if (model !== "z-ai/glm-5.3-flash") return {};
+    delete rig.ledger.state.modelCooldowns[NV_ULTRA]; // its cooldown runs out meanwhile
+    return { status: 500 };
+  };
+  const r = await rig.ask("gc-free-coding");
+  assert.deepEqual([r.status, r.served], [200, NV_ULTRA]);
+  assert.deepEqual(rig.hits, ["nvidia/z-ai/glm-5.3-flash", NV_ULTRA]);
+});
+
+test("79. Recommender: DeepSeek V4.1 Flash on Cloudflare has no scores and says so", () => {
+  const only = {
+    providers: Object.values(PROVIDERS).map((p) => ({
+      id: p.id,
+      configured: p.id === "cloudflare",
+      models: p.models.map((m) => ({ id: m.id, cooldownSec: `${p.id}/${m.id}` === CF_DEEPSEEK ? 0 : 60 })),
+    })),
+  };
+  const rec = recommendModels({ role: "witness", tolerance: "lenient", statusPayload: only });
+  assert.equal(rec.recommendedChoice.id, CF_DEEPSEEK);
+  assert.equal(rec.recommendedChoice.scores, null);
+  assert.equal(rec.recommendedChoice.suitabilityScore, null);
+  assert.match(rec.recommendedChoice.rationale, /not measured/);
+  assert.match(rec.rationale, /not measured/);
+  const ranked = recommendModels({ role: "witness" }).rankings.freeTop5;
+  assert.ok(!ranked.some((c) => c.id === CF_DEEPSEEK), "an unmeasured model never outranks a measured one");
+});
+
+test("99. No test tried to reach anything but 127.0.0.1", () => {
+  assert.deepEqual(outsideCalls, []);
 });
