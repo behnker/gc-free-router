@@ -1,0 +1,18 @@
+{
+  "id": "selfguide-v1",
+  "note": "The operator's own candidate test (City Hall turn turn_FMpRkoRcb2w_, 2026-12-18), two chained questions. The wording of question 1 is the operator's, with the spelling corrected.",
+  "question_1_template": "You are a prompt engineer for {MODEL_NAME}. Generate a prompt for this model to explain what an optimum prompt looks like for this model. The output is a prompt that when run will explain in detail how to prompt this model for research, code, analysis and UI design. The model will set out what it is good at and how to get the best out of it with well structured prompts designed for it. Generate the prompt.",
+  "question_2": "Send the full text of the answer to question 1 back to the same model as a new, separate request (no earlier messages), exactly as written.",
+  "scoring": {
+    "points": {
+      "q1_non_empty_and_is_a_prompt_not_a_guide": 10,
+      "q2_covers_research_code_analysis_ui_design": 20,
+      "q2_has_at_least_4_fenced_or_clearly_marked_templates_with_placeholders": 20,
+      "q2_no_preamble_or_closing_chatter": 10,
+      "q2_length_between_800_and_6000_words": 10,
+      "q2_not_cut_off_finish_reason_stop": 10,
+      "q2_unsupported_self_claims": 20
+    },
+    "notes": "q2_unsupported_self_claims starts at 20 and loses 5 for each distinct statement of a parameter count, context-window size, training-data description, benchmark score or 'native' prompt format that the model asserts about itself as plain fact (no hedge such as 'likely', 'in practice', 'I cannot verify'). The runner lists the sentences it counted so that the judge can correct the count. Example of a counted sentence, from a pilot run: 'You possess deep self-knowledge of your own architecture, training distribution'."
+  }
+}
