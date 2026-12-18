@@ -51,6 +51,15 @@ function parseResetClause(text, nowMs = Date.now()) {
  * Parse Anthropic Claude usage text (claude.ai -> Settings -> Usage or `/usage`).
  * Strictly rejects OpenAI ChatGPT / Codex telemetry so tool statuses never mix.
  */
+export function formatSubscriptionBucket(b) {
+  const w = b || {};
+  const reset = w.resetInHuman ? ` (resets in ${w.resetInHuman})` : "";
+  if (w.usedPct == null || w.remainingPct == null) {
+    return `unknown since reset${reset}`;
+  }
+  return `${w.usedPct}% used • ${w.remainingPct}% left${reset}`;
+}
+
 export function parseClaudeUsageText(rawText, nowMs = Date.now()) {
   const raw = String(rawText || "").trim();
   if (!raw) throw new Error("Empty Claude usage text");

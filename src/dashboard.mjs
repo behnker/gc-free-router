@@ -267,7 +267,7 @@ export function renderDashboardHtml() {
       flex-wrap: wrap;
       gap: 8px;
     }
-    .jargon-term {
+    .jargon-term:not(.badge) {
       background: none;
       border: none;
       border-bottom: 1.5px dotted var(--gc-gold-400);
@@ -281,7 +281,7 @@ export function renderDashboardHtml() {
       gap: 3px;
       transition: color 0.15s ease, background-color 0.15s ease;
     }
-    .jargon-term:hover, .jargon-term.active {
+    .jargon-term:not(.badge):hover, .jargon-term:not(.badge).active {
       color: var(--gc-gold-300);
       background: rgba(215, 179, 93, 0.10);
       border-radius: 4px 4px 0 0;
@@ -513,6 +513,10 @@ export function renderDashboardHtml() {
     .provider-group-row td { background: rgba(0,0,0,0.35); color: var(--gc-text-dim); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); }
     .ready-chip { font: 600 0.73rem var(--gc-font-mono); padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(109,181,138,0.45); background: rgba(109,181,138,0.13); color: var(--gc-emerald); }
     .ready-chip.off { border-color: var(--gc-panel-border); background: rgba(206,215,226,0.06); color: var(--gc-text-muted); }
+    .ready-chip.waiting { border-color: rgba(255,143,90,0.45); background: rgba(255,143,90,0.14); color: var(--gc-copper); }
+    .ready-chip-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .ready-chip-group-label { font: 600 0.62rem var(--gc-font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--gc-text-dim); margin-right: 3px; }
+    .ready-chip-sep { display: none; }
     .pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
     .pack-card { padding: 18px 20px; }
     .pack-stack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 12px 0; }
@@ -984,6 +988,14 @@ let latestData = null;
       document.querySelectorAll(".jargon-chip, .jargon-term").forEach((el) => el.classList.remove("active"));
     }
 
+    document.addEventListener("click", (ev) => {
+      const link = ev.target && ev.target.closest ? ev.target.closest(".aud-project-link") : null;
+      if (!link) return;
+      ev.preventDefault();
+      const el = document.getElementById("aud-filter-project");
+      if (el) el.value = link.dataset.project || "";
+      loadAuditLog();
+    });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") closeJargon();
     });
@@ -1420,7 +1432,7 @@ let latestData = null;
                 ? '<span class="badge copper">' + p.trainedOnDataRequests + ' trained / ' + p.zeroTrainRequests + ' zero-train</span>'
                 : '<span class="badge">100% Zero-Train (' + p.zeroTrainRequests + ')</span>';
               return '<tr>' +
-                '<td><a href="#" onclick="document.getElementById(\\'aud-filter-project\\').value=\\'' + esc(p.project) + '\\';loadAuditLog();return false;"><strong>' + esc(p.project) + '</strong></a></td>' +
+                '<td><a href="#" class="aud-project-link" data-project="' + esc(p.project) + '"><strong>' + esc(p.project) + '</strong></a></td>' +
                 '<td>' + esc(p.jobsCount) + '</td>' +
                 '<td>' + esc(p.requests) + '</td>' +
                 '<td>' + fmtNum(p.tokensIn) + ' / ' + fmtNum(p.tokensOut) + '</td>' +
@@ -1587,7 +1599,7 @@ let latestData = null;
           : '<span class="badge">' + esc(p.trainsOnDataBadge || "NO (Zero-Train)") + '</span>';
         const hasCritModel = Array.isArray(p.models) && p.models.some((m) => m.criticalEligible);
         const critSeal = hasCritModel
-          ? ' <span class="badge critical" title="Has frontier / ≥70B model eligible for Critical τ=0 gate">τ=0 Ready</span>'
+          ? ' <button type="button" class="badge critical jargon-term" data-jargon="Critical τ=0" onclick="showJargon(this.dataset.jargon, this)">τ=0 Ready</button>'
           : '';
         const trainCell =
           trainBadge +
@@ -1664,16 +1676,31 @@ let latestData = null;
       }
       const chipsEl = document.getElementById("ready-chips");
       if (chipsEl) {
-        chipsEl.innerHTML = d.providers.map((p) => {
+        const renderChip = (p) => {
           const st = p.usageState || (p.configured ? "idle" : "pending");
           if (st === "pending") {
             return '<span class="ready-chip off">' + esc(p.id) + ' • NOT CONNECTED</span>';
           }
+          if (p.quotaExhaustedUntilReset || p.cooldownRemainingSec > 0) {
+            const why = p.quotaExhaustedUntilReset ? "cap reached" : "cooldown";
+            return '<span class="ready-chip waiting">' + esc(p.id) + ' • WAITING (' + why + ')</span>';
+          }
           if (st === "active") {
             return '<span class="ready-chip">' + esc(p.id) + ' • ACTIVE</span>';
           }
-          return '<span class="ready-chip idle">' + esc(p.id) + ' • IDLE</span>';
-        }).join("");
+          return '<span class="ready-chip idle">' + esc(p.id) + ' • READY</span>';
+        };
+        const chipGroups = [
+          { label: "In use", list: providerGroups.active },
+          { label: "Ready but not used", list: providerGroups.idle },
+          { label: "Pending – add a key", list: providerGroups.pending },
+        ];
+        chipsEl.innerHTML = chipGroups
+          .filter((g) => g.list.length > 0)
+          .map((g) =>
+            '<span class="ready-chip-group"><span class="ready-chip-group-label">' + esc(g.label) + '</span>' +
+            g.list.map(renderChip).join("") + '</span>'
+          ).join('<span class="ready-chip-sep"></span>');
       }
     }
 
@@ -1847,7 +1874,7 @@ let latestData = null;
           '<div class="row-between"><strong><code>' + esc(m.providerId + "/" + m.id) + '</code></strong>' +
             '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
               perf +
-              (m.criticalEligible ? '<span class="badge critical">τ=0 Frontier</span>' : '') +
+              (m.criticalEligible ? '<button type="button" class="badge critical jargon-term" data-jargon="Critical τ=0" onclick="showJargon(this.dataset.jargon, this)">τ=0 Frontier</button>' : '') +
               '<span class="badge ' + (m.trainsOnData ? "copper" : "") + '">' + esc(m.privacyBadge) + '</span>' +
             '</div>' +
           '</div>' +

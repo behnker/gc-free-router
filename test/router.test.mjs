@@ -1445,7 +1445,7 @@ test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status
   const ledgerFile = path.join(tmpDir, "ledger.json");
   const { createRouterServer: createServer } = await import("../src/server.mjs");
   const { loadEnv } = await import("../src/env.mjs");
-  const env = loadEnv(envFile);
+  const env = loadEnv(envFile, { ...BLANK_PROVIDER_KEYS, NVIDIA_API_KEY: "nv-test", GROQ_API_KEY: "gq-test" });
   const { server, ledger } = createServer({
     envFilePath: envFile,
     ledgerFilePath: ledgerFile,
@@ -1487,6 +1487,24 @@ test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status
   } finally {
     await stopServer(server);
   }
+});
+
+test("26. formatSubscriptionBucket prints unknown since reset for null figures", async () => {
+  const { formatSubscriptionBucket } = await import("../src/accounts.mjs");
+  assert.equal(formatSubscriptionBucket({ usedPct: null, remainingPct: null, resetInHuman: "136h 43m" }), "unknown since reset (resets in 136h 43m)");
+  assert.equal(formatSubscriptionBucket({ usedPct: null, remainingPct: null }), "unknown since reset");
+  assert.equal(formatSubscriptionBucket({ usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" }), "72% used • 28% left (resets in 7d 0h)");
+});
+
+test("27. Chips group providers in view order with waiting state (B2)", async () => {
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  assert.ok(html.includes("In use"), "chip groups render the In use group");
+  assert.ok(html.includes("Ready but not used"), "chip groups render the Ready group");
+  assert.ok(html.includes("Pending – add a key"), "chip groups render the Pending group");
+  assert.ok(html.includes("WAITING ("), "chips show waiting in plain words");
+  assert.ok(html.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
+  assert.ok(!html.includes("aud-filter-project\\').value="), "no inline splice of project names into handlers");
 });
 
 test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors in emitted page)", async () => {

@@ -61,7 +61,7 @@ gc freerouter add-key nvidia
 
 ---
 
-## Virtual Smart Model IDs & CC-TS Quality-Tolerance Gates (`v2.1.0`)
+## Virtual Smart Model IDs & Quality-Tolerance Gates (`v2.3.2`)
 
 - `gc-free-coding` *(alias: `auto`)* — Heavy coding & review waterfall for Polecats and Refinery (`$0.00`)
 - `gc-free-patrol` — Ultra-fast, low-Neuron waterfall for Witness, Deacon, and Dogs (`$0.00`)
@@ -69,7 +69,7 @@ gc freerouter add-key nvidia
 - `gc-critical` — Enforces **`Critical (τ = 0)`** no-downgrade quality gate: admits only `criticalEligible: true` frontier / `≥70B` / `120B` models and returns `503 CRITICAL_QUALITY_GATE_EXHAUSTED` rather than silently downgrading to a small/flash model (`$0.00`)
 - `gc-paid-budget` — Opt-in budgeted OpenRouter tier (locked at `$0.00` until enabled via `gc freerouter set-budget <usd>`)
 
-Pass a CC-TS quality-loss tolerance class on any call via `x-gc-tolerance: critical|strict|moderate|lenient` or `Authorization: Bearer gcctx|project=<rig>|job=<bead>|tolerance=critical`. Every audited call and `/v1/recommend` verdict includes a plain-English `rationale` plus `provider-forge` `formulaMetadata` (`gc.run_target`, `gc.provider`, `gc.model`, `gc.tolerance`) and a ready-to-paste `gc bd update <bead-id> --set-metadata ...` command.
+Pass a quality-loss tolerance class on any call via `x-gc-tolerance: critical|strict|moderate|lenient` or `Authorization: Bearer gcctx|project=<rig>|job=<bead>|tolerance=critical`. Every audited call and `/v1/recommend` verdict includes a plain-English `rationale` plus `provider-forge` `formulaMetadata` (`gc.run_target`, `gc.provider`, `gc.model`, `gc.tolerance`) and a ready-to-paste `gc bd update <bead-id> --set-metadata ...` command.
 
 Open `http://127.0.0.1:4010/` in any browser for the **Gas City Steampunk-Glassmorphic Live Cockpit** (complete with **Steampunk Night / Daylight Paper** theme toggle and clickable plain-English jargon tooltips).
 
