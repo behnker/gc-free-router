@@ -1,11 +1,13 @@
-// src/dashboard.mjs — Gas City Steampunk-Glassmorphic Calm + Operator Cockpit for gc-free-router v2.2.0
+import { VERSION } from "./version.mjs";
+
+// src/dashboard.mjs — Gas City Steampunk-Glassmorphic Calm + Operator Cockpit for gc-free-router
 export function renderDashboardHtml() {
   return `<!doctype html>
 <html lang="en" data-theme="night">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>gc-free-router v2.2.0 • Calm Cockpit, Activity Packs, Model Encyclopedia &amp; Dream Teams</title>
+  <title>gc-free-router v${VERSION} • Calm Cockpit, Activity Packs, Model Encyclopedia &amp; Dream Teams</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Saira:wght@500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -485,7 +487,7 @@ export function renderDashboardHtml() {
     a { color: var(--gc-sky); text-decoration: none; }
     a:hover { text-decoration: underline; }
   
-    /* v2.2.0 — Calm Simple View vs Operator Telemetry View, 6 Tabs, Activity Packs, Encyclopedia, Dream Team & Standalone */
+    /* v2.3.2 — Calm Simple View vs Operator Telemetry View, 6 Tabs, Activity Packs, Encyclopedia, Dream Team & Standalone */
     .version-pill { font-family: var(--gc-font-mono); font-size: 0.72rem; color: var(--gc-gold-300); border: 1px solid rgba(215,179,93,0.45); background: rgba(215,179,93,0.12); padding: 3px 10px; border-radius: 999px; letter-spacing: 0.08em; }
     .seg-switch { display: inline-flex; border: 1px solid var(--gc-panel-border); border-radius: 10px; overflow: hidden; background: var(--gc-input-bg); }
     .seg-switch button { border: none; background: transparent; color: var(--gc-text-muted); font: 600 0.8rem var(--gc-font-sans); padding: 8px 14px; cursor: pointer; transition: background .15s ease, color .15s ease; }
@@ -535,7 +537,7 @@ export function renderDashboardHtml() {
       <div>
         <div class="brand-eyebrow">Gas City &amp; Universal Standalone AI Dispatch Cockpit</div>
         <h1>
-          gc-free-router v2.2.0 <span class="version-pill">CALM + OPERATOR UX</span>
+          gc-free-router v${VERSION} <span class="version-pill">CALM + OPERATOR UX</span>
           <span class="badge" id="policy-badge">ONLINE • STRICT $0.00 ONLY</span>
         </h1>
         <div class="card-sub">
@@ -800,7 +802,7 @@ const freerouter = createOpenAICompatible({
         <div class="glass-panel card">
           <h2>
             <span>Role, Task &amp; <button type="button" class="jargon-term" onclick="showJargon('Critical τ=0', this)">Quality Gate</button> Recommender</span>
-            <span class="badge info">CC-TS + provider-forge</span>
+            <span class="badge info">provider-forge</span>
           </h2>
           <div class="controls">
             <select class="inp" id="rec-role" onchange="loadRecommendation()">
@@ -960,30 +962,7 @@ let latestData = null;
       try {
         localStorage.setItem("gascity:theme", next);
       } catch (e) {}
-      async function calibrateTool(provider) {
-      const label = provider === "claude"
-        ? "Paste your Anthropic Claude usage block (Ultra / Fable % from claude.ai Settings -> Usage):"
-        : "Paste your OpenAI ChatGPT / Codex usage block (5-hour limit / Weekly limit %):";
-      const text = window.prompt(label, "");
-      if (!text || !text.trim()) return;
-      try {
-        const resp = await fetch("/v1/accounts/calibrate", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider, text }),
-        });
-        const data = await resp.json();
-        if (!resp.ok || !data.ok) {
-          window.alert("Calibration rejected: " + (data?.error?.message || resp.status));
-          return;
-        }
-        await refresh(true);
-      } catch (err) {
-        window.alert("Calibration failed: " + err.message);
-      }
-    }
-
-    syncThemeButtonLabel();
+      syncThemeButtonLabel();
     }
 
     function showJargon(termKey, triggerEl) {

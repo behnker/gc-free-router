@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
 import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
+import { VERSION } from "./version.mjs";
 import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
   PROVIDERS,
@@ -93,7 +94,7 @@ async function runStatus() {
   }
 
   const pb = output.paidBudget || { enabled: false, dailyCapUsd: 0, spentTodayUsd: 0 };
-  console.log("=== Gas City Model, Spend & Policy Cockpit (gc-free-router v2.3.1) ===");
+  console.log(`=== Gas City Model, Spend & Policy Cockpit (gc-free-router v${VERSION}) ===`);
   console.log(
     `Daemon:       ${
       daemon.running

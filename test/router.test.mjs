@@ -1038,7 +1038,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     const html = await resp.text();
 
     // v2.1.0 / v2.2.0 header & Google Fonts
-    assert.match(html, /gc-free-router v2\.[12]\.0/);
+    assert.match(html, /gc-free-router v2\.3\.2/);
     assert.match(html, /Space\+Grotesk/);
     assert.match(html, /Saira/);
     assert.match(html, /IBM\+Plex\+Mono/);
@@ -1175,8 +1175,8 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
     const data = await resp.json();
     const entries = Object.values(data.results);
     assert.equal(entries.length, 6);
-    const fr = entries.find((e) => /FreeRouter v2\.2/i.test(e.label));
-    assert.ok(fr, "Expected FreeRouter v2.2 entry in benchmark results");
+    const fr = entries.find((e) => /FreeRouter v2\.3/i.test(e.label));
+    assert.ok(fr, "Expected FreeRouter v2.3 entry in benchmark results");
     assert.equal(fr.qualityGatePassPct, 100);
     assert.equal(fr.privacyCompliancePct, 100);
     assert.equal(fr.simulatedDailyCostUsd, 0);
@@ -1195,7 +1195,7 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
 test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and package.json bin entries without Gas City dependency", async () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.2.0");
+  assert.equal(pkg.version, "2.3.2");
   assert.ok(pkg.bin && pkg.bin["gc-free-router"] === "./src/cli.mjs");
   assert.ok(pkg.bin && pkg.bin["gc-freerouter-server"] === "./src/server.mjs");
   assert.equal(pkg.dependencies, undefined);
@@ -1254,10 +1254,13 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   assert.throws(() => parseClaudeUsageText(codexText, nowMs), /Tool mismatch/);
   assert.throws(() => parseCodexUsageText(claudeText, nowMs), /Tool mismatch/);
 
-  // Auto roll-forward after reset time passes
+  // After reset passes: current figure unknown, not silently reset to 100%
   const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
-  assert.equal(afterReset[0].remainingPct, 100);
+  assert.equal(afterReset[0].remainingPct, null);
+  assert.equal(afterReset[0].usedPct, null);
   assert.equal(afterReset[0].rolledAfterReset, true);
+  assert.equal(afterReset[0].stale, true);
+  assert.equal(afterReset[0].source, "manual-paste");
 
   // Separate keys in calibration store
   const tmpCal = path.join(os.tmpdir(), `gc-cal-${Date.now()}.json`);
@@ -1267,4 +1270,165 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   assert.equal(saved.claude.buckets[0].usedPct, 72);
   assert.equal(saved.codex.buckets[0].remainingPct, 100);
   fs.rmSync(tmpCal, { force: true });
+});
+
+test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons, gate explanation, provider grouping", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-accept-"));
+  const { createRouterServer: createServer } = await import("../src/server.mjs");
+  const { server } = createServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+  });
+  const port = await startServer(server);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(resp.status, 200);
+    const html = await resp.text();
+    assert.match(html, /Unknown since reset/);
+    assert.ok(!html.includes("Sync Claude Usage"), "must not still say Sync Claude Usage");
+
+    const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+    const rendered = renderDashboardHtml();
+
+    // Issue 4: dictionary keys exist and triggers match; no CC-TS
+    const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
+    assert.ok(dictMatch, "JARGON_DICTIONARY must be present");
+    const JARGON_DICTIONARY = new Function("return " + dictMatch[1])();
+    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient", "The τ number"]) {
+      assert.ok(JARGON_DICTIONARY[key], `dictionary missing ${key}`);
+    }
+    for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
+      assert.ok(!String(info.body).includes("CC-TS"), `dictionary body for ${key} must not mention CC-TS`);
+    }
+    for (const m of rendered.matchAll(/showJargon\('([^']+)'/g)) {
+      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
+    }
+    assert.match(rendered, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
+
+    // Issue 5: no inline JSON-in-handler; copy path is data-snippet
+    assert.ok(!/onclick="[^"]*' \+ JSON\.stringify\(/.test(rendered), "inline JSON must not be spliced into onclick");
+    assert.match(rendered, /data-snippet=/);
+    assert.match(rendered, /copyRawText\(this\.dataset\.snippet, this\)/);
+    assert.match(rendered, /execCommand\("copy"\)/);
+    const copyHelpers = rendered.slice(rendered.indexOf("function copyRawText"), rendered.indexOf("function copyTextEl"));
+    assert.ok(!copyHelpers.includes(".catch(() => {})"), "copy helpers must not swallow errors silently");
+
+    // Issue 2: usedFillPct semantics
+    const fnMatch = rendered.match(/function usedFillPct\(b\)[\s\S]*?\n    \}/);
+    assert.ok(fnMatch, "usedFillPct must exist");
+    const usedFillPct = new Function("return " + fnMatch[0])();
+    assert.equal(usedFillPct({ remainingPct: 4.6 }), 95.4);
+    assert.equal(usedFillPct({ usedPct: 72, remainingPct: 28 }), 72);
+    assert.equal(usedFillPct({ usedPct: null, remainingPct: null }), null);
+
+    // Issue 2: bars must not fill with remainingPct
+    assert.ok(!rendered.includes("style=\"width:' + Math.min(100, pct)"), "bars must not fill with remainingPct");
+
+    // Issue 4: renderToleranceBadge produces a clickable button
+    const badgeStart = rendered.indexOf("function renderToleranceBadge");
+    const badgeEnd = rendered.indexOf("function fmtCountdownMs");
+    const badgeSeg = rendered.slice(badgeStart, badgeEnd);
+    assert.ok(badgeSeg.length > 0, "renderToleranceBadge must exist");
+    assert.match(badgeSeg, /showJargon\(/);
+
+    // Issue 3: groupProviders ordering
+    const groupMatch = rendered.match(/function groupProviders\(list\)[\s\S]*?\n      \}/);
+    assert.ok(groupMatch, "groupProviders must exist");
+    const groupProviders = new Function("return " + groupMatch[0])();
+    const list = [
+      { id: "a", name: "A", configured: true, usageState: "active", requestsToday: 5 },
+      { id: "b", name: "B", configured: true, usageState: "active", requestsToday: 20 },
+      { id: "c", name: "C", configured: true, usageState: "idle", requestsToday: 0 },
+      { id: "d", name: "D", configured: false, usageState: "pending", requestsToday: 0 },
+    ];
+    const groups = groupProviders(list);
+    assert.deepEqual(groups.active.map((p) => p.id), ["b", "a"]);
+    assert.deepEqual(groups.idle.map((p) => p.id), ["c"]);
+    assert.deepEqual(groups.pending.map((p) => p.id), ["d"]);
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test("23. Acceptance: honest telemetry figures and null handling", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v23-honesty-"));
+  const calFile = path.join(tmpDir, "cal.json");
+  const { parseClaudeUsageText, parseCodexUsageText, hydrateCalibratedBuckets, saveSubscriptionCalibration, collectClaudeSubscription } = await import("../src/accounts.mjs");
+  const nowMs = new Date("2026-12-19T10:30:00+01:00").getTime();
+
+  // A: after reset, no invented 100%
+  const claudeText = [
+    "Your usage",
+    "Ultra",
+    "On track.",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "72%",
+    "Fable",
+    "Up to 50% of your weekly limit",
+    "Resets at 1:00 PM",
+    "Now: day 7 of 7",
+    "20% of Fable limit",
+  ].join("\n");
+  const claude = parseClaudeUsageText(claudeText, nowMs);
+  const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
+  assert.equal(afterReset[0].usedPct, null);
+  assert.equal(afterReset[0].remainingPct, null);
+  assert.equal(afterReset[0].stale, true);
+
+  // B: collectClaudeSubscription with a fresh paste → source + ageSec
+  saveSubscriptionCalibration("claude", claudeText, calFile, nowMs);
+  const live = await collectClaudeSubscription(nowMs, calFile);
+  for (const b of live.buckets) {
+    assert.equal(b.source, "manual-paste");
+    assert.ok(typeof b.ageSec === "number" && b.ageSec >= 0, "ageSec must be numeric");
+  }
+
+  // C: unqualified % means used for Codex
+  const codex = parseCodexUsageText("5-hour limit\n30%\nWeekly limit\n10%", nowMs);
+  assert.equal(codex.buckets[0].usedPct, 30);
+  assert.equal(codex.buckets[1].usedPct, 10);
+  assert.equal(codex.buckets[0].remainingPct, 70);
+});
+
+test("24. Acceptance: buildStatusPayload groups by usageState and GET /v1/status exposes it", async () => {
+  const { buildStatusPayload } = await import("../src/router.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v23-state-"));
+  const envFile = path.join(tmpDir, ".env");
+  fs.writeFileSync(envFile, "NVIDIA_API_KEY=nv-test\nGROQ_API_KEY=gq-test\n");
+  const ledgerFile = path.join(tmpDir, "ledger.json");
+  const { createRouterServer: createServer } = await import("../src/server.mjs");
+  const { loadEnv } = await import("../src/env.mjs");
+  const env = loadEnv(envFile);
+  const { server, ledger } = createServer({
+    envFilePath: envFile,
+    ledgerFilePath: ledgerFile,
+    accountsCache: null,
+  });
+  try {
+    ledger.state.providers["nvidia"].requestsToday = 3;
+    ledger.state.providers["groq"].requestsToday = 0;
+    ledger.state.providers["nvidia"].lastUsedModel = "zai/glm-4.7";
+    const payload = buildStatusPayload(env, ledger);
+    const byId = new Map(payload.providers.map((p) => [p.id, p]));
+    assert.equal(byId.get("nvidia").usageState, "active");
+    assert.equal(byId.get("groq").usageState, "idle");
+    assert.equal(byId.get("zai").usageState, "pending");
+    assert.equal(byId.get("nvidia").usageState, "active");
+    // GET /v1/status exposes the same
+    const port = await startServer(server);
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/v1/status`);
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      for (const p of body.providers) {
+        assert.ok(["active", "idle", "pending"].includes(p.usageState), `usageState missing on ${p.id}`);
+      }
+    } finally {
+      await stopServer(server);
+    }
+  } finally {
+    await stopServer(server);
+  }
 });
