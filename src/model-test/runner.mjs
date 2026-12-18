@@ -162,7 +162,9 @@ export class Runner {
 
       lastResponse = resp;
       const servedBy = resp.headers["x-gc-model"] || resp.headers["x-gc_model"] || null;
-      const mismatch = servedBy && String(servedBy).trim() !== String(this.model).trim();
+      const served = servedBy ? String(servedBy).trim() : null;
+      const askedBare = String(this.model).split("/").pop();
+      const mismatch = served && served !== String(this.model).trim() && served !== askedBare;
 
       this._record(reqId, stage, requestBody, resp, {
         servedBy: servedBy || null,
