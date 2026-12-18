@@ -1282,10 +1282,13 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   assert.throws(() => parseClaudeUsageText(codexText, nowMs), /Tool mismatch/);
   assert.throws(() => parseCodexUsageText(claudeText, nowMs), /Tool mismatch/);
 
-  // Auto roll-forward after reset time passes
+  // After reset passes: current figure unknown, not silently reset to 100%
   const afterReset = hydrateCalibratedBuckets(claude, nowMs + 4 * 3600 * 1000);
-  assert.equal(afterReset[0].remainingPct, 100);
+  assert.equal(afterReset[0].remainingPct, null);
+  assert.equal(afterReset[0].usedPct, null);
   assert.equal(afterReset[0].rolledAfterReset, true);
+  assert.equal(afterReset[0].stale, true);
+  assert.equal(afterReset[0].source, "manual-paste");
 
   // Separate keys in calibration store
   const tmpCal = path.join(os.tmpdir(), `gc-cal-${Date.now()}.json`);
