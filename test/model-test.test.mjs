@@ -337,6 +337,7 @@ test("probes leave a thinking model room to think", () => {
   for (const { key, body } of buildProbes()) assert.ok(body.max_tokens >= 2000, key);
   assert.equal(STAGE_LIMITS.selfguide.max_tokens, 6000);
   assert.equal(STAGE_LIMITS.selfguide2.max_tokens, 12000);
+  assert.equal(STAGE_LIMITS.press.max_tokens, 16000);
 });
 
 // ---------- a mock of the router ----------
