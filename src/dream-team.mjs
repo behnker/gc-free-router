@@ -11,7 +11,7 @@ export const DEFAULT_DREAM_TEAM_PRESETS = [
     architect: { role: "architect", tool: "agy", model: "Gemini 4 Neon", note: "1M-context architecture" },
     sprinter: { role: "sprinter", tool: "codex", model: "ChatGPT Codex", note: "Autonomous implementation" },
     heavyLifter: { role: "heavyLifter", tool: "claude", model: "Claude Opus", note: "Critical architecture" },
-    scout: { role: "scout", tool: "free", modelId: "@cf/meta/llama-3.1-8b-instruct-fast", note: "High-RPM triage" },
+    scout: { role: "scout", tool: "free", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "High-RPM triage" },
     creative: { role: "creative", tool: "free", modelId: "@cf/zai-org/glm-5.3", note: "Visual & copy" },
   },
   {
@@ -35,7 +35,7 @@ export const DEFAULT_DREAM_TEAM_PRESETS = [
     architect: { role: "architect", tool: "agy", model: "Gemini 4 Neon", note: "Storyboard & 1M-context project" },
     sprinter: { role: "sprinter", tool: "codex", model: "ChatGPT Codex", note: "Remotion TSX" },
     heavyLifter: { role: "heavyLifter", tool: "free", modelId: "gemini-3.5-flash", note: "1M-context review" },
-    scout: { role: "scout", tool: "free", modelId: "@cf/meta/llama-3.1-8b-instruct-fast", note: "Fast triage" },
+    scout: { role: "scout", tool: "free", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Fast triage" },
     creative: { role: "creative", tool: "agy", model: "Gemini 4 Neon", note: "Veo 3.1/Kling prompts" },
   },
 ];

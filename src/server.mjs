@@ -5,7 +5,7 @@ import { VERSION } from "./version.mjs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { pipeline, Readable } from "node:stream";
 import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
 import {
   AuditStore,
@@ -26,6 +26,7 @@ import {
 } from "./dream-team.mjs";
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
+import { SpreadState } from "./spread.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
@@ -77,6 +78,7 @@ export function createRouterServer(options = {}) {
   const timeoutMs = options.timeoutMs || 45000;
 
   const ledger = options.ledger || new QuotaLedger(ledgerFilePath);
+  const spreadState = options.spreadState || new SpreadState();
   const inflightTracker = options.inflightTracker || new InflightTracker();
   const auditStore = options.auditStore || new AuditStore(auditFilePath);
   const policyStore =
@@ -525,6 +527,13 @@ export function createRouterServer(options = {}) {
             );
             return;
           }
+          // Stops the local request after the time limit or as soon as the client has left.
+          const localAbort = new AbortController();
+          const localTimer = setTimeout(() => localAbort.abort(), Math.max(timeoutMs, 180_000));
+          res.once("close", () => {
+            clearTimeout(localTimer);
+            localAbort.abort();
+          });
           try {
             const keyHeaders = { "content-type": "application/json" };
             if (localStat.mode === "supervised" && localAiSupervisor.keyFile) {
@@ -535,12 +544,11 @@ export function createRouterServer(options = {}) {
                 if (tok) keyHeaders.authorization = `Bearer ${tok}`;
               } catch {}
             }
-            const localTimeoutMs = Math.max(timeoutMs, 180_000);
             const upResp = await fetch(`${localStat.endpoint}/chat/completions`, {
               method: "POST",
               headers: keyHeaders,
               body: JSON.stringify(parsedBody),
-              signal: AbortSignal.timeout(localTimeoutMs),
+              signal: localAbort.signal,
             });
             const ct = upResp.headers.get("content-type") || "application/json";
             res.writeHead(upResp.status, {
@@ -549,11 +557,13 @@ export function createRouterServer(options = {}) {
               "x-gc-cost-usd": "0.000000",
             });
             if (upResp.body) {
-              Readable.fromWeb(upResp.body).pipe(res);
+              // On a cut answer pipeline() destroys the client connection instead of ending it normally.
+              pipeline(Readable.fromWeb(upResp.body), res, () => {});
             } else {
               res.end(await upResp.text());
             }
           } catch (e) {
+            if (res.headersSent) throw e;
             res.writeHead(503, {
               "content-type": "application/json",
               "retry-after": "15",
@@ -598,6 +608,8 @@ export function createRouterServer(options = {}) {
           policyStore,
           discoveryStore,
           timeoutMs,
+          streamIdleMs: options.streamIdleMs,
+          spreadState,
         });
         return;
       }
@@ -611,6 +623,11 @@ export function createRouterServer(options = {}) {
         })
       );
     } catch (err) {
+      // The answer has already begun: no second header, no normal end. The client must see a broken answer.
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       if (err instanceof PolicyError) {
         res.writeHead(err.statusCode, {
           "content-type": "application/json",
@@ -654,6 +671,7 @@ export function createRouterServer(options = {}) {
   return {
     server,
     ledger,
+    spreadState,
     inflightTracker,
     auditStore,
     policyStore,

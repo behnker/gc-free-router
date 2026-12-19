@@ -47,9 +47,6 @@ const TIER_DEFAULTS = {
 };
 
 const PER_MODEL_OVERRIDES = {
-  "@cf/meta/llama-3.1-8b-instruct-fast": {
-    measuredPerf: { benchmarkScore: "7/8 (87.5%)", speedTokPerSec: 260, ttftMs: 320 },
-  },
   "@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
     measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244, ttftMs: 420 },
   },

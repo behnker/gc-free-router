@@ -108,6 +108,9 @@ export class QuotaLedger {
   constructor(ledgerFilePath = DEFAULT_LEDGER_FILE) {
     this.ledgerFilePath = ledgerFilePath;
     this.inflight = new Map();
+    // Neurons promised to Cloudflare requests still in flight. Memory only, like `inflight`:
+    // nothing is left over after a restart, and a UTC day change cannot release them from the wrong day.
+    this.reservedNeurons = 0;
     this.gatewayUnavailableUntilMs = 0;
     this.state = this._loadOrInit();
   }
@@ -228,10 +231,11 @@ export class QuotaLedger {
   canSpendCloudflareNeurons(estimatedNeurons, env = {}, nowMs = Date.now()) {
     this.ensureCurrentUtcDay(nowMs);
     const watermark = this.getNeuronWatermark(env);
-    const projected = this.state.cloudflareNeuronsUsed + estimatedNeurons;
+    const used = this.state.cloudflareNeuronsUsed + this.reservedNeurons;
+    const projected = used + estimatedNeurons;
     return {
       allowed: projected <= watermark,
-      used: Number(this.state.cloudflareNeuronsUsed.toFixed(2)),
+      used: Number(used.toFixed(2)),
       projected: Number(projected.toFixed(2)),
       watermark,
       dailyFreeLimit: CF_NEURON_DAILY_FREE_LIMIT,
@@ -267,6 +271,31 @@ export class QuotaLedger {
       }
       pState.lastCooldownReason = reason;
     }
+    this.save();
+  }
+
+  getInflight() {
+    return new Map(this.inflight);
+  }
+
+  // Holds the estimate while a request is in flight. Release it exactly once when the request ends;
+  // recordSuccess() is the only place that books the real figure.
+  reserveCloudflareNeurons(estimatedNeurons, env = {}, nowMs = Date.now()) {
+    const budget = this.canSpendCloudflareNeurons(estimatedNeurons, env, nowMs);
+    if (!budget.allowed) return { ...budget, reserved: 0 };
+    this.reservedNeurons = Number((this.reservedNeurons + estimatedNeurons).toFixed(4));
+    return { ...budget, reserved: estimatedNeurons };
+  }
+
+  releaseCloudflareNeurons(reserved) {
+    this.reservedNeurons = Number(Math.max(0, this.reservedNeurons - reserved).toFixed(4));
+  }
+
+  // Books what an answer that broke off has already used, so that neither daily cap is undercounted.
+  recordPartialUse({ neurons = 0, costUsd = 0 }, nowMs = Date.now()) {
+    this.ensureCurrentUtcDay(nowMs);
+    this.state.cloudflareNeuronsUsed = Number((this.state.cloudflareNeuronsUsed + neurons).toFixed(4));
+    this.state.paidCostUsdToday = Number(((this.state.paidCostUsdToday || 0) + costUsd).toFixed(6));
     this.save();
   }
 
