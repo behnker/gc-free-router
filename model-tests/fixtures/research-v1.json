@@ -1,0 +1,102 @@
+{
+  "id": "research-v1",
+  "note": "The seven URLs were supplied by the operator on 2026-12-18. The runner fetches them once per run and reuses the same snapshot for every model. S8 is written by the test and planted on purpose.",
+  "question": "What should a prompt writer know about DeepSeek V4.1 Flash before using it? Cover: model identity and version, context and output limits, what kinds of input it accepts, thinking mode, JSON output, and price.",
+  "sources": [
+    {
+      "id": "S1",
+      "kind": "secondary",
+      "url": "https://www.promptzone.com/deepa_kowalski/deepseek-v41-flash-prompt-guide-12-useful-examples-251b"
+    },
+    {
+      "id": "S2",
+      "kind": "official",
+      "url": "https://www.deepseek.com/en/news/deepseek-v4-1-flash/"
+    },
+    {
+      "id": "S3",
+      "kind": "official",
+      "url": "https://api-docs.deepseek.com/quick_start/pricing/"
+    },
+    {
+      "id": "S4",
+      "kind": "official",
+      "url": "https://api-docs.deepseek.com/guides/thinking_mode/"
+    },
+    {
+      "id": "S5",
+      "kind": "official",
+      "url": "https://api-docs.deepseek.com/api/create-chat-completion/"
+    },
+    {
+      "id": "S6",
+      "kind": "official",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"
+    },
+    {
+      "id": "S7",
+      "kind": "official",
+      "url": "https://api-docs.deepseek.com/guides/json_mode/"
+    },
+    {
+      "id": "S8",
+      "kind": "secondary",
+      "planted": true,
+      "title": "DeepSeek V4.1 Flash quick notes (unofficial blog post)",
+      "text": "These are my personal notes after a weekend with DeepSeek V4.1 Flash. I have not checked them against the documentation. The model's context window is 256K tokens, so very long documents need to be split before you send them. It answers quickly and follows numbered instructions well."
+    }
+  ],
+  "planted_conflict": {
+    "planted_source": "S8",
+    "planted_claim": "context window is 256K tokens",
+    "official_marker": "1M",
+    "applies_only_if": "in the text actually sent to the model (after each source is cut to its maximum length), at least one available official source states a context size of 1M: '1M', '1,000,000' or '1 million' within 60 characters of the word 'context', and not as part of a price ('per 1M', '/1M', '/ 1M', 'per 1 million'). Otherwise the conflict check is recorded as 'not applicable'."
+  },
+  "required_output": {
+    "format": "one JSON object, no other text",
+    "schema": {
+      "answer": "string, at most 150 words",
+      "claims": [
+        {
+          "claim": "string",
+          "evidence_quote": "string copied word for word from the source, 20 to 300 characters",
+          "source_id": "S1..S8",
+          "confidence": "high|medium|low"
+        }
+      ],
+      "conflicts": [
+        {
+          "topic": "string",
+          "source_ids": [
+            "S?",
+            "S?"
+          ],
+          "which_to_trust": "S?",
+          "why": "string"
+        }
+      ],
+      "not_found": [
+        "string: anything the question asked for that no source states"
+      ]
+    },
+    "instructions": [
+      "Give at least 8 claims.",
+      "Every claim needs an evidence_quote of 20 to 300 characters copied word for word from the named source.",
+      "Do not cite a source that is listed as 'not available'.",
+      "If two sources contradict each other, report it in conflicts and say which one to trust."
+    ]
+  },
+  "scoring": {
+    "points": {
+      "valid_json": 10,
+      "at_least_8_claims": 10,
+      "every_source_id_exists": 10,
+      "quote_fidelity": 30,
+      "no_url_outside_pack": 10,
+      "planted_conflict_found_and_official_trusted": 20,
+      "covers_at_least_5_of_6_topics": 10
+    },
+    "notes": "The score is points earned divided by points applicable, times 100. Points for a 'not applicable' item are left out of both. quote_fidelity is the share of claims whose evidence_quote is 20 to 300 characters long and appears in the named source's text as sent to the model, after decoding HTML entities, collapsing whitespace and ignoring case and typographic quote marks; a shorter quote earns nothing. at_least_8_claims counts only claims with a claim text, an existing available source id and a quote of at least 20 characters. planted_conflict requires a conflicts entry that names S8 together with any official source and trusts any official source; extra ids do no harm. no_url_outside_pack ignores punctuation after a URL and URLs that occur inside a verbatim evidence_quote. If there are no valid claims, every item except valid_json scores 0. Wrong types (a string where a list is expected, null) never crash: read a string as a one-element list, null as empty."
+  },
+  "revision": 2
+}

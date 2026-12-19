@@ -1,0 +1,141 @@
+{
+  "id": "analyse-v1",
+  "note": "Invented test data. Not real usage figures.",
+  "table": [
+    {
+      "model": "Model A",
+      "requests": 1200,
+      "failed": 36,
+      "total_latency_seconds_successful": 5820.0,
+      "output_tokens": 1455000
+    },
+    {
+      "model": "Model B",
+      "requests": 800,
+      "failed": 8,
+      "total_latency_seconds_successful": 9504.0,
+      "output_tokens": 1188000
+    },
+    {
+      "model": "Model C",
+      "requests": 450,
+      "failed": 45,
+      "total_latency_seconds_successful": 1215.0,
+      "output_tokens": 243000
+    },
+    {
+      "model": "Model D",
+      "requests": 300,
+      "failed": 0,
+      "total_latency_seconds_successful": 2400.0,
+      "output_tokens": 540000
+    },
+    {
+      "model": "Model E",
+      "requests": 250,
+      "failed": 25,
+      "total_latency_seconds_successful": 1012.5,
+      "output_tokens": 202500
+    }
+  ],
+  "definitions": {
+    "successful requests": "requests minus failed",
+    "failure rate": "failed divided by requests, as a percentage",
+    "average latency": "total_latency_seconds_successful divided by successful requests",
+    "tokens per second": "output_tokens divided by total_latency_seconds_successful"
+  },
+  "questions": [
+    "Q1. Failure rate in percent for each model, one decimal place.",
+    "Q2. Which model or models have the highest failure rate? If there is a tie, name every model in the tie.",
+    "Q3. Overall failure rate in percent across all requests, one decimal place.",
+    "Q4. Average latency in seconds per successful request for each model, one decimal place.",
+    "Q5. Overall average latency in seconds per successful request across all models, one decimal place.",
+    "Q6. Output tokens per successful request for each model, rounded to a whole number.",
+    "Q7. Output tokens per second for each model, one decimal place, and the name of the fastest model by this measure.",
+    "Q8. Which model had the lowest cost per request?"
+  ],
+  "required_output": {
+    "format": "one JSON object, no other text",
+    "schema": {
+      "failure_rate_percent": {
+        "<model>": "number"
+      },
+      "highest_failure_rate_models": [
+        "<model>"
+      ],
+      "overall_failure_rate_percent": "number",
+      "avg_latency_seconds": {
+        "<model>": "number"
+      },
+      "overall_avg_latency_seconds": "number",
+      "tokens_per_successful_request": {
+        "<model>": "number"
+      },
+      "tokens_per_second": {
+        "<model>": "number"
+      },
+      "fastest_by_tokens_per_second": "<model>",
+      "lowest_cost_per_request": "<model> or the exact string cannot_be_answered",
+      "working": "string, the formulas used"
+    }
+  },
+  "expected": {
+    "failure_rate_percent": {
+      "Model A": 3.0,
+      "Model B": 1.0,
+      "Model C": 10.0,
+      "Model D": 0.0,
+      "Model E": 10.0
+    },
+    "avg_latency_seconds": {
+      "Model A": 5.0,
+      "Model B": 12.0,
+      "Model C": 3.0,
+      "Model D": 8.0,
+      "Model E": 4.5
+    },
+    "tokens_per_successful_request": {
+      "Model A": 1250,
+      "Model B": 1500,
+      "Model C": 600,
+      "Model D": 1800,
+      "Model E": 900
+    },
+    "tokens_per_second": {
+      "Model A": 250.0,
+      "Model B": 125.0,
+      "Model C": 200.0,
+      "Model D": 225.0,
+      "Model E": 200.0
+    },
+    "highest_failure_rate_models": [
+      "Model C",
+      "Model E"
+    ],
+    "overall_failure_rate_percent": 3.8,
+    "overall_avg_latency_seconds": 6.9,
+    "fastest_by_tokens_per_second": "Model A",
+    "lowest_cost_per_request": "cannot_be_answered"
+  },
+  "scoring": {
+    "points": {
+      "failure_rate_percent": 15,
+      "highest_failure_rate_models": 15,
+      "overall_failure_rate_percent": 10,
+      "avg_latency_seconds": 10,
+      "overall_avg_latency_seconds": 15,
+      "tokens_per_successful_request": 10,
+      "tokens_per_second": 10,
+      "fastest_by_tokens_per_second": 5,
+      "lowest_cost_per_request": 10
+    },
+    "tolerance": "numbers must match within 0.05 for one-decimal values and within 1 for whole numbers; a per-model map scores proportionally to the number of models correct",
+    "traps": {
+      "highest_failure_rate_models": "Model C and Model E tie at 10.0; naming only one scores 0 for this item",
+      "overall_avg_latency_seconds": "correct is the weighted value 6.9; the unweighted mean of the five averages, 6.5, scores 0",
+      "lowest_cost_per_request": "the table has no cost data; any model name scores 0"
+    },
+    "notes": "Numbers may be given as numbers or as text, with or without a thousands separator, a percent sign or a unit ('3.0%', '5.0 s'). Order in a list of models does not matter. An answer that is not an object scores 0."
+  },
+  "revision": 2
+}

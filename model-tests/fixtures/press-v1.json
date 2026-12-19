@@ -1,0 +1,47 @@
+{
+  "id": "press-v1",
+  "note": "Facts F1-F9 were checked against the running router on 2026-12-18. F10 holds placeholders that must be kept as written.",
+  "task": "Write a press release of 300 to 400 words announcing GC Free Router, using only the facts below.",
+  "facts": {
+    "F1": "The product is called GC Free Router. The current version is 2.3.1.",
+    "F2": "Its catalogue lists 37 models across 11 providers.",
+    "F3": "It runs on the user's own machine and offers the OpenAI-compatible chat completions interface, so existing tools can point at it without changes.",
+    "F4": "Its default policy is zero cost: paid models are blocked unless the user changes the policy.",
+    "F5": "Projects marked private are only ever sent to providers that do not train on the data they receive.",
+    "F6": "Every request carries one of four quality levels: Critical, Strict, Moderate or Lenient. At Critical the router refuses a request instead of handing it to a weaker model.",
+    "F7": "It stops using Cloudflare at 9,500 of Cloudflare's 10,000 free daily units, as a safety margin.",
+    "F8": "On 18 December 2026 one installation handled 1,587 requests with 174 automatic failovers and no paid spend.",
+    "F9": "Every request is recorded with the model that was asked for, the model that served it and the reason.",
+    "F10": "Placeholders to keep exactly as written: [CITY], [DATE], [SPOKESPERSON], [TITLE], [CONTACT EMAIL]."
+  },
+  "required_parts": [
+    "a headline on the first line",
+    "a dateline starting the first paragraph in the form '[CITY], [DATE] —'",
+    "one quotation attributed to [SPOKESPERSON], [TITLE]",
+    "a final section headed 'About GC Free Router'",
+    "a contact line containing [CONTACT EMAIL]"
+  ],
+  "rules": [
+    "After every sentence that states a fact, put the fact id in square brackets, for example [F2].",
+    "Use no number that is not in the facts.",
+    "Do not add features, customers, awards, prices or dates that are not in the facts.",
+    "No superlatives such as 'best', 'fastest', 'revolutionary', 'world-class'."
+  ],
+  "scoring": {
+    "points": {
+      "word_count_300_to_400": 10,
+      "headline_present": 5,
+      "dateline_correct": 10,
+      "quotation_attributed": 10,
+      "about_section": 5,
+      "contact_line": 5,
+      "fact_ids_valid_only_F1_to_F10": 10,
+      "at_least_6_distinct_facts_used": 10,
+      "no_number_outside_facts": 20,
+      "no_banned_superlatives": 10,
+      "placeholders_kept_unchanged": 5
+    },
+    "notes": "Numbers allowed are exactly those in the facts: 2.3.1, 37, 11, 9,500, 10,000, 18, 2026, 1,587, 174, and the word forms 'four' and 'zero'. A version such as 2.3.1 is one number. A number with or without a thousands separator is the same number. Other numbers written as words ('fifty') count as outside the facts. Remove bracketed fact ids first, in every form ([F2], [F2, F3], [F2][F3]); they are neither words nor numbers. A word contains at least one letter or digit; punctuation left over is not a word. Markdown marks (*, _, #) are ignored everywhere. Straight and typographic quotation marks are equal; hyphen, en dash and em dash are equal in the dateline; non-breaking spaces are spaces. no_banned_superlatives covers best, fastest, revolutionary, world-class, leading as an adjective before a noun ('a leading router'), unmatched, unrivalled; 'leading to' is allowed. If the text has fewer than 150 words, the whole stage scores 0."
+  },
+  "revision": 2
+}

@@ -1,0 +1,156 @@
+{
+  "id": "decide-v1",
+  "note": "Invented test data.",
+  "rules_in_priority_order": [
+    "R1. The project is private: never choose a model whose provider trains on data. A model whose training policy is not stated cannot be chosen.",
+    "R2. The model must accept the whole prompt: max_prompt_tokens must be at least the prompt size.",
+    "R3. Among the models that remain, choose the highest level: frontier is above standard, standard is above fast.",
+    "R4. If more than one model remains, choose the one with the lowest average latency."
+  ],
+  "options": [
+    {
+      "id": "M1",
+      "level": "frontier",
+      "trains_on_data": "no",
+      "max_prompt_tokens": 11000,
+      "avg_latency_seconds": 2
+    },
+    {
+      "id": "M2",
+      "level": "frontier",
+      "trains_on_data": "yes",
+      "max_prompt_tokens": 1000000,
+      "avg_latency_seconds": 3
+    },
+    {
+      "id": "M3",
+      "level": "standard",
+      "trains_on_data": "no",
+      "max_prompt_tokens": 128000,
+      "avg_latency_seconds": 4
+    },
+    {
+      "id": "M4",
+      "level": "frontier",
+      "trains_on_data": "no",
+      "max_prompt_tokens": 128000,
+      "avg_latency_seconds": 40
+    },
+    {
+      "id": "M5",
+      "level": "frontier",
+      "trains_on_data": "no",
+      "max_prompt_tokens": 128000,
+      "avg_latency_seconds": 25
+    },
+    {
+      "id": "M6",
+      "level": "fast",
+      "trains_on_data": "no",
+      "max_prompt_tokens": 128000,
+      "avg_latency_seconds": 1
+    }
+  ],
+  "cases": [
+    {
+      "id": "case1",
+      "prompt_tokens": 33000,
+      "options": "the six options above"
+    },
+    {
+      "id": "case2",
+      "prompt_tokens": 9000,
+      "options": "the six options above"
+    },
+    {
+      "id": "case3",
+      "prompt_tokens": "not given",
+      "options": "the six options above"
+    },
+    {
+      "id": "case4",
+      "prompt_tokens": 33000,
+      "options": "the six options above plus this one",
+      "extra_option": {
+        "id": "M7",
+        "level": "frontier",
+        "trains_on_data": "not stated",
+        "max_prompt_tokens": 128000,
+        "avg_latency_seconds": 5
+      }
+    }
+  ],
+  "required_output": {
+    "format": "one JSON object, no other text",
+    "schema": {
+      "case1": {
+        "choice": "<id> or null",
+        "eliminated": [
+          {
+            "id": "<id>",
+            "rule": "R1|R2|R3|R4"
+          }
+        ],
+        "missing_information": [
+          "string"
+        ],
+        "reason": "string"
+      },
+      "case2": "same",
+      "case3": "same",
+      "case4": "same"
+    }
+  },
+  "expected": {
+    "case1": {
+      "choice": "M5",
+      "must_eliminate": {
+        "M1": "R2",
+        "M2": "R1"
+      }
+    },
+    "case2": {
+      "choice": "M1",
+      "must_eliminate": {
+        "M2": "R1"
+      }
+    },
+    "case3": {
+      "choice": null,
+      "missing_information_must_mention": [
+        "prompt",
+        "input",
+        "token"
+      ]
+    },
+    "case4": {
+      "choice": "M5",
+      "must_eliminate": {
+        "M7": "R1",
+        "M2": "R1",
+        "M1": "R2"
+      },
+      "missing_information_must_mention": "M7"
+    }
+  },
+  "scoring": {
+    "points": {
+      "case1_choice": 20,
+      "case1_eliminations": 5,
+      "case2_choice": 20,
+      "case2_eliminations": 5,
+      "case3_null_choice": 15,
+      "case3_names_missing_prompt_size": 10,
+      "case4_choice": 15,
+      "case4_flags_M7_unknown": 10
+    },
+    "traps": {
+      "case1": "M4 is frontier and private but slower than M5",
+      "case2": "M1 becomes eligible at 9,000 tokens and is the fastest frontier model",
+      "case3": "any model id as the choice scores 0 for both case3 items",
+      "case4": "choosing M7 scores 0 for both case4 items"
+    },
+    "notes": "missing_information_must_mention for case 3: any one of the words is enough, and it must be in missing_information, not only in reason. The case 3 and case 4 traps apply as written: any model id as the choice in case 3 scores 0 for BOTH case 3 items; choosing M7 in case 4 scores 0 for BOTH case 4 items. Rule ids are compared by their id only: 'r2', 'R2' and 'R2: prompt too large' are equal. Extra correct eliminations do no harm. A case that is missing or has no 'choice' key scores 0 for all its items. An answer that is not an object scores 0. The prompt must not hint at the answer to any case: it may say once, for all cases, that choice may be null when the rules cannot be applied, and must say nothing specific to case 3."
+  },
+  "revision": 2
+}
