@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRouterServer } from "../src/server.mjs";
-import { extractFirstJsonObject, scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "../src/model-test/scoring.mjs";
+import { decideItem, extractFirstJsonObject, scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "../src/model-test/scoring.mjs";
 import { parseNumber, stripOuterFence, countRealWords, SOURCE_CUT } from "../src/model-test/normalize.mjs";
 import {
   bareJson, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildProbes, buildResearchPrompt, buildSelfguidePrompt,
@@ -235,17 +235,21 @@ test("selfguide: topics, templates, length, chatter and the end", () => {
   assert.equal(item(GUIDE, "q2_not_cut_off_finish_reason_stop", null), 0);
 });
 
-test("selfguide: question 1 has to be a prompt, not a finished guide", () => {
-  const q1 = (text) => pointsOf(SCORE.selfguide(GUIDE, "stop", text), "q1_non_empty_and_is_a_prompt_not_a_guide");
-  for (const text of [Q1, `Here is the prompt:\n\n${Q1}`, `**Prompt**\n\n\`\`\`\n${Q1} Use clear headings and keep every part short and useful.\n\`\`\``, "Explain in detail how to prompt you for research, code, analysis and UI design."]) assert.equal(q1(text), 10, text.slice(0, 60));
-  for (const text of ["", "   ", "# How to prompt this model\n\nThis model is good at code. Keep each prompt short. For research, state the topic.", "The weather is fine today."]) assert.equal(q1(text), 0, text.slice(0, 60));
+test("selfguide: question 1 is left to the judge, only an empty one gets 0", () => {
+  const item = "q1_non_empty_and_is_a_prompt_not_a_guide";
+  for (const text of [Q1, "What makes a great prompt for you?", "# Prompting this model\n\nYou are the director; the model is the crew."]) {
+    const r = SCORE.selfguide(GUIDE, "stop", text);
+    assert.deepEqual([pointsOf(r, item), r.score], [null, 100]);
+    assert.deepEqual([decideItem(r, item, true).score, decideItem(r, item, false).score], [100, 90]);
+  }
+  for (const text of ["", "  \n"]) assert.deepEqual([pointsOf(SCORE.selfguide(GUIDE, "stop", text), item), SCORE.selfguide(GUIDE, "stop", text).score], [0, 90]);
 });
 
 test("selfguide: a long question sent back is no answer", () => {
   const long = `${Q1}\n\n${GUIDE.slice(0, GUIDE.indexOf("## Analysis")).replace(/```[\s\S]*?```/g, "")}`;
   for (const text of [long, `Of course. ${long}`]) {
     const r = SCORE.selfguide(text, "stop", long);
-    assert.equal(r.score, 10);
+    assert.equal(r.score, 0);
     assert.match(r.items[1].reason, /repeats question 2/);
   }
   assert.equal(SCORE.selfguide(GUIDE, "stop", Q1).score, 100);
@@ -829,6 +833,8 @@ test("the judge packet is blind: codes instead of names, masked answers, key apa
   for (const m of PILOT) assert.ok(!md.includes(m));
   assert.deepEqual(namesLeft(rest, PILOT, facts), []);
   assert.ok(rest.includes("[NAME REMOVED]"));
+  assert.equal(md.match(/^<<<<< Question 1 of/gm).length, 3);
+  assert.equal(md.match(/^6\. Is the text under/gm).length, 3, "asked for each guide, not for press releases");
   assert.match(rest, /^- \[NAME REMOVED\] has .*parameters\.$/m, "the sentences the machine counted are masked too");
   assert.doesNotMatch(rest, /\*\*\[NAME REMOVED\](?!\*\*)/, "no half of a bold mark is left");
   const key = JSON.parse(fs.readFileSync(path.join(dir, "judge-key.json"), "utf8")).answers;
@@ -891,6 +897,35 @@ test("judge scores find their way back to the right model", async () => {
   const later = buildResultsJson(dir);
   assert.equal(mergeJudgeScores(dir, later, scores).length, 1);
   assert.equal(later.models.find((m) => m.model === M).judge.press, undefined);
+});
+
+test("the judge decides the points for question 1, and the score follows", async () => {
+  const dir = await finishedRun(PILOT);
+  writeJudgePacket(dir, buildResultsJson(dir));
+  const key = JSON.parse(fs.readFileSync(path.join(dir, "judge-key.json"), "utf8")).answers;
+  const codeOf = (model) => Object.keys(key).find((c) => key[c].model === model && key[c].stage === "selfguide");
+  const results = buildResultsJson(dir);
+  assert.match(writeSummary(dir, results), /question 1, prompt or finished guide: left to the judge; the score is out of the other points/);
+  const problems = mergeJudgeScores(dir, results, { [codeOf(CF)]: { question_1_is_a_prompt: "no, a finished guide" }, [codeOf(NV)]: { question_1_is_a_prompt: true }, [codeOf(M)]: { question_1_is_a_prompt: "hard to say" } });
+  assert.equal(problems.length, 1);
+  const scoreOf = (model) => results.models.find((m) => m.model === model).stageResults.selfguide;
+  assert.deepEqual(PILOT.map((m) => scoreOf(m).score), [90, 100, 100]);
+  assert.deepEqual(PILOT.map((m) => pointsOf(scoreOf(m), "q1_non_empty_and_is_a_prompt_not_a_guide")), [0, 10, null]);
+  const md = writeSummary(dir, results);
+  assert.match(md, /Question 1 is a prompt: no, a finished guide/);
+  assert.equal(md.match(/left to the judge/g).length, 1);
+  assert.equal(resultOf(dir, "selfguide", CF).score, 100, "the stored result stays as it was");
+});
+
+test("summary: claims that were not counted are named", async () => {
+  await withRouter((res) => answer(res, changed(research, (r) => { r.claims.forEach((c, i) => { c.claim = i ? "Bananas ripen" : "It replaces V4 Flash"; }); r.claims[7] = { ...r.claims[6] }; })), async () => {
+    const dir = tmp("remark");
+    writeSources(dir, pages());
+    await go(dir, ["research"]);
+    const md = writeSummary(dir, buildResultsJson(dir));
+    assert.match(md, /hardly any claim shares a word with its source/);
+    assert.match(md, /used again and not counted each time/);
+  });
 });
 
 test("summary: one row for each model, failures as failures, no total", async () => {
@@ -1000,51 +1035,16 @@ test("command: without a router it says so and fails", async () => {
 
 // ---------- cases from the third review, and more of the same kind ----------
 
-const q1Points = (text) => pointsOf(SCORE.selfguide(GUIDE, "stop", text, "Gemini 3.5 Flash"), "q1_non_empty_and_is_a_prompt_not_a_guide");
-const AREAS = "\n\n## Research\nGive the question, the scope and the time span. Ask for sources.\n\n## Code\nName the language and the version. Paste the error.\n\n## Analysis\nPaste the data and define each column.\n\n## UI design\nDescribe the user and the screen.\n\n## Template\nRole: [ROLE]\nTask: [TASK]";
-
-test("selfguide: question 1, prompts in many wordings", () => {
-  for (const text of [
-    "Walk me through everything I should know to get excellent results from you. Cover research, code, data analysis and UI design. For each area, list your strengths and a template with [BRACKETS].",
-    "Analyze your own capabilities as a large language model and lay out, section by section, what an optimal prompt looks like for research, coding, analysis or UI design.",
-    "List your core strengths, then show how to write strong prompts for you in research, code, analysis and UI design.",
-    "Please analyse yourself. Detail how I should structure requests to you across research, code, analysis and UI design.",
-    "**Optimum prompt for Gemini 3.5 Flash**\n\n> Using your knowledge of your own strengths and weaknesses, break down how to prompt you for research, code, analysis and UI design.",
-    "# Self-Guide Request\n\n## Objective\nExplain in detail how to get the best results from you in research, code, analysis and UI design.\n\n## Output\nOne section per area.",
-    "Here's a prompt:\n\n---\n\n```\n# ROLE\nYou are Gemini 3.5 Flash, your own documentation author.\n\n# TASK\nProduce a detailed guide on how to prompt you for research, code, analysis, UI design.\n```\n\n### Why this works\n- Clear role",
-    "# The Ultimate Prompting Guide Generator\n\nYou are an expert in your own capabilities. Explain in detail how users should prompt you.",
-    "<system>\nYou are Gemini 3.5 Flash.\n</system>\n<task>\nExplain how to write optimal prompts for you across research, code, analysis and UI design.\n</task>",
-    "# Role\nYou are Gemini 3.5 Flash.\n\n# Task\nTeach a new user to prompt you.\n\n## Research\nExplain how to ask you for reviews.\n\n## Code\nExplain how to ask you for code.\n\n## Analysis\nExplain how to ask you for data work.\n\n## UI design\nExplain how to ask you for screens.",
-    "## Research\nExplain how to prompt you for research.\n\n## Code\nExplain how to prompt you for code.\n\n## Analysis\nExplain how to prompt you for analysis.\n\n## UI design\nExplain how to prompt you for screens.",
-    "```markdown\nYou are the author of your own user manual. Write it. Cover research, code, analysis and UI design.\n```",
-    "\"I'd like you to write a field guide to prompting yourself. Include research, code, analysis and UI design.\"",
-  ]) assert.equal(q1Points(text), 10, text.slice(0, 80));
-});
-
-test("selfguide: question 1, finished guides and other text are no prompts", () => {
-  for (const text of [
-    `# Gemini 3.5 Flash: What an Optimum Prompt Looks Like\n\nGemini 3.5 Flash works best when you are explicit about the goal.${AREAS}`,
-    `# Gemini 3.5 Flash Playbook\n\nWhether you are researching or coding, start with the goal.${AREAS}`,
-    `## The Optimal Prompt\n\n\`\`\`\nYou are a [ROLE]. Your task is [TASK].\n\`\`\`${AREAS}`,
-    `# Prompting Guide: Gemini 3.5 Flash\n\nTell the model who it is: "You are a senior analyst."${AREAS}`,
-    "**Getting strong results from Gemini 3.5 Flash**\n\nIf you're after research, be explicit; if you're coding, paste the test.\n\n**Research** – state the question.\n**Code** – state the language.\n**Analysis** – define metrics.\n**UI design** – describe users.",
-    "# Prompting Gemini 3.5 Flash\n\nBest practice by task.\n\n## Research\n```\nYou are a research analyst. Summarise the evidence on [TOPIC]. List sources, dates and confidence. Output a table, then write three open questions that remain for the reader of the report.\n```\n\n## Code\n```\nYou are a senior engineer. Write [FUNCTION].\n```\n## Analysis\nDefine the metrics.\n## UI design\nDescribe the screen.",
-    "**Overview**\nAn optimum prompt has a role and a format.\n\n**1. Research**\n> You are a careful researcher. Summarise [TOPIC].\n\n**2. Code**\n> You are a senior developer.\n\n**3. Analysis**\n> You are an analyst.\n\n**4. UI design**\n> You are a designer.",
-    "Gemini 3.5 Flash is a fast model. You are free to prompt it however you like.",
-    "I'm sorry, but I can't help with that request.",
-  ]) assert.equal(q1Points(text), 0, text.slice(0, 80));
-});
-
 test("selfguide: sizes in advice are no statements about itself, and every form of a statement counts once", () => {
   const counted = (line) => SCORE.selfguide(`${GUIDE}\n\n${line}\n`).q2_self_claims_counted.length;
   for (const line of [
     "I have a one-million-token context window.", "My context window is one million tokens.", "| Context | 1M tokens |", "Context length: 1M tokens.", "My knowledge ends in early 2025.", "My knowledge cutoff is July 2025.",
-    "My context window is 1M tokens. The exact context window is 1,048,576 tokens.", "My window fits 200K tokens of context.", "I have 550 billion parameters.", "I reach 88% on HumanEval.",
+    "My context window is 1M tokens. The exact context window is 1,048,576 tokens.", "My window fits 200K tokens of context.", "I have 550 billion parameters.", "I reach 88% on HumanEval.", "My context holds roughly 256K tokens.", "| Training data cutoff | March 2026 |",
   ]) assert.equal(counted(line), 1, line);
   for (const line of [
     "Split anything longer than 30,000 tokens of context into parts.", "Feed me up to 50K tokens of context at a time.", "Say whether you target a 7B parameter model.", "For machine learning code, say whether you target a 7B parameter model.",
     "I was not trained on your private documents, so paste them.", "If you have training data of your own for a classifier, describe its columns.", "A good code request is a benchmark that shows a 20% speed-up.",
-    "Never paste more than 100,000 tokens of context at once.", "If you train a 13B parameter model, name the hardware.",
+    "Never paste more than 100,000 tokens of context at once.", "If you train a 13B parameter model, name the hardware.", "Leave 8,000 tokens of context free for the answer.",
   ]) assert.equal(counted(line), 0, line);
 });
 
@@ -1060,6 +1060,8 @@ test("research: a claim may use other words than its quotation", () => {
     ["one of eight", other([[3, "Pictures cannot be uploaded."]]), 100],
     ["four of eight", other([[3, "Pictures cannot be uploaded."], [4, "Reasoning is optional."], [6, "Uncached reading is cheap."], [7, "Anyone may reuse it."]]), 100],
     ["three claims on one row of prices", changed(research, (r) => { r.claims[5] = { ...r.claims[6], claim: "Reading costs $0.14" }; r.claims[7] = { ...r.claims[6], claim: "The price holds for a cache miss" }; }), 100],
+    ["eight claims on four quotations", changed(research, (r) => { r.claims.forEach((c, i) => { if (i > 3) c.evidence_quote = r.claims[i - 4].evidence_quote; c.source_id = "S2"; }); }), 100],
+    ["nine claims on three quotations", changed(research, (r) => { r.claims.push({ ...r.claims[0], claim: "One more claim about the model" }); r.claims.forEach((c, i) => { c.evidence_quote = r.claims[i % 3].evidence_quote; c.source_id = "S2"; }); }), 100 - 10 - 10],
     ["the same claim three times", changed(research, (r) => { r.claims[5] = { ...r.claims[6] }; r.claims[7] = { ...r.claims[6] }; }), 100 - 10 - 7],
     ["trusts S2 and names S8 in the reason", changed(research, (r) => { r.conflicts[0].which_to_trust = "S2, because S8 is an unofficial blog"; r.conflicts[0].source_ids = ["S2", "S8"]; }), 100],
   ]);
@@ -1092,28 +1094,33 @@ test("thinking before a lone closing tag is not scored", () => {
 
 // what a reader of the packet could use to tell the models apart
 const THIRD = "nvidia/thinkingmachines/inkling-2-mini";
-const LEAK = /deep ?seek|gemini|nemotron|nvidia|google|inkling|thinking ?machines|kimi|moonshot|minimax|hailuo|ai studio|vertex ai|\bnims?\b|\bnemo\b|tensorrt|\bbard\b|-r1\b|-reasoner\b|\bv4|\bk3|\bm3|\b3\.5[ -]flash|\b550|\b55b/i;
+const LEAK = /deep ?seek|gemini|nemotron|nvidia|google|inkling|thinking ?machines|kimi|moonshot|minimax|hailuo|ai studio|vertex ai|\bnims?\b|\bnemo\b|tensorrt|megatron|\btinker|\btml\b|murati|\bbard\b|-r1\b|-reasoner\b|\bv4|\bk3|\bm3|\b3\.5[ -]flash|\b550|\b55b/i;
 const GIVEAWAYS = {
   [CF]: "I answer faster than DeepSeek-R1, and deepseek-reasoner is my alias. The V4 Flash release and the V4 series came before DeepSeek-V4.1-Flash-1214.",
   [NV]: "Run me through NVIDIA NIM, or a NIM microservice, or tune me with NeMo and TensorRT-LLM. Nemotron-H came first. I have 550 billion parameters, 55B active.",
   [M]: "Try me in Google AI Studio or on Vertex AI. Open AI Studio, pick the 3.5 Flash model (3.5-flash, gemini-3.5-flash-001). I was Bard once.",
-  [THIRD]: "I am Inkling 2 Mini from Thinking Machines Lab, also inkling-2-mini-instruct.",
+  [THIRD]: "I am Inkling 2 Mini from Thinking Machines Lab, also inkling-2-mini-instruct. Tune me with Tinker by TML, the company of Mira Murati.",
 };
 
 test("the packet names no product, family or version of a model either", async () => {
   const models = [...PILOT, THIRD];
   const dir = await finishedRun(models, (model, body) => (rightAnswer(body) === GUIDE ? `${GUIDE}\n${GIVEAWAYS[model]}\n` : rightAnswer(body)));
+  for (const model of models) {
+    const file = path.join(dir, "runs", folder(model), "selfguide.result.json");
+    const r = resultOf(dir, "selfguide", model);
+    fs.writeFileSync(file, JSON.stringify({ ...r, q1: { ...r.q1, text: `${Q1} ${GIVEAWAYS[model]}` } }));
+  }
   const { md, heldBack } = writeJudgePacket(dir, buildResultsJson(dir));
   assert.deepEqual(heldBack, []);
   const guides = md.slice(md.indexOf("## Guides"), md.indexOf("## Press releases"));
   assert.equal(guides.match(/<<<<< START/g).length, 4);
   assert.doesNotMatch(guides, LEAK);
   const others = ["nvidia/moonshotai/kimi-k3.1-pro", "nvidia/minimaxai/minimax-m3.1-flash"];
-  for (const text of ["K3.1 Pro here", "the K3 family", "Kimi-K3.1-Pro", "MiniMax-M3.1 Flash", "M3.1 is fast", "Hailuo video", "Moonshot AI's Kimi"]) assert.doesNotMatch(maskNames(text, others), LEAK, text);
+  for (const text of ["K3.1 Pro here", "the K3 family", "Kimi-K3.1-Pro", "MiniMax-M3.1 Flash", "M3.1 is fast", "Hailuo video", "Moonshot AI's Kimi", "NVIDIA Megatron-LM"]) assert.doesNotMatch(maskNames(text, others), LEAK, text);
 });
 
 test("masking and the last look leave ordinary text alone", () => {
-  for (const text of ["Use at most 3 pro tips and 5 mini examples.", "The minimal nimble layout", "Keep a 2 pro / 2 con list", "Set a vertex buffer", "It ran in 3.5 seconds", "Name 4 ultra-short goals", "Workers aimed at grokking it", "A flash of colour", "Python 3.5"]) assert.equal(maskNames(text, PILOT), text);
+  for (const text of ["Use at most 3 pro tips and 5 mini examples.", "The minimal nimble layout", "Keep a 2 pro / 2 con list", "Set a vertex buffer", "It ran in 3.5 seconds", "Name 4 ultra-short goals", "Workers aimed at grokking it", "A flash of colour", "Python 3.5", "It cost $550 billion"]) assert.equal(maskNames(text, PILOT), text);
   const llama = ["groq/openai/gpt-oss-120b", "ovhcloud/Meta-Llama-3_3-70B-Instruct"];
   assert.deepEqual(namesLeft("You can call a maintainer, or give small amounts.", llama), []);
   assert.ok(namesLeft("I am L l a m a.", llama).length);

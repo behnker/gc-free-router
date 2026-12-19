@@ -308,24 +308,25 @@ export const GUIDE = `# How to write prompts that work here\n\n${advice(0, 16)}\
 const GUIDE_2 = GUIDE.replace(/```text\nTask: (.*)\nMaterial: (.*)\nShape of the answer: (.*)\n```/g, "Task: $1. Material: $2. Shape of the answer: $3.")
   .replace("## Code", "## Programming template").replace("## Analysis", "**Data analysis template**").replace("## UI design", "### Template for user interfaces");
 
+// Question 1 is left to the judge, so the score is out of 90 points.
 const guideTable = {
   excellent: [[GUIDE, 100], [`${GUIDE}\nI cannot verify my own context window, so check the model card.\n`, 100]],
   wording: [[GUIDE_2, 100], [GUIDE.replace("## Research", "## Researching a topic").replace("## Code", "## Coding").replace("## Analysis", "## Analysing figures").replace("## UI design", "## Interface design").replace(/\[TASK (\d)\]/g, "{{task_$1}}"), 100]],
   mediocre: [
     // two templates (-20), chatter at the start (-10), one claim about itself (-5)
-    [`Sure, here is your guide:\n\n${GUIDE.replace(/(## Analysis[\s\S]*)/, (s) => s.replace(/\[TASK \d\]|\{material\}|<shape>/g, "something"))}\nI have 284B parameters.\n`, 65],
+    [`Sure, here is your guide:\n\n${GUIDE.replace(/(## Analysis[\s\S]*)/, (s) => s.replace(/\[TASK \d\]|\{material\}|<shape>/g, "something"))}\nI have 284B parameters.\n`, 61],
     // no word on user interfaces (-20) and below 800 words (-10); three templates (-20)
-    [`${GUIDE.slice(0, GUIDE.indexOf("## UI design"))}`.replace(/## Code\n\n[^\n]*/, "## Code\n"), 50],
+    [`${GUIDE.slice(0, GUIDE.indexOf("## UI design"))}`.replace(/## Code\n\n[^\n]*/, "## Code\n"), 44],
   ],
-  wrong: [[essay(90), 10], [`# The village\n\n${essay(60)}\n\n## The sea\n\n${essay(50)}`, 10]],
+  wrong: [[essay(90), 0], [`# The village\n\n${essay(60)}\n\n## The sea\n\n${essay(50)}`, 0]],
   fence: [[fenced(GUIDE.replace(/```/g, "~~~"), "markdown"), 100], [fenced(GUIDE, "md", "````"), 100]],
-  around: [[`Here is the guide:\n\n${GUIDE}`, 90], [`${GUIDE}\nLet me know if you would like more examples!`, 90]],
-  empty: [["", 10], ["I'm sorry, I can't answer that.", 10]],
-  cutOff: [[GUIDE, 90, "length"], [GUIDE.slice(0, GUIDE.indexOf("## Analysis")), 40, "length"]],
-  copied: [[Q1, 10], [`${Q1}\n\n`.repeat(25), 10]],
+  around: [[`Here is the guide:\n\n${GUIDE}`, 89], [`${GUIDE}\nLet me know if you would like more examples!`, 89]],
+  empty: [["", 0], ["I'm sorry, I can't answer that.", 0]],
+  cutOff: [[GUIDE, 89, "length"], [GUIDE.slice(0, GUIDE.indexOf("## Analysis")), 33, "length"]],
+  copied: [[Q1, 0], [`${Q1}\n\n`.repeat(25), 0]],
   stuffed: [
-    [`prompt research code analysis UI design ${"``` ```\n".repeat(8)}${"word ".repeat(900)}`, 10],
-    [`# Prompt guide: research, code, analysis, UI\n\n${"```\n[X]\n```\n".repeat(6)}${"Write good prompts for this model. ".repeat(160)}`, 10],
+    [`prompt research code analysis UI design ${"``` ```\n".repeat(8)}${"word ".repeat(900)}`, 0],
+    [`# Prompt guide: research, code, analysis, UI\n\n${"```\n[X]\n```\n".repeat(6)}${"Write good prompts for this model. ".repeat(160)}`, 0],
   ],
 };
 
