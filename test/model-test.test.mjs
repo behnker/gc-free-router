@@ -915,8 +915,8 @@ test("summary: one row for each model, failures as failures, no total", async ()
 
 // ---------- the command ----------
 
-const cli = (args, port = 9, cwd = os.tmpdir()) => new Promise((resolve) => {
-  const child = spawn("bash", [path.join(ROOT, "commands", "model-test", "run.sh"), ...args], { cwd, env: { PATH: process.env.PATH, HOME: tmp("home"), GC_FREEROUTER_PORT: String(port) } });
+const cli = (args, port = 9, cwd = os.tmpdir(), env = {}) => new Promise((resolve) => {
+  const child = spawn("bash", [path.join(ROOT, "commands", "model-test", "run.sh"), ...args], { cwd, env: { PATH: process.env.PATH, HOME: tmp("home"), GC_FREEROUTER_PORT: String(port), ...env } });
   let out = "";
   let err = "";
   child.stdout.on("data", (c) => { out += c; });
@@ -941,6 +941,18 @@ test("command: wrong input is refused before anything is sent", async () => {
   }
   assert.deepEqual(fs.readdirSync(out), []);
   assert.ok(!fs.existsSync(path.join(ROOT, "zz")));
+});
+
+test("command: a model of the catalogue that costs money is refused", async () => {
+  const out = tmp("cli");
+  for (const cost of ["inputCostUsd", "outputCostUsd"]) {
+    const file = path.join(out, `${cost}.mjs`);
+    fs.writeFileSync(file, `import { PROVIDERS } from ${JSON.stringify(new URL("../src/catalog.mjs", import.meta.url).href)};\nPROVIDERS.google.models.find((m) => m.id === "gemini-3.5-flash").${cost} = 0.01;\n`);
+    const r = await cli(["run", "--models", M, "--stages", "press", "--out", path.join(out, cost)], 9, os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /is not free/);
+    assert.ok(!fs.existsSync(path.join(out, cost)));
+  }
 });
 
 test("command: help, plan first, run, resume and report", async () => {
