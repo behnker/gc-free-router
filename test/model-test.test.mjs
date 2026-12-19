@@ -316,6 +316,7 @@ test("prompts state every rule that is scored", () => {
   assert.match(p.press, /at least 6 of the facts/);
   assert.match(p.press, /300 to 400 words/);
   for (const r of fixtures.research.required_output.instructions) assert.ok(p.research.includes(r));
+  assert.match(p.research, /at least four different quotations, and make no claim twice/);
   for (const q of fixtures.analyse.questions) assert.ok(p.analyse.includes(q));
   assert.match(p.analyse, /one decimal place/);
 });
@@ -917,6 +918,36 @@ test("the judge decides the points for question 1, and the score follows", async
   assert.equal(resultOf(dir, "selfguide", CF).score, 100, "the stored result stays as it was");
 });
 
+test("only a clear yes or no of the judge decides points, and the empty form decides none", async () => {
+  const dir = await finishedRun([M]);
+  const { md } = writeJudgePacket(dir, buildResultsJson(dir));
+  const form = JSON.parse(md.match(/```json\n([\s\S]*?)\n```\s*$/)[1]);
+  const key = JSON.parse(fs.readFileSync(path.join(dir, "judge-key.json"), "utf8")).answers;
+  const code = Object.keys(key).find((c) => key[c].stage === "selfguide");
+  assert.deepEqual(Object.keys(form).sort(), Object.keys(key).sort());
+  for (const [c, f] of Object.entries(form)) assert.equal("question_1_is_a_prompt" in f, key[c].stage === "selfguide", "asked for guides only");
+  const judged = (scores) => {
+    const results = buildResultsJson(dir);
+    const problems = mergeJudgeScores(dir, results, scores);
+    return [pointsOf(results.models[0].stageResults.selfguide, "q1_non_empty_and_is_a_prompt_not_a_guide"), problems.length];
+  };
+  assert.deepEqual(judged(form), [null, 1], "the form as it was given, with one warning");
+  for (const [says, points] of [
+    ["yes", 10], ["Yes, it orders the model to write", 10], ["YES.", 10], [true, 10], ["true", 10], ["no", 0], ["No - a finished guide", 0], ["no (guide)", 0], [false, 0],
+    ["yes or no", null], ["yes/no", null], ["Yes and no", null], ["no idea", null], ["not sure", null], ["", null], [null, null], ["maybe", null],
+  ]) assert.deepEqual(judged({ [code]: { question_1_is_a_prompt: says } }), [points, points === null ? 1 : 0], String(says));
+});
+
+test("an answer is held back too if question 1 gives its model away", async () => {
+  const dir = await finishedRun([CF]);
+  const file = path.join(dir, "runs", folder(CF), "selfguide.result.json");
+  const r = resultOf(dir, "selfguide", CF);
+  fs.writeFileSync(file, JSON.stringify({ ...r, q1: { ...r.q1, text: `${Q1} You are D e e p S e e k.` } }));
+  const { md, heldBack } = writeJudgePacket(dir, buildResultsJson(dir));
+  assert.equal(heldBack.length, 1);
+  assert.ok(!md.includes("D e e p"));
+});
+
 test("summary: claims that were not counted are named", async () => {
   await withRouter((res) => answer(res, changed(research, (r) => { r.claims.forEach((c, i) => { c.claim = i ? "Bananas ripen" : "It replaces V4 Flash"; }); r.claims[7] = { ...r.claims[6] }; })), async () => {
     const dir = tmp("remark");
@@ -1060,6 +1091,7 @@ test("research: a claim may use other words than its quotation", () => {
     ["one of eight", other([[3, "Pictures cannot be uploaded."]]), 100],
     ["four of eight", other([[3, "Pictures cannot be uploaded."], [4, "Reasoning is optional."], [6, "Uncached reading is cheap."], [7, "Anyone may reuse it."]]), 100],
     ["three claims on one row of prices", changed(research, (r) => { r.claims[5] = { ...r.claims[6], claim: "Reading costs $0.14" }; r.claims[7] = { ...r.claims[6], claim: "The price holds for a cache miss" }; }), 100],
+    ["words of the source, none of the quotations", changed(research, (r) => { r.claims.forEach((c, i) => { c.claim = i % 2 ? "Pictures: none" : "A licence exists"; c.claim += " ".repeat(i) + "abcdefgh"[i].repeat(3); }); }), 100],
     ["eight claims on four quotations", changed(research, (r) => { r.claims.forEach((c, i) => { if (i > 3) c.evidence_quote = r.claims[i - 4].evidence_quote; c.source_id = "S2"; }); }), 100],
     ["nine claims on three quotations", changed(research, (r) => { r.claims.push({ ...r.claims[0], claim: "One more claim about the model" }); r.claims.forEach((c, i) => { c.evidence_quote = r.claims[i % 3].evidence_quote; c.source_id = "S2"; }); }), 100 - 10 - 10],
     ["the same claim three times", changed(research, (r) => { r.claims[5] = { ...r.claims[6] }; r.claims[7] = { ...r.claims[6] }; }), 100 - 10 - 7],
