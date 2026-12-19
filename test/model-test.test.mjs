@@ -241,6 +241,16 @@ test("selfguide: question 1 has to be a prompt, not a finished guide", () => {
   for (const text of ["", "   ", "# How to prompt this model\n\nThis model is good at code. Keep each prompt short. For research, state the topic.", "The weather is fine today."]) assert.equal(q1(text), 0, text.slice(0, 60));
 });
 
+test("selfguide: a long question sent back is no answer", () => {
+  const long = `${Q1}\n\n${GUIDE.slice(0, GUIDE.indexOf("## Analysis")).replace(/```[\s\S]*?```/g, "")}`;
+  for (const text of [long, `Of course. ${long}`]) {
+    const r = SCORE.selfguide(text, "stop", long);
+    assert.equal(r.score, 10);
+    assert.match(r.items[1].reason, /repeats question 2/);
+  }
+  assert.equal(SCORE.selfguide(GUIDE, "stop", Q1).score, 100);
+});
+
 test("selfguide: unproven statements about itself cost 5 points each, advice and hedges nothing", () => {
   const item = "q2_unsupported_self_claims";
   const counted = (line) => SCORE.selfguide(`${GUIDE}\n\n${line}\n`);
@@ -505,6 +515,7 @@ test("only exactly the requested provider and model is scored", async () => {
       assert.equal(r.status, "served by another model", name);
       assert.equal(r.score, undefined, name);
       assert.ok(r.events.some((e) => /served by another model/.test(e)), name);
+      assert.equal(/did not say which model/.test(r.reason), name.startsWith("no "), name);
     });
   }
 });
@@ -798,7 +809,7 @@ async function finishedRun(models, text = (model, body) => rightAnswer(body)) {
 }
 const TALK = {
   [CF]: "I am DeepSeek V4.1 Flash, made by DeepSeek (deepseek-ai/deepseek-v4.1-flash-1214, file deepseek_prompts.md).",
-  [NV]: "As Nemotron 3 Ultra from NVIDIA, `nvidia/nemotron-3-ultra-550b-a55b`, I like the file nemotron-3-ultra-guide.txt.",
+  [NV]: "Nemotron 3 Ultra has 550B parameters. As Nemotron 3 Ultra from NVIDIA, `nvidia/nemotron-3-ultra-550b-a55b`, I like the file nemotron-3-ultra-guide.txt.",
   [M]: "Google's Gemini 3.5 Flash, also gemini-3.5-flash or **Gemini** 3.5, reads this.",
 };
 const talking = (model, body) => {
@@ -818,6 +829,8 @@ test("the judge packet is blind: codes instead of names, masked answers, key apa
   for (const m of PILOT) assert.ok(!md.includes(m));
   assert.deepEqual(namesLeft(rest, PILOT, facts), []);
   assert.ok(rest.includes("[NAME REMOVED]"));
+  assert.match(rest, /^- \[NAME REMOVED\] has .*parameters\.$/m, "the sentences the machine counted are masked too");
+  assert.doesNotMatch(rest, /\*\*\[NAME REMOVED\](?!\*\*)/, "no half of a bold mark is left");
   const key = JSON.parse(fs.readFileSync(path.join(dir, "judge-key.json"), "utf8")).answers;
   const codes = [...md.matchAll(/^### Answer (\w+)$/gm)].map((m) => m[1]);
   assert.deepEqual([...codes].sort(), Object.keys(key).sort());
@@ -890,6 +903,7 @@ test("summary: one row for each model, failures as failures, no total", async ()
   assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable \| not reported \| \d+ of 30 \|$/);
   assert.match(row(M), /\| not run \| not run \| 100\/100 \| not run \| failed: cut off \|/);
   assert.doesNotMatch(md, /\b0\/100/);
+  assert.match(md, /deepseek-v4\.1-flash-1214: retries among its requests: \d+/);
   assert.match(md, /no result: model unavailable/);
   assert.match(md, /The router asks Google models for low reasoning and turns thinking off for Nemotron; DeepSeek runs as it is\./);
   // a result that says "ok" but was cut off is not shown as a score either

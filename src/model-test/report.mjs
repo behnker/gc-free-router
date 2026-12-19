@@ -179,7 +179,7 @@ export function writeSummary(runDir, results) {
       for (const i of (r.items || []).filter((x) => x.not_applicable)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${i.reason}; the score is out of the other points`);
       for (const e of new Set(r.events || [])) if (!String(r.reason || "").includes(e)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
     }
-    if (m.retries) notes.push(`${m.model}: ${m.retries} of its requests were retries`);
+    if (m.retries) notes.push(`${m.model}: retries among its requests: ${m.retries}`);
   }
   if (results.sources) {
     const missing = results.sources.filter((s) => !s.available);
@@ -230,7 +230,9 @@ function namePatterns(models, keep) {
 
 export function maskNames(text, models, keep = "") {
   let s = String(text);
-  for (const re of namePatterns(models, keep)) s = s.replace(re, REMOVED);
+  // a bold mark that closes inside a removed name is closed again behind it
+  const remove = (found) => ((found.match(/\*\*/g) || []).length % 2 ? `${REMOVED}**` : REMOVED);
+  for (const re of namePatterns(models, keep)) s = s.replace(re, remove);
   const again = REMOVED.replace(/[[\]]/g, "\\$&");
   return s.replace(new RegExp(`${again}(?:[\\s_.:/-]{0,3}${again}|${NAME_TAIL.slice(0, -1)})+`, "gi"), REMOVED);
 }
