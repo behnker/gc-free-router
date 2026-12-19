@@ -196,10 +196,12 @@ export function writeSummary(runDir, results) {
 
 const REMOVED = "[NAME REMOVED]";
 // Makers and families, also inside other words and file names.
-const BRANDS = "deep[ _-]?seek|gemini|gemma|deep[ _-]?mind|google|nemotron|nvidia|qwen|alibaba|llama|glm|zhipu|z\\.ai|zai-org|kimi|moonshot(?:ai)?|mixtral|mistral|ministral|devstral|codestral|magistral|chat[ _-]?gpt|gpt|open[ _-]?ai|claude|anthropic|grok|inkling|thinking[ _-]?machines|big[ _-]?pickle|cloudflare|workers ai|groq|openrouter|hugging ?face|深度求索|通义|千问|智谱|谷歌";
+const BRANDS = "deep[ _-]?seek|gemini|gemma|deep[ _-]?mind|google|nemotron|nvidia|qwen|alibaba|llama|glm|zhipu|z\\.ai|zai-org|kimi|moonshot(?:ai)?|mixtral|mistral|ministral|devstral|codestral|magistral|chat[ _-]?gpt|gpt|open[ _-]?ai|claude|anthropic|grok(?![a-z])|inkling|thinking[ _-]?machines|big[ _-]?pickle|cloudflare|workers ai(?![a-z])|groq|openrouter|hugging ?face|minimax|hailuo|opencode|tokenrouter|blockrun|ovh(?:cloud)?|notebooklm|tensorrt|深度求索|通义|千问|智谱|谷歌";
 // What may follow such a name and belongs to it: "DeepSeek V4.1 Flash", "gemini-2.5-pro-it".
 const AFTER_SPACE = "v?\\d+(?:\\.\\d+)*[a-z]{0,2}|flash|lite|pro|ultra|super|nano|mini|max|large|small|medium|lightning|preview|instruct|coder|moe|vl|omni|oss|turbo";
 const AFTER_MARK = `${AFTER_SPACE}|a\\d+b|latest|chat|base|exp|experimental|it|free|fast|think|thinking|reasoning|fp8|awq|ai|org`;
+// Products and services of the makers. Whole words, as written by them.
+const PRODUCTS = [/(?:\[NAME REMOVED\][ _-]?)?(?<![A-Za-z])AI[ _-]?Studio(?![A-Za-z])/gi, /(?<![A-Za-z])Vertex(?:[ _-]?AI)?(?![A-Za-z])/g, /(?<![A-Za-z])vertex[ _-]?ai(?![A-Za-z])/gi, /(?<![A-Za-z])(?:NIMs?|NeMo|Nemo|CUDA|DGX|NGC|Bard|PaLM|TPUs?|Kilo(?: ?Code)?|K2|Yi|Hangzhou|Mountain View|Santa Clara)(?![A-Za-z])/g];
 const NAME_TAIL = `(?:[\\s*]{1,3}(?:${AFTER_SPACE})(?![A-Za-z])|[_.:/-]{1,3}(?:${AFTER_MARK})(?![A-Za-z]))*`;
 
 // Everything in an answer that could tell whose it is. The same list is used for
@@ -211,8 +213,13 @@ function namePatterns(models, keep) {
   for (const id of models) {
     const label = catalogueLabelWithoutBrackets(catalogue.find((m) => m.compositeId === id)?.label || "");
     for (const part of `${id} ${label}`.split(/[\s/@_:-]+/)) {
+      // "K3.1", "M3.1", "V4.1", and "V4" or "K3" for the family
+      const version = /^([a-z])(\d+)(?:\.\d+)?$/i.exec(part);
+      if (version) own.add(`${version[1]}${version[2]}(?:\\.\\d+)?`);
       // "V4.1", "550B", "a55b", "1214": tell the model on their own
       if (/^v\d|^a?\d+b$|^\d{4}$/i.test(part)) own.add(part.replace(/\./g, "\\."));
+      const size = /^a?(\d+)b$/i.exec(part);
+      if (size) own.add(`${size[1]}(?:b|[ -]billion)`);
       if (/^\d+\.\d+$/.test(part)) own.add(`(?:version|release|v)[ ]?${part.replace(/\./g, "\\.")}`);
     }
     if (label) own.add(label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[\s-]+/g, "[\\s_.-]*"));
@@ -220,8 +227,13 @@ function namePatterns(models, keep) {
   // kept words (the press facts) also keep their numbers
   const ownList = [...own].filter((p) => !new RegExp(`(?<![A-Za-z0-9.])(?:${p})(?![A-Za-z0-9])`, "i").test(keep));
   return [
+    ...PRODUCTS.filter((re) => !keep.match(re)), // first, so that "Open AI Studio" is not read as a maker
     ...(ownList.length ? [new RegExp(`(?<![A-Za-z0-9.])(?:${ownList.join("|")})(?![A-Za-z0-9]|\\.\\d)`, "gi")] : []),
-    new RegExp(`(?:@cf/)?(?:${brands})(?:['’]s)?${NAME_TAIL}`, "gi"),
+    // whatever is joined to a name belongs to it: "DeepSeek-R1", "Qwen3", "deepseek-reasoner"
+    new RegExp(`(?:@cf/)?(?:${brands})(?:\\d+(?:\\.\\d+)*)?(?:-[A-Za-z0-9]+(?:\\.\\d+)*)*(?:['’]s)?${NAME_TAIL}`, "gi"),
+    // "the 3.5 Flash model", "3.5-flash", "V4 Flash"
+    /(?<![A-Za-z0-9.])(?:v\d+(?:\.\d+)?|\d+\.\d+)[ _-](?:flash|ultra|pro|lite|mini|nano|super|turbo|lightning|omni)(?:[ _-]?lite)?(?![A-Za-z])/gi,
+    /(?<![A-Za-z])(?:Flash|Ultra|Pro) \d+\.\d+(?![\d%])/g,
     /\bMeta(?:['’]s| AI| Platforms)\b|\bby Meta\b/g,
     /(?<![A-Za-z])(?:Flash(?:[ _-]?Lite)?|Ultra|Sonnet|Opus|Haiku)(?![A-Za-z])/g,
     /(?<![A-Za-z])flash[ _-]?lite(?![A-Za-z])/gi,
@@ -292,18 +304,19 @@ export function writeJudgePacket(runDir, results) {
   return { md, heldBack };
 }
 
-// A last look, independent of the masking above: names of the models of this run
-// that are still readable when all spaces and punctuation are ignored.
+// A last look, independent of the masking above: names that are still readable when the
+// spaces and punctuation inside them are ignored ("D e e p S e e k"), and any product name.
 export function namesLeft(text, models, keep = "") {
   const squeeze = (t) => String(t).toLowerCase().replace(/[^a-z0-9]/g, "");
-  const squeezed = squeeze(text);
+  // from the start of a word, so that "call a maintainer" is no Llama
+  const reads = (n, t) => new RegExp(`(?<![a-z0-9])${[...n].join("[^a-z0-9]*")}`, "i").test(t);
   const catalogue = listAllAllowlistedModels();
-  const names = new Set();
+  const names = new Set(["aistudio", "vertexai", "tensorrt"]);
   for (const id of models) {
     const label = catalogueLabelWithoutBrackets(catalogue.find((m) => m.compositeId === id)?.label || "");
     for (const n of [id, id.split("/").slice(1).join("/"), id.split("/").at(-1), label, ...(`${id} ${label}`.match(new RegExp(BRANDS, "gi")) || [])]) {
-      if (squeeze(n).length >= 5 && !squeeze(keep).includes(squeeze(n))) names.add(squeeze(n));
+      if (squeeze(n).length >= 5) names.add(squeeze(n));
     }
   }
-  return [...names].filter((n) => squeezed.includes(n));
+  return [...names].filter((n) => reads(n, String(text)) && !reads(n, keep));
 }

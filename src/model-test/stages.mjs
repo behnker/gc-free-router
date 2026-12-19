@@ -188,7 +188,7 @@ export function probeImageDataUrl() {
 // The question of each stage with its limit. A model that thinks first needs room
 // for that as well: the limit is what it may use, not what it will use.
 export const STAGE_LIMITS = {
-  selfguide: { max_tokens: 3000, temperature: 0.7 },
+  selfguide: { max_tokens: 6000, temperature: 0.7 },
   selfguide2: { max_tokens: 12000, temperature: 0.7 },
   research: { max_tokens: 8000, temperature: 0.3 },
   analyse: { max_tokens: 8000, temperature: 0.2 },

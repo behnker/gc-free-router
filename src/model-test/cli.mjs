@@ -60,6 +60,7 @@ async function cmdRun(argv) {
   const models = listOf(flags.models || flags.model || "");
   if (!models.length) throw new UsageError("--models is required");
   const stages = flags.stages ? listOf(flags.stages) : STAGES;
+  if (!stages.length) throw new UsageError("--stages names no stage");
   for (const s of stages) if (!STAGES.includes(s)) throw new UsageError(`unknown stage ${s}`);
   const capText = flags["max-requests-per-model"] ?? "30";
   if (!/^\d+$/.test(capText) || Number(capText) < 1) throw new UsageError("--max-requests-per-model must be a whole number above 0");
