@@ -102,6 +102,13 @@ function judgedAnswers(results) {
   return out.map((a) => ({ ...a, sha256: fingerprint(a.text) }));
 }
 
+// Only a clear yes or no decides points: not "yes or no", "yes/no" or "no idea".
+function clearAnswer(v) {
+  if (typeof v === "boolean") return v;
+  const m = /^\s*(yes|no|true|false)\s*(?:$|[.,;:!(–—-])/i.exec(textOf(v));
+  return m ? /^(?:yes|true)$/i.test(m[1]) : null;
+}
+
 // Reads the scores back through the key, and returns what could not be placed.
 // A score is given by the code of an answer; a model name works as well.
 export function mergeJudgeScores(runDir, results, judgeScores) {
@@ -126,16 +133,18 @@ export function mergeJudgeScores(runDir, results, judgeScores) {
       const rest = Object.fromEntries(Object.entries(own).filter(([k]) => !(k in byStage)));
       model.judge = { ...model.judge, ...byStage, ...(Object.keys(rest).length ? { other: rest } : {}) };
     }
+  }
+  for (const model of results.models) {
     const given = model.judge?.selfguide?.[PROMPT_QUESTION[0]];
-    const says = given === true || /^\s*(?:yes|true)\b/i.test(given) ? true : given === false || /^\s*(?:no|false)\b/i.test(given) ? false : null;
+    const says = clearAnswer(given);
     const guide = model.stageResults.selfguide;
     if (says !== null && guide?.status === "ok" && guide.items?.some((i) => i.item === PROMPT_ITEM && i.left_to_judge)) model.stageResults.selfguide = decideItem(guide, PROMPT_ITEM, says);
-    else if (given !== undefined && says === null) problems.push(`${name}: ${PROMPT_QUESTION[0]} is neither yes nor no; the points stay open`);
+    else if (given !== undefined && says === null) problems.push(`${model.model}: ${PROMPT_QUESTION[0]} is neither yes nor no; the points stay open`);
   }
   return problems;
 }
 
-const yesNo = (v) => (v === true ? "yes" : v === false ? "no" : v === undefined || v === null ? "—" : textOf(v));
+const yesNo = (v) => (v === true ? "yes" : v === false ? "no" : textOf(v).trim() || "—");
 
 function judgeTable(models) {
   const rows = [];
@@ -312,8 +321,8 @@ export function writeJudgePacket(runDir, results) {
   section("Press releases", ["Each model was asked for a press release of 300 to 400 words that uses only these facts:", "", ...Object.entries(facts).map(([id, f]) => `- ${id}: ${f}`)], answers.filter((a) => a.stage === "press"), factText);
   const shown = answers.filter((a) => !heldBack.includes(a.code));
   if (shown.length) {
-    const form = Object.fromEntries(shown.map((a) => [a.code, { ...Object.fromEntries(questionsFor(a.stage).map(([k]) => [k, "yes or no"])), comment: "" }]));
-    lines.push("", "## Your scores", "", "Give your scores as one JSON object in this form:", "", "```json", JSON.stringify(form, null, 2), "```");
+    const form = Object.fromEntries(shown.map((a) => [a.code, { ...Object.fromEntries(questionsFor(a.stage).map(([k]) => [k, ""])), comment: "" }]));
+    lines.push("", "## Your scores", "", "Give your scores as one JSON object in this form, with \"yes\" or \"no\" for every question:", "", "```json", JSON.stringify(form, null, 2), "```");
   }
   const md = `${lines.join("\n")}\n`;
   writeFileAtomic(path.join(runDir, "judge-packet.md"), md);
