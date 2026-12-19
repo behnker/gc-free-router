@@ -1005,12 +1005,15 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
     },
   });
   const port = await listen(server);
+  let ahead = 0;
+  const realNow = Date.now;
+  Date.now = () => realNow() + ahead;
   try {
     await withPort(port, async () => {
       const dir = tmp("pilot");
       writeSources(dir, pages());
-      // the pauses are short, but long enough for the one second the provider asked for
-      const real = { now: () => Date.now(), sleep: () => new Promise((r) => { setTimeout(r, 400); }) };
+      // a pause moves the clock that the router reads, so that its own waiting times end as in a real run
+      const real = { now: () => Date.now(), sleep: async (ms) => { ahead += ms; } };
       // stop in the middle: first only some stages, then the whole run again
       for (const stages of [["probes", "analyse"], STAGES]) for (const model of PILOT) await go(dir, stages, { model, clock: real });
       const first = buildResultsJson(dir).models;
@@ -1037,6 +1040,7 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
       if (process.env.GC_MODEL_TEST_KEEP) fs.cpSync(dir, process.env.GC_MODEL_TEST_KEEP, { recursive: true });
     });
   } finally {
+    Date.now = realNow;
     server.closeAllConnections();
     server.close();
     upstream.closeAllConnections();
