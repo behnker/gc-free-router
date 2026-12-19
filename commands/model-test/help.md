@@ -19,6 +19,6 @@ Before the first request the command shows the planned requests and tokens for e
 
 A score is given only for a finished answer from exactly the model and provider that were asked for. An answer that breaks off, is cut off at the token limit, comes from a cache or from another model is shown as failed, with the reason, and never as 0 points.
 
-report writes results.json, summary.md, judge-packet.md and judge-key.json into the run folder. The packet shows the answers under random codes with the model names removed. Do not give judge-key.json to the judge.
+report writes results.json, summary.md, judge-packet.md and judge-key.json into the run folder. The packet shows the answers under random codes with the model names removed. Do not give judge-key.json to the judge. Whether question 1 of the self-guide was answered with a prompt or with a finished guide is left to the judge: until the judge's scores are read in, those 10 points count neither for nor against a model.
 
 The runner talks only to the local router (POST /v1/chat/completions) with the fixed inputs from model-tests/fixtures/ and never reads API keys.

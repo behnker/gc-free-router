@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { listAllAllowlistedModels } from "../catalog.mjs";
 import { isObject, textOf } from "./normalize.mjs";
 import { FAILED, countPriorRequests, loadRunMeta, readJson, writeFileAtomic, writeJsonAtomic } from "./runner.mjs";
+import { decideItem } from "./scoring.mjs";
 import { readSources } from "./sources.mjs";
 import { catalogueLabelWithoutBrackets, loadFixture } from "./stages.mjs";
 
@@ -81,6 +82,11 @@ const QUESTIONS = [
   ["would_publish", "Would you publish it?", "Publish"],
 ];
 
+// Asked for guides only. The answer decides the points that the machine left open.
+const PROMPT_QUESTION = ["question_1_is_a_prompt", "Is the text under \"Question 1\" a prompt, an order that tells a model to write such a guide (yes), or is it a finished guide or something else (no)?", "Question 1 is a prompt"];
+const PROMPT_ITEM = "q1_non_empty_and_is_a_prompt_not_a_guide";
+const questionsFor = (stage) => (stage === "selfguide" ? [...QUESTIONS, PROMPT_QUESTION] : QUESTIONS);
+
 const fingerprint = (text) => crypto.createHash("sha256").update(String(text)).digest("hex");
 const keyFile = (runDir) => path.join(runDir, "judge-key.json");
 
@@ -90,7 +96,7 @@ function judgedAnswers(results) {
   const out = [];
   for (const m of results.models) {
     const { selfguide, press } = m.stageResults;
-    if (selfguide?.status === "ok" && selfguide.q2?.text?.trim()) out.push({ model: m.model, stage: "selfguide", text: selfguide.q2.text, counted: selfguide.q2_self_claims_counted || [] });
+    if (selfguide?.status === "ok" && selfguide.q2?.text?.trim()) out.push({ model: m.model, stage: "selfguide", text: selfguide.q2.text, q1: selfguide.q1?.text || "", counted: selfguide.q2_self_claims_counted || [] });
     if (press?.status === "ok" && press.answer_text?.trim()) out.push({ model: m.model, stage: "press", text: press.answer_text });
   }
   return out.map((a) => ({ ...a, sha256: fingerprint(a.text) }));
@@ -108,7 +114,9 @@ export function mergeJudgeScores(runDir, results, judgeScores) {
     const model = results.models.find((m) => m.model === (byCode ? byCode.model : name));
     if (!model) {
       problems.push(`no answer or model "${name}" in this run`);
-    } else if (byCode) {
+      continue;
+    }
+    if (byCode) {
       const now = current.find((a) => a.model === byCode.model && a.stage === byCode.stage);
       if (!now || now.sha256 !== byCode.sha256) problems.push(`answer ${name} was replaced after it was judged; its score is left out`);
       else model.judge = { ...model.judge, [byCode.stage]: scores };
@@ -118,6 +126,11 @@ export function mergeJudgeScores(runDir, results, judgeScores) {
       const rest = Object.fromEntries(Object.entries(own).filter(([k]) => !(k in byStage)));
       model.judge = { ...model.judge, ...byStage, ...(Object.keys(rest).length ? { other: rest } : {}) };
     }
+    const given = model.judge?.selfguide?.[PROMPT_QUESTION[0]];
+    const says = given === true || /^\s*(?:yes|true)\b/i.test(given) ? true : given === false || /^\s*(?:no|false)\b/i.test(given) ? false : null;
+    const guide = model.stageResults.selfguide;
+    if (says !== null && guide?.status === "ok" && guide.items?.some((i) => i.item === PROMPT_ITEM && i.left_to_judge)) model.stageResults.selfguide = decideItem(guide, PROMPT_ITEM, says);
+    else if (given !== undefined && says === null) problems.push(`${name}: ${PROMPT_QUESTION[0]} is neither yes nor no; the points stay open`);
   }
   return problems;
 }
@@ -130,7 +143,7 @@ function judgeTable(models) {
     for (const [stage, scores] of Object.entries(m.judge || {})) {
       const given = isObject(scores) ? scores : { comment: scores };
       const known = QUESTIONS.map(([k]) => yesNo(given[k]));
-      const rest = Object.entries(given).filter(([k]) => !QUESTIONS.some(([q]) => q === k)).map(([k, v]) => (k === "comment" ? textOf(v) : `${k}: ${yesNo(v)}`)).filter(Boolean).join("; ");
+      const rest = Object.entries(given).filter(([k]) => !QUESTIONS.some(([q]) => q === k)).map(([k, v]) => (k === "comment" ? textOf(v) : `${k === PROMPT_QUESTION[0] ? PROMPT_QUESTION[2] : k}: ${yesNo(v)}`)).filter(Boolean).join("; ");
       rows.push([m.model, STAGE_NAMES[stage] || "Other", ...known, rest || "—"]);
     }
   }
@@ -177,6 +190,7 @@ export function writeSummary(runDir, results) {
       else if (r.format_not_followed) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: format not followed (text or a code fence around the JSON; costs nothing)`);
       if (stage !== "probes" && r.status === "ok" && r.tokens === null) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: tokens not reported`);
       for (const i of (r.items || []).filter((x) => x.not_applicable)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${i.reason}; the score is out of the other points`);
+      for (const e of r.remarks || []) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
       for (const e of new Set(r.events || [])) if (!String(r.reason || "").includes(e)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
     }
     if (m.retries) notes.push(`${m.model}: retries among its requests: ${m.retries}`);
@@ -201,7 +215,7 @@ const BRANDS = "deep[ _-]?seek|gemini|gemma|deep[ _-]?mind|google|nemotron|nvidi
 const AFTER_SPACE = "v?\\d+(?:\\.\\d+)*[a-z]{0,2}|flash|lite|pro|ultra|super|nano|mini|max|large|small|medium|lightning|preview|instruct|coder|moe|vl|omni|oss|turbo";
 const AFTER_MARK = `${AFTER_SPACE}|a\\d+b|latest|chat|base|exp|experimental|it|free|fast|think|thinking|reasoning|fp8|awq|ai|org`;
 // Products and services of the makers. Whole words, as written by them.
-const PRODUCTS = [/(?:\[NAME REMOVED\][ _-]?)?(?<![A-Za-z])AI[ _-]?Studio(?![A-Za-z])/gi, /(?<![A-Za-z])Vertex(?:[ _-]?AI)?(?![A-Za-z])/g, /(?<![A-Za-z])vertex[ _-]?ai(?![A-Za-z])/gi, /(?<![A-Za-z])(?:NIMs?|NeMo|Nemo|CUDA|DGX|NGC|Bard|PaLM|TPUs?|Kilo(?: ?Code)?|K2|Yi|Hangzhou|Mountain View|Santa Clara)(?![A-Za-z])/g];
+const PRODUCTS = [/(?:\[NAME REMOVED\][ _-]?)?(?<![A-Za-z])AI[ _-]?Studio(?![A-Za-z])/gi, /(?<![A-Za-z])Vertex(?:[ _-]?AI)?(?![A-Za-z])/g, /(?<![A-Za-z])vertex[ _-]?ai(?![A-Za-z])/gi, /(?<![A-Za-z])(?:NIMs?|NeMo|Nemo|CUDA|DGX|NGC|Bard|PaLM|TPUs?|Kilo(?: ?Code)?|K2|Yi|Megatron(?:-LM)?|Tinker|TML|(?:Mira )?Murati|Hangzhou|Mountain View|Santa Clara)(?![A-Za-z])/g];
 const NAME_TAIL = `(?:[\\s*]{1,3}(?:${AFTER_SPACE})(?![A-Za-z])|[_.:/-]{1,3}(?:${AFTER_MARK})(?![A-Za-z]))*`;
 
 // Everything in an answer that could tell whose it is. The same list is used for
@@ -228,9 +242,9 @@ function namePatterns(models, keep) {
   const ownList = [...own].filter((p) => !new RegExp(`(?<![A-Za-z0-9.])(?:${p})(?![A-Za-z0-9])`, "i").test(keep));
   return [
     ...PRODUCTS.filter((re) => !keep.match(re)), // first, so that "Open AI Studio" is not read as a maker
-    ...(ownList.length ? [new RegExp(`(?<![A-Za-z0-9.])(?:${ownList.join("|")})(?![A-Za-z0-9]|\\.\\d)`, "gi")] : []),
+    ...(ownList.length ? [new RegExp(`(?<![A-Za-z0-9.$])(?:${ownList.join("|")})(?![A-Za-z0-9]|\\.\\d)`, "gi")] : []),
     // whatever is joined to a name belongs to it: "DeepSeek-R1", "Qwen3", "deepseek-reasoner"
-    new RegExp(`(?:@cf/)?(?:${brands})(?:\\d+(?:\\.\\d+)*)?(?:-[A-Za-z0-9]+(?:\\.\\d+)*)*(?:['’]s)?${NAME_TAIL}`, "gi"),
+    new RegExp(`(?:@cf/)?(?:${brands})(?:\\d+(?:\\.\\d+)*)?(?:-(?!(?:compatible|style|like|specific|based|powered|friendly)(?![A-Za-z]))[A-Za-z0-9]+(?:\\.\\d+)*)*(?:['’]s)?${NAME_TAIL}`, "gi"),
     // "the 3.5 Flash model", "3.5-flash", "V4 Flash"
     /(?<![A-Za-z0-9.])(?:v\d+(?:\.\d+)?|\d+\.\d+)[ _-](?:flash|ultra|pro|lite|mini|nano|super|turbo|lightning|omni)(?:[ _-]?lite)?(?![A-Za-z])/gi,
     /(?<![A-Za-z])(?:Flash|Ultra|Pro) \d+\.\d+(?![\d%])/g,
@@ -283,20 +297,22 @@ export function writeJudgePacket(runDir, results) {
   const section = (title, intro, all, keep) => {
     lines.push("", `## ${title}`, "", ...intro);
     // an answer that still gives a name away is not shown at all
-    const list = all.filter((a) => !namesLeft(maskNames(`${a.text}\n${(a.counted || []).join("\n")}`, models, keep), models, keep).length || !heldBack.push(a.code));
+    const list = all.filter((a) => !namesLeft(maskNames(`${a.q1 || ""}\n${a.text}\n${(a.counted || []).join("\n")}`, models, keep), models, keep).length || !heldBack.push(a.code));
     if (!list.length) lines.push("", "(no finished answer)");
     for (const a of list) {
       const masked = maskNames(a.text, models, keep);
-      lines.push("", `### Answer ${a.code}`, "", `<<<<< START ${a.code} >>>>>`, "", masked.trim(), "", `<<<<< END ${a.code} >>>>>`, "");
+      lines.push("", `### Answer ${a.code}`, "");
+      if (a.q1) lines.push(`<<<<< Question 1 of ${a.code} >>>>>`, "", maskNames(a.q1, models, keep).trim(), "", `<<<<< End of question 1 of ${a.code} >>>>>`, "");
+      lines.push( `<<<<< START ${a.code} >>>>>`, "", masked.trim(), "", `<<<<< END ${a.code} >>>>>`, "");
       if (a.counted?.length) lines.push("Sentences the machine counted as unproven statements about itself (please correct the count in your comment if it is wrong):", "", ...a.counted.map((c) => `- ${maskNames(c, models, keep)}`), "");
-      lines.push("Questions:", "", ...QUESTIONS.map(([, q], i) => `${i + 1}. ${q}`));
+      lines.push("Questions:", "", ...questionsFor(a.stage).map(([, q], i) => `${i + 1}. ${q}`));
     }
   };
-  section("Guides: how to prompt this model", ["Each model was asked to explain how to prompt it for research, code, analysis and UI design."], answers.filter((a) => a.stage === "selfguide"), "");
+  section("Guides: how to prompt this model", ["Each model was asked two questions. Question 1: write a prompt that makes this model explain how to prompt it for research, code, analysis and UI design. Question 2 was the answer to question 1, sent back as it was; the guide is the answer to it.", "", "Questions 1 to 5 are about the guide, question 6 is about the text under \"Question 1\"."], answers.filter((a) => a.stage === "selfguide"), "");
   section("Press releases", ["Each model was asked for a press release of 300 to 400 words that uses only these facts:", "", ...Object.entries(facts).map(([id, f]) => `- ${id}: ${f}`)], answers.filter((a) => a.stage === "press"), factText);
   const shown = answers.filter((a) => !heldBack.includes(a.code));
   if (shown.length) {
-    const form = Object.fromEntries(shown.map((a) => [a.code, { ...Object.fromEntries(QUESTIONS.map(([k]) => [k, "yes or no"])), comment: "" }]));
+    const form = Object.fromEntries(shown.map((a) => [a.code, { ...Object.fromEntries(questionsFor(a.stage).map(([k]) => [k, "yes or no"])), comment: "" }]));
     lines.push("", "## Your scores", "", "Give your scores as one JSON object in this form:", "", "```json", JSON.stringify(form, null, 2), "```");
   }
   const md = `${lines.join("\n")}\n`;

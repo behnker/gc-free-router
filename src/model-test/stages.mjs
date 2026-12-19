@@ -96,6 +96,7 @@ export function buildResearchPrompt(fixture, packText) {
   lines.push("");
   lines.push("Instructions:");
   for (const i of fixture.required_output.instructions || []) lines.push(`- ${i}`);
+  lines.push("- Use at least four different quotations, and make no claim twice.");
   lines.push("- Use no URL that is not in the source pack, and do not invent facts or numbers.");
   return lines.join("\n");
 }

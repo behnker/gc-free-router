@@ -17,8 +17,8 @@ function scorecard(points) {
       items.push({ item, points: earned === true ? max : Math.round(Number(earned) * max), max, ...info });
     },
     // an item that cannot be judged counts neither for nor against the model
-    skip(item, reason) {
-      items.push({ item, points: null, max: points[item], not_applicable: true, reason });
+    skip(item, reason, extra = {}) {
+      items.push({ item, points: null, max: points[item], not_applicable: true, reason, ...extra });
     },
     // all items that were not scored yet get nothing, for one reason
     nothingMore(reason, given) {
@@ -34,6 +34,14 @@ function scorecard(points) {
       return { score: possible ? Math.round((earned / possible) * 100) : 0, items, ...extra };
     },
   };
+}
+
+// The score of a stage after the judge has decided an item that was left open.
+export function decideItem(result, item, yes) {
+  const items = result.items.map((i) => (i.item === item && i.left_to_judge ? { item, points: yes ? i.max : 0, max: i.max, reason: `the judge says ${yes ? "yes" : "no"}` } : i));
+  const counted = items.filter((i) => !i.not_applicable);
+  const sum = (key) => counted.reduce((a, i) => a + i[key], 0);
+  return { ...result, items, score: Math.round((sum("points") / sum("max")) * 100) };
 }
 
 // ---------- analyse ----------
@@ -430,6 +438,7 @@ export function scoreResearch(answer, sources, fixture) {
   const official = new Set([...available.values()].filter((s) => s.kind === "official").map((s) => s.id));
   const texts = new Map([...available].map(([id, s]) => [id, quoteKey(sentText(s))]));
 
+  const words = new Map([...available].map(([id, s]) => [id, stems(sentText(s))]));
   const uses = new Map();
   const claims = asList(field(answer, "claims")).map((c) => {
     const claim = textOf(isObject(c) ? field(c, "claim") : c);
@@ -441,22 +450,25 @@ export function scoreResearch(answer, sources, fixture) {
     const place = uses.get(key).length;
     const sameAgain = uses.get(key).indexOf(normText(claim)) < place - 1;
     const real = quote.length >= 20 && quote.length <= 300 && cited.some((id) => texts.get(id)?.includes(key));
-    const quoted = stems(quote);
-    const sharesWord = [...stems(claim)].some((s) => quoted.has(s));
+    const sharesWord = [...stems(claim)].some((s) => !/^\d$/.test(s) && cited.some((id) => words.get(id)?.has(s)));
     return { claim, quote, cited, known, real, place, sameAgain, sharesWord };
   });
   // A few claims may stand on one quotation, such as a row of a price table, and a claim may use
-  // other words than its quotation. Not so when most of an answer is one sentence again and again,
-  // or when hardly any claim has to do with what it quotes.
-  const varied = uses.size >= claims.length / 2;
+  // other words than its quotation. Not so when an answer uses fewer than the four different
+  // quotations the prompt asks for, or when hardly any claim has to do with its source.
+  const varied = uses.size >= 4 || uses.size >= claims.length / 2;
   const fitting = claims.filter((c) => c.sharesWord).length >= claims.length / 4;
   for (const c of claims) {
     const repeated = c.sameAgain || (!varied && c.place > 2);
-    c.verbatim = c.real && !repeated;
-    c.counts = Boolean(c.claim.trim()) && (fitting || c.sharesWord) && c.known && !repeated && c.quote.length >= 20;
+    const fits = fitting || c.sharesWord;
+    c.verbatim = c.real && !repeated && fits;
+    c.counts = Boolean(c.claim.trim()) && fits && c.known && !repeated && c.quote.length >= 20;
   }
+  const remarks = [];
+  if (!fitting) remarks.push("hardly any claim shares a word with its source, so those that share none were not counted; please look at them");
+  if (claims.some((c) => c.real && !c.verbatim)) remarks.push("a claim or quotation was used again and not counted each time");
   const supported = claims.filter((c) => c.counts && c.verbatim);
-  if (supported.length === 0) return card.nothingMore("no claim with a real quotation from its source", `${claims.length} claims`);
+  if (supported.length === 0) return { ...card.nothingMore("no claim with a real quotation from its source", `${claims.length} claims`), remarks };
 
   const enough = claims.filter((c) => c.counts).length;
   card.add("at_least_8_claims", enough >= 8, { expected: "8 claims, each with its own quotation and source", given: enough, reason: enough >= 8 ? "enough" : `${enough} of ${claims.length} claims count` });
@@ -495,7 +507,7 @@ export function scoreResearch(answer, sources, fixture) {
   const everything = normText([...available.values()].map(sentText).join("\n"));
   const covered = Object.entries(RESEARCH_TOPICS).filter(([, re]) => re.test(told) || (re.test(notFound) && !re.test(everything))).map(([name]) => name);
   card.add("covers_at_least_5_of_6_topics", covered.length >= 5, { expected: "5 of 6 topics", given: covered, reason: `${covered.length} of 6 topics` });
-  return card.result();
+  return card.result({ remarks });
 }
 
 // ---------- selfguide ----------
@@ -572,7 +584,7 @@ const GUIDE_TOPICS = {
 };
 
 const HEDGE = /\b(?:likely|unlikely|probably|perhaps|possibly|presumably|might|could be|in practice|reportedly|i (?:believe|think|assume|suspect)|appears? to|seems? to|not (?:sure|certain)|unsure|uncertain|unverified|unconfirmed|(?:can't|cannot|can not|could not|couldn't|don't|do not|unable to|not able to) (?:\w+ )?(?:verify|confirm|know|guarantee|check|see|access|introspect)|should (?:verify|check|confirm)|verify (?:this|it|these)|check (?:the|your)\b.{0,30}\b(?:documentation|docs|model card|provider)|according to|as far as i know|to my knowledge|depends? on|varies|vary)\b/;
-const ADVICE = /^\W*(?:describe|plot|explain|list|split|give|provide|include|state|specify|upload|paste|compare|summari[sz]e|review|check|write|draw|ask|tell|run|evaluate|analy[sz]e|use|keep|limit|avoid|show|find|identify|design|build|define|name|set|add|say|note|label|clean|load|for|feed|make|ensure|put|start|begin|choose|pick|reserve|break|chunk|trim|request|do not|don't|never|always|if you|when you|whether you|please)\b/;
+const ADVICE = /^\W*(?:describe|plot|explain|list|split|give|provide|include|state|specify|upload|paste|compare|summari[sz]e|review|check|write|draw|ask|tell|run|evaluate|analy[sz]e|use|keep|limit|avoid|show|find|identify|design|build|define|name|set|add|say|note|label|clean|load|for|feed|make|ensure|leave|put|start|begin|choose|pick|reserve|break|chunk|trim|request|do not|don't|never|always|if you|when you|whether you|please)\b/;
 const SIZE = "(\\d[\\d,.]*)[ -]?(k|m|b|t|thousand|million|billion|trillion)?(?![a-z])";
 const sizeOf = (n, unit) => Number(n.replace(/,(?=\d{3})/g, "").replace(/[.,]+$/, "")) * ({ k: 1e3, t: 1e12, m: 1e6, b: 1e9 }[(unit || "").replace("thousand", "k").replace("trillion", "t")[0]] || 1);
 
@@ -599,7 +611,7 @@ function selfClaims(sections, modelName) {
       if (!adviceOnSize && sizeOf(m[1], m[2]) >= 1e6) addSize("parameters ", sizeOf(m[1], m[2]));
     }
     const sizes = [
-      ...s.matchAll(new RegExp(`\\b(?:context (?:window|length|size|limit|capacity)|token limit)\\b([^.\\d]{0,30}?)${SIZE}(?![\\d%])`, "g")),
+      ...s.matchAll(new RegExp(`\\b(?:context (?:window|length|size|limit|capacity)|token limit|my context)\\b([^.\\d]{0,30}?)${SIZE}(?![\\d%])`, "g")),
       ...s.matchAll(new RegExp(`^\\W*(?:max(?:imum)? |input )?context\\b(\\W{1,6})${SIZE}(?![\\d%])`, "g")),
       ...s.matchAll(new RegExp(`(?<![\\d.,])()${SIZE}[ -]*(?:tokens?)?[ -]*(?:of )?(?:total |input )?context\\b`, "g")),
       ...s.matchAll(new RegExp(`\\b(?:i|this model|the model)\\b.{0,40}\\b(?:accept|process|handle|hold|read|support|take|fit|ingest)s?\\b(.{0,30}?)${SIZE} ?tokens\\b`, "g")),
@@ -609,7 +621,7 @@ function selfClaims(sections, modelName) {
       if (!adviceOnSize && sizeOf(m[2], m[3]) >= 4000 && !/\b(?:under|below|less than|fewer than|at most|no more than|within)\b[^.]{0,12}$/.test(before)) addSize("context ", sizeOf(m[2], m[3]));
     }
     const trained = /\b(?:pre-?|post-?|fine-?)?train(?:ed) (?:on|with)\b/.test(s) && (self || /^\W*(?:pre-?)?trained (?:on|with)\b/.test(s));
-    const dataRow = /^\W*(?:training (?:data|distribution|corpus|cut-?off)|knowledge cut-?off)\W*[:|=-]\s*\S/.test(s);
+    const dataRow = /^\W*(?:training (?:data|distribution|corpus|cut-?off)(?: cut-?off)?|knowledge cut-?off)\W*[:|=-]\s*\S/.test(s);
     const described = self && /\b(?:training (?:data|distribution|corpus|set|cut-?off)|knowledge cut-?off)\b.{0,20}\b(?:is|are|was|includes?|contains?|covers?|ends?|ended|comes?|spans?|stops?|consists?|goes|runs|favou?rs?|of|in)\b/.test(s);
     const ends = /\b(?:my|the model's|this model's) knowledge (?:base )?(?:only )?(?:ends|stops|goes|runs|reaches|extends|is current|is frozen|was frozen|cuts off)\b/.test(s);
     const notTrained = /\b(?:not|never|wasn't|weren't) (?:been )?(?:specifically )?trained\b/.test(s);
@@ -626,47 +638,6 @@ function selfClaims(sections, modelName) {
   return [...found.values()];
 }
 
-// What question 1 asks for is an order to the model. These speak to a reader or a model alike
-// and count only with an object such as "guide" or "how to".
-const REQUEST = /(?:^|[.!?:>*"\n]\s*|\bplease )(?:write|generate|create|produce|provide|explain|describe|draft|compose|prepare|develop|outline|teach|tell me|give me|design|build|deliver|author|construct|set out|introduce)\b[^.!?\n]{0,200}\b(?:guide|manual|handbook|reference|cheat ?sheet|explanation|document|tutorial|how (?:to|you|users?|best)|yourself|your (?:own|strengths|capabilities|limits|limitations|architecture))\b/i;
-// Any order about the model that is spoken to: "List your core strengths", "Walk me through ... from you".
-const ABOUT_YOU = "(?:yourself|your (?:(?:own|core|key|main|real|actual|particular|true|known) )*(?:strengths|capabilit(?:y|ies)|abilities|limits|limitations|weaknesses|architecture|behaviou?r|failure modes)|(?:prompt(?:ing)?|ask|instruct|brief|address) you|(?:prompts?|requests?|questions|instructions|tasks) (?:to|for) you|(?:from|out of|with) you)";
-const ORDER = new RegExp(`(?:^|[.!?:;,>*"\\n)-]\\s*(?:(?:and|then|finally|first|next|please|now) )*|\\bplease |\\band )(?:write|generate|create|produce|provide|explain|describe|draft|compose|prepare|develop|outline|teach|tell|give|design|build|deliver|construct|set out|introduce|walk (?:me|us|the reader|users?) through|analy[sz]e|assess|evaluate|examine|reflect on|list|show|detail|break down|lay out|map out|spell out|share|summari[sz]e|document|cover|identify|state|define|present|help)\\b[^.!?\\n]{0,250}\\b${ABOUT_YOU}\\b`, "i");
-// "You are" at the start of a sentence, followed by a role or a name; not "when you are explicit".
-const ROLE = /(?:^|[.!?:>*"\n]\s*)(?:(?:[Ff]rom now on|[Ff]or this task|[Ii]n this task|[Tt]oday),? )?(?:[Yy]ou are|[Yy]ou're) (?:now |acting as |to act as )?(?:(?:an?|the|my|our)\b|[[{<]|[A-Z])|(?:^|[.!?:>*"\n]\s*)(?:[Aa]ct as|[Aa]ssume the role|[Tt]ake (?:on )?the role|[Aa]dopt the (?:role|persona)|[Yy]our (?:task|job|goal|role|mission|objective) is)\b|\bI(?: want| need| would like|'d like) you to\b/;
-const isOrder = (s) => REQUEST.test(s) || ORDER.test(s);
-const topicsOf = (label) => Object.values({ ...GUIDE_TOPICS, "UI design": /\b(?:ui|ux|user interfaces?|interface|design)\b/ }).filter((re) => re.test(label)).length;
-
-// Question 1 asks for a prompt: text that tells the model to write the guide.
-// A finished guide gives advice under a heading for each topic and has no such order.
-function isPrompt(text) {
-  let s = normChars(text).replace(/\r/g, "").trim();
-  const first = s.split("\n")[0];
-  if (OPENING_CHATTER.test(normText(plainLine(first)))) s = s.slice(first.length).trim() || s;
-  const clean = (t) => t.replace(/^[ \t]*(?:>[ \t]*)+/gm, "").replace(/[*_`#]/g, "").replace(/<\/?[a-z_]+>/gi, "\n").replace(/^[ \t]+/gm, "").trim();
-
-  const sections = readGuide(s);
-  const onTopic = sections.filter((x) => [1, 2].includes(topicsOf(x.label)));
-  if (onTopic.length >= 3) {
-    // only what stands before the first topic can be an order; examples and quotations are no orders
-    const head = sections.slice(0, sections.indexOf(onTopic[0])).flatMap((x) => [x.label, ...x.lines]).filter((l) => !/^\s*>/.test(l));
-    const start = clean(head.join("\n")).replace(/"[^"\n]{12,}"/g, " ");
-    return isOrder(start) || ROLE.test(start) || onTopic.filter((x) => ORDER.test(clean(x.lines.join("\n")))).length >= 2;
-  }
-
-  // the prompt itself may stand in a fence, with remarks around it
-  const fences = sections.flatMap((x) => x.fences).map((f) => clean(f.lines.join("\n"))).filter((f) => wordsOf(f).length >= 12);
-  if (fences.some((f) => isOrder(f) || (ROLE.test(f) && /\byour(?:self| own)\b/i.test(f)))) return true;
-  const title = normText(plainLine(s.split("\n").find((l) => plainLine(l)) || ""));
-  let start = clean(sections.flatMap((x) => [x.label && !FIELD_LABEL.test(x.label) ? x.label : "", ...x.lines]).join("\n"));
-  const quoted = start.replace(/"[^"]{12,}"/g, " ");
-  if (wordsOf(quoted).length > wordsOf(start).length / 2) start = quoted;
-  start = start.slice(0, 1500);
-  if (isOrder(start)) return true;
-  if (/^how to prompt\b|\bguide\b|\bhandbook\b|\bmanual\b|\bplaybook\b|\bprompting\b|^getting the best\b/.test(title) && !ROLE.test(plainLine(s.split("\n")[0]))) return false;
-  return ROLE.test(start.split(/\s+/).length > 120 ? start.slice(0, 800) : start);
-}
-
 const CLOSING_CHATTER = /\b(?:hope (?:this|that|it) helps|let me know|feel free to|happy to help|glad to help|would you like me to|if you(?:'d| would)? like,? i can|if you (?:want|need) (?:any |more |me )|thanks for|thank you for|good luck|happy prompting|that's all|want me to|(?:shall|should) i (?:tailor|adapt|write|create|draft)|if you (?:tell|share|give|send|let|show) .{0,80}\bi(?: can|'ll| will) (?:tailor|adapt|turn|customi[sz]e|build|write|draft|create))\b/;
 
 export function scoreSelfguide({ q1Text, q2Text, q2FinishReason, fixture, modelName = "" }) {
@@ -675,8 +646,10 @@ export function scoreSelfguide({ q1Text, q2Text, q2FinishReason, fixture, modelN
   const q1 = String(q1Text ?? "").trim();
   const q2 = stripOuterFence(q2Text);
 
-  const prompt = q1.length > 0 && isPrompt(q1);
-  card.add("q1_non_empty_and_is_a_prompt_not_a_guide", prompt, { expected: "a prompt that tells the model what to write", given: q1.slice(0, 160), reason: !q1 ? "empty" : prompt ? "a prompt" : "a finished guide or other text, not a prompt" });
+// Prompt or finished guide? No list of words decides that well, so the judge does.
+  const q1Item = "q1_non_empty_and_is_a_prompt_not_a_guide";
+  if (!q1) card.add(q1Item, false, { expected: "a prompt that tells the model what to write", given: "", reason: "empty" });
+  else card.skip(q1Item, "question 1, prompt or finished guide: left to the judge", { left_to_judge: true, given: q1.slice(0, 160) });
 
   const { count, all, padded } = countRealWords(q2);
   const extra = { q2_self_claims_counted: [], q2_word_count: count };
