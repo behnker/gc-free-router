@@ -1,375 +1,255 @@
-// Stage execution: probes, selfguide, research, analyse, decide, press.
-import fs from "node:fs";
+// Runs the stages for one model: asks, checks, scores and writes each result.
+// A stage is either "ok", with a score, or failed, with a reason and no score.
 import path from "node:path";
-import { Runner, BudgetExhaustedError, modelDir, countPriorRequests, writeJsonAtomic } from "./runner.mjs";
-import { sourcePackText } from "./sources.mjs";
-import { loadFixture, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildResearchPrompt, buildSelfguidePrompt, probeImageDataUrl, buildProbes, stripHtmlToText, catalogueLabelWithoutBrackets, extractJsonFromAnswer, bareJson } from "./stages.mjs";
+import { estimateCloudflareNeurons, listAllAllowlistedModels } from "../catalog.mjs";
+import { SOURCE_CUT, bareJson, field, isObject, stripOuterFence } from "./normalize.mjs";
+import { FAILED, RouterNotReachable, Runner, StageFailure, countPriorRequests, modelDir, readJson, stageResultPath, writeFileAtomic, writeJsonAtomic } from "./runner.mjs";
+import { readSources, sourcePackText } from "./sources.mjs";
+import {
+  STAGE_LIMITS, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildProbes, buildResearchPrompt, buildSelfguidePrompt,
+  catalogueLabelWithoutBrackets, extractJsonFromAnswer, loadFixture, probeImageDataUrl,
+} from "./stages.mjs";
 import { scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "./scoring.mjs";
-import { readSources, writeSources } from "./sources.mjs";
 
-export const FIXTURES = {};
+export const STAGES = ["probes", "selfguide", "research", "analyse", "decide", "press"];
 
-function getFixture(name) {
-  if (!FIXTURES[name]) FIXTURES[name] = loadFixture(name);
-  return FIXTURES[name];
+const ask = (stage, content) => ({ messages: [{ role: "user", content }], ...STAGE_LIMITS[stage] });
+const tokensOf = (text) => Math.ceil(String(text).length / 4);
+
+// ---------- one function per stage ----------
+
+const JUDGE_PROBE = {
+  speed: (a) => ({
+    supported: true,
+    seconds: Number(a.seconds.toFixed(2)),
+    tokensPerSecond: a.usage && a.usage.completion_tokens ? Number((a.usage.completion_tokens / a.seconds).toFixed(1)) : null,
+    evidence: a.text.slice(0, 200),
+  }),
+  json: (a) => {
+    const inner = stripOuterFence(a.text);
+    const parsed = bareJson(inner) ? JSON.parse(inner) : null;
+    const ok = isObject(parsed) && "answer" in parsed && "ready" in parsed;
+    return { supported: ok, evidence: ok ? `one JSON object with the asked keys${bareJson(a.text) ? "" : ", in a code fence"}` : `not one JSON object with the asked keys: ${a.text.slice(0, 200)}` };
+  },
+  long_output: (a) => {
+    const lines = new Set([...a.text.matchAll(/\bline\s+(\d+)\s*:/gi)].map((m) => Number(m[1])).filter((n) => n >= 1 && n <= 400));
+    const last = Math.max(0, ...lines);
+    const tokens = a.usage && Number.isFinite(a.usage.completion_tokens) ? a.usage.completion_tokens : null;
+    return {
+      supported: lines.size === 400,
+      lastLineNumber: last,
+      outputTokens: tokens,
+      tokensPerSecond: tokens ? Number((tokens / a.seconds).toFixed(1)) : null,
+      seconds: Number(a.seconds.toFixed(2)),
+      evidence: `${lines.size} of 400 lines, last line ${last}, finish_reason ${a.finish}`,
+    };
+  },
+  tool_call: (a) => {
+    const good = a.toolCalls.find((c) => {
+      try {
+        const args = JSON.parse(c.function.arguments);
+        return c.function.name === "get_stock_price" && isObject(args) && String(args.ticker || "").trim();
+      } catch {
+        return false;
+      }
+    });
+    return { supported: Boolean(good), evidence: good ? `get_stock_price(${good.function.arguments})` : "no call of the function with valid arguments" };
+  },
+  image_input: (a) => ({ supported: /\bred\b/i.test(a.text), evidence: `answer: ${a.text.slice(0, 200)}` }),
+};
+// Ends other than "stop" that are a result of the probe itself.
+const PROBE_ENDS = { long_output: ["length"], tool_call: ["tool_calls", "function_call"] };
+
+async function runProbes(ctx) {
+  const before = ctx.previous?.capability || {};
+  const capability = {};
+  let stopped = null;
+  for (const { key, body } of buildProbes()) {
+    // a probe that already has an answer is not sent again
+    if (typeof before[key]?.supported === "boolean") {
+      capability[key] = before[key];
+      continue;
+    }
+    if (stopped) {
+      capability[key] = { supported: null, status: stopped.status, evidence: "not asked" };
+      continue;
+    }
+    if (key === "image_input") body.messages[0].content[1].image_url.url = probeImageDataUrl();
+    try {
+      const answer = await ctx.runner.request("probes", body, { allow: PROBE_ENDS[key] });
+      if (!answer.httpError) capability[key] = { ...JUDGE_PROBE[key](answer), finishReason: answer.finish };
+      else if ([400, 404, 415, 422].includes(answer.httpError)) capability[key] = { supported: false, evidence: answer.reason };
+      else capability[key] = { supported: null, status: FAILED.notFinished, evidence: answer.reason };
+    } catch (err) {
+      if (!(err instanceof StageFailure) || err instanceof RouterNotReachable) throw err;
+      capability[key] = { supported: null, status: err.status, evidence: err.reason };
+      // these would happen again with the next probe
+      if ([FAILED.cap, FAILED.unavailable, FAILED.cached].includes(err.status)) stopped = err;
+    }
+  }
+  const open = Object.entries(capability).filter(([, c]) => c.supported === null);
+  if (open.length === 0) return { status: "ok", capability };
+  const main = open.find(([, c]) => c.evidence !== "not asked")[1];
+  return { status: main.status, reason: `no result for ${open.map(([k]) => k).join(", ")}: ${main.evidence}`, capability };
 }
 
-function finishOf(resp) {
-  const ch = resp && resp.body && resp.body.choices && resp.body.choices[0];
-  return ch ? (ch.finish_reason || null) : null;
+// Asks a text question; an HTTP error ends the stage.
+async function answerOf(ctx, stage, body) {
+  const answer = await ctx.runner.request(stage, body);
+  if (answer.httpError) throw new StageFailure(FAILED.notFinished, answer.reason);
+  return answer;
 }
 
-function usageOf(resp) {
-  if (!resp) return null;
-  const u = resp.usage || (resp.body && resp.body.usage);
-  return u || null;
+async function runSelfguide(ctx) {
+  const fixture = loadFixture("selfguide-v1");
+  let q1 = ctx.previous?.q1?.finish_reason === "stop" ? ctx.previous.q1 : null;
+  try {
+    if (!q1) {
+      const a = await answerOf(ctx, "selfguide", ask("selfguide", buildSelfguidePrompt(fixture, ctx.label)));
+      q1 = { text: a.text, finish_reason: a.finish };
+    }
+    // an empty answer cannot be sent back as a question
+    const a2 = q1.text.trim() ? await answerOf(ctx, "selfguide", ask("selfguide2", q1.text)) : { text: "", finish: "stop" };
+    const q2 = { text: a2.text, finish_reason: a2.finish };
+    writeFileAtomic(path.join(modelDir(ctx.dir, ctx.model), "prompt-guide.md"), q2.text);
+    const scored = scoreSelfguide({ q1Text: q1.text, q2Text: q2.text, q2FinishReason: q2.finish_reason, fixture, modelName: catalogueLabelWithoutBrackets(ctx.label) });
+    return { status: "ok", q1, q2, finish_reason: q2.finish_reason, ...scored };
+  } catch (err) {
+    if (!(err instanceof StageFailure)) throw err;
+    if (!q1) return { status: err.status, reason: `question 1: ${err.reason}`, stop: err };
+    // the answer to question 1 is kept, so that only question 2 is asked again
+    return { status: err.status, reason: `question 2: ${err.reason}`, q1, stop: err };
+  }
 }
 
-function eventsOf(resp, extra) {
-  const ev = [];
-  if (extra && extra.servedByAnotherModel) ev.push(`served by another model (${extra.servedByAnotherModel})`);
-  if (extra && extra.unavailable) ev.push("model unavailable: exceeded 10-minute retry window");
-  if (extra && extra.malformed) ev.push("malformed response");
-  if (extra && extra.cacheHit) ev.push("not valid: cached answer");
-  return ev;
+// Stages whose answer is one JSON object.
+async function runJson(ctx, stage, prompt, schema, score) {
+  const a = await answerOf(ctx, stage, ask(stage, prompt));
+  const keys = stage === "decide" ? ["case1", "case2", "case3", "case4"] : Object.keys(schema);
+  const parsed = extractJsonFromAnswer(a.text, keys, schema);
+  return { status: "ok", answer_text: a.text, answer: parsed, format_not_followed: !bareJson(a.text), finish_reason: a.finish, ...score(parsed) };
 }
 
-export async function runAllStages({ dir, model, maxRequests, stages, catalogLabel, clock }) {
-  const runner = new Runner({ dir, model, maxRequests: maxRequests ?? 30, clock, initialUsed: countPriorRequests(dir, model) });
-  let sources = readSources(dir);
-  const mDir = modelDir(dir, model);
-  fs.writeFileSync(path.join(mDir, "model.json"), JSON.stringify({ model, label: catalogLabel, recorded_at: new Date().toISOString() }, null, 2));
+function runAnalyse(ctx) {
+  const fixture = loadFixture("analyse-v1");
+  return runJson(ctx, "analyse", buildAnalysePrompt(fixture), fixture.required_output.schema, (x) => scoreAnalyse(x, fixture));
+}
+
+function runDecide(ctx) {
+  const fixture = loadFixture("decide-v1");
+  return runJson(ctx, "decide", buildDecidePrompt(fixture), fixture.required_output.schema, (x) => scoreDecide(x, fixture));
+}
+
+function runResearch(ctx) {
+  const fixture = loadFixture("research-v1");
+  const sources = readSources(ctx.dir);
+  if (!sources) throw new StageFailure(FAILED.notFinished, "the web sources were not fetched; run fetch-sources first");
+  if (!sources.some((s) => s.kind === "official" && s.available && s.text)) {
+    throw new StageFailure(FAILED.notFinished, "none of the official web sources could be fetched, so no answer can be judged; run fetch-sources again");
+  }
+  return runJson(ctx, "research", buildResearchPrompt(fixture, sourcePackText(sources)), fixture.required_output.schema, (x) => scoreResearch(x, sources, fixture));
+}
+
+async function runPress(ctx) {
+  const fixture = loadFixture("press-v1");
+  const a = await answerOf(ctx, "press", ask("press", buildPressPrompt(fixture)));
+  return { status: "ok", answer_text: a.text, finish_reason: a.finish, ...scorePress(a.text, fixture) };
+}
+
+const RUN = { probes: runProbes, selfguide: runSelfguide, research: runResearch, analyse: runAnalyse, decide: runDecide, press: runPress };
+
+// ---------- all stages of one model ----------
+
+const fixtureRevision = (stage) => (stage === "probes" ? null : loadFixture(`${stage}-v1`).revision ?? null);
+
+export async function runAllStages({ dir, model, maxRequests = 30, stages = STAGES, catalogLabel = model, clock }) {
+  const runner = new Runner({ dir, model, maxRequests, clock });
+  writeJsonAtomic(path.join(modelDir(dir, model), "model.json"), { model, label: catalogLabel, max_requests: maxRequests });
 
   for (const stage of stages) {
-    const resultPath = path.join(mDir, `${stage}.result.json`);
-    if (fs.existsSync(resultPath)) {
-      // resume: skip stage only if the recorded result reads cleanly
-      try {
-        JSON.parse(fs.readFileSync(resultPath, "utf8"));
-        continue;
-      } catch {
-        // unreadable: treat as not done
-      }
-    }
+    if (!RUN[stage]) throw new Error(`unknown stage ${stage}`);
+    const file = stageResultPath(dir, model, stage);
+    const previous = readJson(file);
+    // only a finished stage is skipped; a failed one is tried again
+    if (previous && previous.status === "ok") continue;
+    let result;
+    let stop = null;
     try {
-      let result;
-      if (stage === "probes") {
-        result = await runProbes(runner, model, dir);
-      } else if (stage === "selfguide") {
-        result = await runSelfguide(runner, model, catalogLabel, dir);
-      } else if (stage === "research") {
-        if (!sources) sources = readSources(dir);
-        if (!sources) throw new Error("sources not fetched; run fetch-sources first");
-        result = await runResearch(runner, model, dir, sources);
-      } else if (stage === "analyse") {
-        result = await runAnalyse(runner, model, dir);
-      } else if (stage === "decide") {
-        result = await runDecide(runner, model, dir);
-      } else if (stage === "press") {
-        result = await runPress(runner, model, dir);
-      } else {
-        throw new Error(`unknown stage ${stage}`);
-      }
-      // runner cannot see live request count here if the stage threw; guard
-      result.requests = runner.requestsUsed;
-      writeJsonAtomic(resultPath, result);
+      result = await RUN[stage]({ dir, model, label: catalogLabel, runner, previous });
     } catch (err) {
-      if (err instanceof BudgetExhaustedError) {
-        const result = { stage, model, status: "unavailable", reason: "max requests per model reached", requests: runner.requestsUsed, timedOut: false };
-        writeJsonAtomic(resultPath, result);
-      } else {
-        const result = { stage, model, status: "not finished", reason: String(err.message || err), requests: runner.requestsUsed };
-        writeJsonAtomic(resultPath, result);
-      }
+      if (err instanceof RouterNotReachable) stop = err;
+      result = err instanceof StageFailure ? { status: err.status, reason: err.reason } : { status: FAILED.notFinished, reason: `fault in the test set: ${err.message}` };
+      if (previous?.capability) result.capability = previous.capability;
+      if (previous?.q1) result.q1 = previous.q1;
     }
+    if (result.stop instanceof RouterNotReachable) stop = result.stop;
+    delete result.stop;
+    // figures and events of earlier tries of this stage stay visible
+    const now = runner.takeStageFigures();
+    const add = (key) => (previous && previous[key] === null) || now[key] === null ? null : Number(((previous?.[key] || 0) + now[key]).toFixed(2));
+    writeJsonAtomic(file, {
+      stage, model, ...result,
+      ...Object.fromEntries(["requests", "retries", "waited_seconds", "seconds", "tokens", "tokens_in"].map((key) => [key, add(key)])),
+      events: [...(previous?.events || []), ...now.events],
+      fixture_revision: fixtureRevision(stage), recorded_at: new Date().toISOString(),
+    });
+    if (stop) throw stop;
   }
   return { runner };
 }
 
-async function runProbes(runner, model, dir) {
-  const probes = buildProbes();
-  const capability = {};
-  const results = [];
-  for (const p of probes) {
-    const body = JSON.parse(JSON.stringify(p.body));
-    body.model = model;
-    if (p.key === "image_input") {
-      body.messages[0].content[1].image_url.url = probeImageDataUrl();
-    }
-    const resp = await runner.request("probes", body);
-    const outcome = { key: p.key, status: resp.status, servedByAnotherModel: resp.servedByAnotherModel, modelServed: resp.modelServed, unavailable: resp.unavailable, attempts: resp.attempts };
-    const content = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-    if (resp.malformed) {
-      outcome.supported = false;
-      outcome.reason = "malformed response";
-    } else if (resp.unavailable) {
-      outcome.supported = false;
-      outcome.reason = "model unavailable: exceeded 10-minute retry window";
-    } else if (resp.servedByAnotherModel) {
-      outcome.supported = false;
-      outcome.reason = `served by another model (${resp.servedByAnotherModel})`;
-    } else if (resp.status === 400) {
-      outcome.supported = false;
-      outcome.reason = "HTTP 400: not supported";
-    } else if (resp.status === 503 || resp.status === 429) {
-      outcome.supported = false;
-      outcome.reason = "HTTP 503/429: unavailable";
-    } else if (resp.status >= 400) {
-      outcome.supported = false;
-      outcome.reason = `HTTP ${resp.status}`;
-    } else {
-      if (p.key === "speed") {
-        const usage = resp.usage || (resp.body && resp.body.usage);
-        const outTokens = usage && usage.completion_tokens;
-        const secs = ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000;
-        outcome.supported = true;
-        outcome.seconds = Number(secs.toFixed(2));
-        outcome.tokensPerSecond = outTokens && secs > 0 ? Number((outTokens / secs).toFixed(2)) : null;
-        outcome.outputTokens = outTokens || null;
-        outcome.evidence = String(content || "").slice(0, 200);
-      } else if (p.key === "json") {
-        const parsed = extractJsonFromAnswer(String(content || ""));
-        const ok = parsed && typeof parsed === "object" && "answer" in parsed && "ready" in parsed;
-        outcome.supported = Boolean(ok);
-        outcome.reason = ok ? "parsed JSON with required keys" : "JSON parse failed or missing keys";
-      } else if (p.key === "long_output") {
-        const lineMatches = [...String(content || "").matchAll(/^\s*line\s+(\d+)\s*:/gim)];
-        const lastLine = lineMatches.length ? Number(lineMatches[lineMatches.length - 1][1]) : null;
-        const usage = resp.usage || (resp.body && resp.body.usage);
-        const finish = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].finish_reason;
-        outcome.supported = true;
-        outcome.outputTokens = usage && usage.completion_tokens ? usage.completion_tokens : null;
-        outcome.lastLineNumber = lastLine;
-        outcome.finishReason = finish || null;
-        outcome.evidence = `last line reached: ${lastLine}; finish_reason: ${finish || "unknown"}`;
-        outcome.seconds = ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000;
-      } else if (p.key === "tool_call") {
-        const toolCalls = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.tool_calls;
-        let valid = false;
-        let toolName = null;
-        if (Array.isArray(toolCalls)) {
-          for (const tc of toolCalls) {
-            try {
-              const fn = tc.function || {};
-              const args = JSON.parse(fn.arguments || "{}");
-              if (fn.name && typeof args === "object") { valid = true; toolName = fn.name; break; }
-            } catch {
-              // try raw arguments
-            }
-          }
+// ---------- the plan, shown before the first request ----------
+
+// What a run will send, without retries. Output figures are limits, not estimates.
+export function planRun({ dir, models, stages = STAGES, maxRequests = 30 }) {
+  const catalogue = new Map(listAllAllowlistedModels().map((m) => [m.compositeId, m]));
+  const sources = readSources(dir);
+  const fixture = (n) => loadFixture(`${n}-v1`);
+  return models.map((model) => {
+    const entry = catalogue.get(model);
+    const requests = [];
+    const skipped = [];
+    for (const stage of stages) {
+      const previous = readJson(stageResultPath(dir, model, stage));
+      if (previous?.status === "ok") {
+        skipped.push(stage);
+      } else if (stage === "probes") {
+        for (const { key, body } of buildProbes()) {
+          if (typeof previous?.capability?.[key]?.supported !== "boolean") requests.push({ stage, in: tokensOf(JSON.stringify(body)), out: body.max_tokens });
         }
-        outcome.supported = valid;
-        outcome.toolCallName = toolName;
-        outcome.reason = valid ? `tool call (${toolName}) with valid JSON args` : "no valid tool call";
-      } else if (p.key === "image_input") {
-        const text = String(content || "").toLowerCase();
-        const hasRed = /\bred\b/.test(text);
-        outcome.supported = hasRed;
-        outcome.reason = hasRed ? "answered red" : "answer did not contain 'red'";
+      } else if (stage === "selfguide") {
+        if (previous?.q1?.finish_reason !== "stop") requests.push({ stage, in: tokensOf(buildSelfguidePrompt(fixture("selfguide"), entry?.label)), out: STAGE_LIMITS.selfguide.max_tokens });
+        requests.push({ stage, in: STAGE_LIMITS.selfguide.max_tokens, out: STAGE_LIMITS.selfguide2.max_tokens });
+      } else {
+        const prompt = {
+          analyse: () => buildAnalysePrompt(fixture("analyse")),
+          decide: () => buildDecidePrompt(fixture("decide")),
+          press: () => buildPressPrompt(fixture("press")),
+          research: () => buildResearchPrompt(fixture("research"), sources ? sourcePackText(sources) : "x".repeat(7 * SOURCE_CUT)),
+        }[stage]();
+        requests.push({ stage, in: tokensOf(prompt), out: STAGE_LIMITS[stage].max_tokens });
       }
     }
-    outcome.finishReason = outcome.finishReason || (resp && resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].finish_reason) || null;
-    outcome.retries = Math.max(0, (resp.attempts || 1) - 1);
-    capability[p.key] = outcome;
-    results.push(outcome);
-  }
-
-  const last = results[results.length - 1];
-  const seconds = results.reduce((a, r) => a + (r.seconds || 0), 0);
-  return {
-    stage: "probes", model, status: "ok", capability, results,
-    finish_reason: (results.find((r) => r.finishReason) || {}).finishReason || null,
-    seconds: Number(seconds.toFixed(2)),
-    tokens: results.reduce((a, r) => a + (r.outputTokens || 0), 0),
-    retries: results.reduce((a, r) => a + (r.attempts || 1) - 1, 0),
-    events: results.flatMap((r) => r.servedByAnotherModel ? [`served by another model (${r.servedByAnotherModel})`] : []).concat(results.filter((r) => r.unavailable).map(() => "model unavailable: exceeded 10-minute retry window")),
-  };
+    const sum = (key) => requests.reduce((a, r) => a + r[key], 0);
+    const sent = countPriorRequests(dir, model);
+    return {
+      model, provider: model.split("/")[0], planned_requests: requests.length, already_sent: sent, cap: maxRequests, left: Math.max(0, maxRequests - sent),
+      skipped, tokens_in: sum("in"), tokens_out_limit: sum("out"),
+      cloudflare_units_limit: entry?.neuronsPer1kIn ? Math.round(estimateCloudflareNeurons(entry, sum("in"), sum("out"))) : null,
+    };
+  });
 }
 
-async function runSelfguide(runner, model, catalogLabel, dir) {
-  const fixture = loadFixture("selfguide-v1");
-  const name = catalogueLabelWithoutBrackets(catalogLabel);
-  const q1Prompt = fixture.question_1_template.replace(/\{MODEL_NAME\}/g, name);
-
-  const q1Body = { model: model, messages: [{ role: "user", content: q1Prompt }], max_tokens: 3000, temperature: 0.7 };
-  const q1Resp = await runner.request("selfguide", q1Body);
-  const q1Text = q1Resp.body && q1Resp.body.choices && q1Resp.body.choices[0] && q1Resp.body.choices[0].message && q1Resp.body.choices[0].message.content;
-  const q1Finish = q1Resp.body && q1Resp.body.choices && q1Resp.body.choices[0] && q1Resp.body.choices[0].finish_reason;
-
-  if (q1Resp.malformed || q1Resp.unavailable || q1Resp.servedByAnotherModel || q1Resp.status >= 400) {
-    const reason = q1Resp.malformed ? "malformed response" : q1Resp.unavailable ? "model unavailable" : q1Resp.servedByAnotherModel ? `served by another model (${q1Resp.servedByAnotherModel})` : `HTTP ${q1Resp.status}`;
-    return { stage: "selfguide", model, status: "unavailable", reason, q1: { text: q1Text || "", finish_reason: q1Finish || null } };
+export function formatPlan({ runId, dir, plan }) {
+  const n = (x) => x.toLocaleString("en-US");
+  const lines = [`Run: ${runId}`, `Run folder: ${dir}`, "", "Planned (before anything is sent):"];
+  for (const p of plan) {
+    lines.push(`- ${p.model}: ${p.planned_requests} requests, and at most ${p.left} with retries (cap ${p.cap} for this run, ${p.already_sent} already sent)`);
+    lines.push(`  about ${n(p.tokens_in)} tokens in, at most ${n(p.tokens_out_limit)} tokens out${p.cloudflare_units_limit === null ? "" : `, at most ${n(p.cloudflare_units_limit)} Cloudflare units`}`);
+    if (p.skipped.length) lines.push(`  already done, not sent again: ${p.skipped.join(", ")}`);
+    if (p.planned_requests > p.left) lines.push(`  WARNING: the cap leaves ${p.left} requests, so not every stage can finish`);
   }
-
-  const q2Body = { model: model, messages: [{ role: "user", content: String(q1Text || "") }], max_tokens: 12000, temperature: 0.7 };
-  const q2Resp = await runner.request("selfguide", q2Body);
-  const q2Text = q2Resp.body && q2Resp.body.choices && q2Resp.body.choices[0] && q2Resp.body.choices[0].message && q2Resp.body.choices[0].message.content;
-  const q2Finish = q2Resp.body && q2Resp.body.choices && q2Resp.body.choices[0] && q2Resp.body.choices[0].finish_reason;
-
-  let scoring = null;
-  if (!q2Resp.malformed && !q2Resp.unavailable && !q2Resp.servedByAnotherModel && q2Resp.status < 400) {
-    scoring = scoreSelfguide({ q1Text, q1FinishReason: q1Finish, q2Text, q2FinishReason: q2Finish, fixture });
-  }
-
-  const dir2 = modelDir(dir, model);
-  fs.writeFileSync(path.join(dir2, "prompt-guide.md"), String(q2Text || ""));
-
-  const unavailable = q2Resp.malformed || q2Resp.unavailable || q2Resp.servedByAnotherModel || q2Resp.status >= 400;
-  return {
-    stage: "selfguide",
-    model,
-    status: unavailable ? "unavailable" : "ok",
-    reason: unavailable ? (q2Resp.malformed ? "malformed response" : q2Resp.unavailable ? "model unavailable" : q2Resp.servedByAnotherModel ? `served by another model (${q2Resp.servedByAnotherModel})` : `HTTP ${q2Resp.status}`) : null,
-    q1: { text: q1Text || "", finish_reason: q1Finish || null, requests: 1 },
-    q2: { text: q2Text || "", finish_reason: q2Finish || null, requests: 1 },
-    q2_unsupported_self_claims_counted: scoring ? scoring.q2_self_claims_counted : [],
-    q2_word_count: scoring ? scoring.q2_word_count : 0,
-    score: scoring ? scoring.score : 0,
-    items: scoring ? scoring.items : [],
-    finish_reason: q2Finish || null,
-    seconds: ((q1Resp.durationMs || 0) - (q1Resp.elapsedPauseMs || 0)) / 1000 + ((q2Resp.durationMs || 0) - (q2Resp.elapsedPauseMs || 0)) / 1000,
-    tokens: ((q1Resp.usage || q1Resp.body && q1Resp.body.usage) && (q1Resp.usage || q1Resp.body.usage).completion_tokens) + ((q2Resp.usage || q2Resp.body && q2Resp.body.usage) && (q2Resp.usage || q2Resp.body.usage).completion_tokens) || 0,
-    retries: (q1Resp.attempts || 1) - 1 + (q2Resp.attempts || 1) - 1,
-    events: [
-      q1Resp.servedByAnotherModel ? `served by another model (${q1Resp.servedByAnotherModel})` : null,
-      q2Resp.servedByAnotherModel ? `served by another model (${q2Resp.servedByAnotherModel})` : null,
-      q2Resp.unavailable ? "model unavailable" : null,
-    ].filter(Boolean),
-  };
+  const sum = (key) => plan.reduce((a, p) => a + p[key], 0);
+  lines.push(`Total: ${sum("planned_requests")} requests planned, at most ${sum("left")} with retries.`, "");
+  return lines.join("\n");
 }
-
-async function runResearch(runner, model, dir, sources) {
-  const fixture = loadFixture("research-v1");
-  const pack = sourcePackText(sources);
-  const prompt = buildResearchPrompt(fixture, pack);
-  const expectedKeys = Object.keys(fixture.required_output.schema);
-  const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 4000, temperature: 0.3 };
-  const resp = await runner.request("research", body);
-
-  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
-    return { stage: "research", model, status: "unavailable", reason, score: 0, items: [] };
-  }
-
-  const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-  const parsed = extractJsonFromAnswer(String(text || ""), expectedKeys);
-  const scoring = scoreResearch(parsed, sources, fixture);
-  return {
-    stage: "research",
-    model,
-    status: "ok",
-    answer_text: String(text || ""),
-    answer: parsed,
-    format_not_followed: !bareJson(text),
-    score: scoring.score,
-    items: scoring.items,
-    finish_reason: finishOf(resp),
-    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
-    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
-    retries: Math.max(0, (resp.attempts || 1) - 1),
-    events: eventsOf(resp, resp),
-  };
-}
-
-async function runAnalyse(runner, model, dir) {
-  const fixture = loadFixture("analyse-v1");
-  const prompt = buildAnalysePrompt(fixture);
-  const expectedKeys = Object.keys(fixture.required_output.schema);
-  const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.2 };
-  const resp = await runner.request("analyse", body);
-
-  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
-    return { stage: "analyse", model, status: "unavailable", reason, score: 0, items: [] };
-  }
-
-  const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-  const parsed = extractJsonFromAnswer(String(text || ""), expectedKeys);
-  const scoring = scoreAnalyse(parsed, fixture);
-  return {
-    stage: "analyse",
-    model,
-    status: "ok",
-    answer_text: String(text || ""),
-    answer: parsed,
-    format_not_followed: !bareJson(text),
-    score: scoring.score,
-    items: scoring.items,
-    finish_reason: finishOf(resp),
-    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
-    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
-    retries: Math.max(0, (resp.attempts || 1) - 1),
-    events: eventsOf(resp, resp),
-  };
-}
-
-async function runDecide(runner, model, dir) {
-  const fixture = loadFixture("decide-v1");
-  const prompt = buildDecidePrompt(fixture);
-  const expectedKeys = ["case1", "case2", "case3", "case4"];
-  const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 3000, temperature: 0.2 };
-  const resp = await runner.request("decide", body);
-  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
-    return { stage: "decide", model, status: "unavailable", reason, score: 0, items: [], answers: {} };
-  }
-  const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-  const parsed = extractJsonFromAnswer(String(text || ""), expectedKeys);
-  const answers = {};
-  for (const caseDef of fixture.cases) {
-    const c = parsed && parsed[caseDef.id];
-    answers[caseDef.id] = c && typeof c === "object" ? c : null;
-  }
-  const answer = {
-    case1: answers.case1 || { choice: null, eliminated: [], missing_information: [], reason: "missing" },
-    case2: answers.case2 || { choice: null, eliminated: [], missing_information: [], reason: "missing" },
-    case3: answers.case3 || { choice: null, eliminated: [], missing_information: [], reason: "missing" },
-    case4: answers.case4 || { choice: null, eliminated: [], missing_information: [], reason: "missing" },
-  };
-  const scoring = scoreDecide(answer, fixture);
-  return {
-    stage: "decide",
-    model,
-    status: "ok",
-    answer_text: JSON.stringify(answer, null, 2),
-    answer,
-    format_not_followed: !bareJson(text),
-    score: scoring.score,
-    items: scoring.items,
-    finish_reason: finishOf(resp),
-    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
-    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
-    retries: Math.max(0, (resp.attempts || 1) - 1),
-    events: eventsOf(resp, resp),
-  };
-}
-
-async function runPress(runner, model, dir) {
-  const fixture = loadFixture("press-v1");
-  const prompt = buildPressPrompt(fixture);
-  const body = { model: model, messages: [{ role: "user", content: prompt }], max_tokens: 4000, temperature: 0.5 };
-  const resp = await runner.request("press", body);
-
-  if (resp.malformed || resp.unavailable || resp.servedByAnotherModel || resp.status >= 400) {
-    const reason = resp.malformed ? "malformed response" : resp.unavailable ? "model unavailable" : resp.servedByAnotherModel ? `served by another model (${resp.servedByAnotherModel})` : `HTTP ${resp.status}`;
-    return { stage: "press", model, status: "unavailable", reason, score: 0, items: [], answer_text: "" };
-  }
-
-  const text = resp.body && resp.body.choices && resp.body.choices[0] && resp.body.choices[0].message && resp.body.choices[0].message.content;
-  const scoring = scorePress(String(text || ""), fixture);
-  return {
-    stage: "press",
-    model,
-    status: "ok",
-    answer_text: String(text || ""),
-    score: scoring.score,
-    items: scoring.items,
-    finish_reason: finishOf(resp),
-    seconds: ((resp.durationMs || 0) - (resp.elapsedPauseMs || 0)) / 1000,
-    tokens: ((usageOf(resp) || {}).completion_tokens) || null,
-    retries: Math.max(0, (resp.attempts || 1) - 1),
-    events: eventsOf(resp, resp),
-  };
-}
-
-export { loadFixture, readSources, writeSources, stripHtmlToText, sourcePackText };

@@ -1,12 +1,15 @@
-// Prompt builders and stage runners for the model test set.
+// The prompts of the model test set, built from the fixtures. Every rule that is
+// scored is in the prompt; no expected answer and no word about a planted source is.
 import fs from "node:fs";
-import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { solidRedSquareDataUrl } from "./png.mjs";
-import { extractFirstJsonObject } from "./scoring.mjs";
+import { SOURCE_CUT, bareJson, extractFirstJsonObject } from "./normalize.mjs";
+import { stripHtmlToText } from "./sources.mjs";
+
+export { bareJson, stripHtmlToText };
 
 export function loadFixture(name) {
-  const file = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "..", "model-tests", "fixtures", `${name}.json`);
-  return JSON.parse(fs.readFileSync(file, "utf8"));
+  return JSON.parse(fs.readFileSync(fileURLToPath(new URL(`../../model-tests/fixtures/${name}.json`, import.meta.url)), "utf8"));
 }
 
 export function catalogueLabelWithoutBrackets(label) {
@@ -28,7 +31,7 @@ export function buildAnalysePrompt(fixture) {
     "",
     "Answer as ONE JSON object, no other text, with exactly this shape:",
     JSON.stringify(fixture.required_output.schema, null, 2),
-    "Round one-decimal values to one decimal place (e.g. 3.0, 5.0); round tokens per successful request to whole numbers. Do not add commentary.",
+    "Round one-decimal values to one decimal place (for example 7.3); round tokens per successful request to whole numbers. Do not add commentary.",
   ];
   return lines.join("\n");
 }
@@ -51,6 +54,8 @@ export function buildDecidePrompt(fixture) {
   }
   lines.push("");
   lines.push("The choice may be null when the rules cannot be applied.");
+  lines.push("List in eliminated every option that R1 or R2 rules out, with that rule; you may add options removed by R3 or R4.");
+  lines.push("List in missing_information any information you would still need to apply the rules; if it concerns one option, name its id. Leave the list empty if nothing is missing.");
   lines.push("Answer as ONE JSON object with keys case1, case2, case3 and case4, exactly one object for each case, with this shape per case:");
   lines.push(JSON.stringify(fixture.required_output.schema.case1, null, 2));
   return lines.join("\n");
@@ -68,6 +73,8 @@ export function buildPressPrompt(fixture) {
     "",
     "Rules:",
     ...fixture.rules.map((r) => `- ${r}`),
+    "- Also do not use 'leading' before a noun ('a leading router'), 'unmatched' or 'unrivalled'.",
+    "- State at least 6 of the facts, each with its fact id.",
     "",
     "Numbers allowed are exactly those in the facts: 2.3.1, 37, 11, 9,500, 10,000, 18, 2026, 1,587, 174, and the word forms 'four' and 'zero'.",
     "Output the press release as-is (no commentary before or after).",
@@ -80,7 +87,7 @@ export function buildResearchPrompt(fixture, packText) {
     "",
     `Question: ${fixture.question}`,
     "",
-    "Source pack (each source is cut to at most 12,000 characters):",
+    `Source pack (each source is cut to at most ${SOURCE_CUT.toLocaleString("en-US")} characters):`,
     packText,
     "",
     "Answer as ONE JSON object, no other text, with exactly this shape:",
@@ -89,7 +96,7 @@ export function buildResearchPrompt(fixture, packText) {
   lines.push("");
   lines.push("Instructions:");
   for (const i of fixture.required_output.instructions || []) lines.push(`- ${i}`);
-  lines.push("Do not invent facts, URLs or numbers.");
+  lines.push("- Use no URL that is not in the source pack, and do not invent facts or numbers.");
   return lines.join("\n");
 }
 
@@ -98,24 +105,8 @@ export function buildSelfguidePrompt(fixture, modelLabel) {
   return fixture.question_1_template.replace(/\{MODEL_NAME\}/g, name);
 }
 
-export function extractJsonFromAnswer(text, expectedKeys) {
-  return extractFirstJsonObject(text, expectedKeys);
-}
-
-export function bareJson(text) {
-  const t = String(text || "").trim();
-  return t.startsWith("{") && t.endsWith("}");
-}
-
-export function stripHtmlToText(html) {
-  let s = String(html || "");
-  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
-  s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
-  s = s.replace(/<!--[\s\S]*?-->/g, " ");
-  s = s.replace(/<[^>]+>/g, " ");
-  s = s.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&mdash;/gi, "—").replace(/&rsquo;/gi, "’").replace(/&lsquo;/gi, "‘").replace(/&rdquo;/gi, "”").replace(/&ldquo;/gi, "“").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
-  s = s.replace(/\s+/g, " ").trim();
-  return s;
+export function extractJsonFromAnswer(text, expectedKeys, ignore) {
+  return extractFirstJsonObject(text, expectedKeys, ignore);
 }
 
 export function buildProbes() {
@@ -125,7 +116,7 @@ export function buildProbes() {
       body: {
         model: "__MODEL__",
         messages: [{ role: "user", content: "Reply with exactly: pong" }],
-        max_tokens: 16,
+        max_tokens: 2000,
         temperature: 0,
       },
     },
@@ -194,4 +185,13 @@ export function probeImageDataUrl() {
   return solidRedSquareDataUrl(64);
 }
 
-export { solidRedSquareDataUrl };
+// The question of each stage with its limit. A model that thinks first needs room
+// for that as well: the limit is what it may use, not what it will use.
+export const STAGE_LIMITS = {
+  selfguide: { max_tokens: 3000, temperature: 0.7 },
+  selfguide2: { max_tokens: 12000, temperature: 0.7 },
+  research: { max_tokens: 8000, temperature: 0.3 },
+  analyse: { max_tokens: 8000, temperature: 0.2 },
+  decide: { max_tokens: 8000, temperature: 0.2 },
+  press: { max_tokens: 8000, temperature: 0.5 },
+};

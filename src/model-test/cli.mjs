@@ -1,217 +1,162 @@
 // CLI entry: gc freerouter model-test run|report|fetch-sources
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { listAllAllowlistedModels } from "../catalog.mjs";
-import { newRunId, defaultOutDir, resolveRouter, ensureDir, loadRunMeta, saveRunMeta } from "./runner.mjs";
-import { runAllStages } from "./stages-runner.mjs";
-import { fetchSources, readSources, writeSources } from "./sources.mjs";
-import { loadFixture, catalogueLabelWithoutBrackets } from "./stages.mjs";
-import { buildResultsJson, writeSummary, writeJudgePacket } from "./report.mjs";
-import { isInsideRepo } from "./runner.mjs";
+import { defaultOutDir, ensureDir, isInsideRepo, isValidRunId, loadRunMeta, newRunId, RouterNotReachable, saveRunMeta, stageResultPath, readJson, writeJsonAtomic } from "./runner.mjs";
+import { STAGES, formatPlan, planRun, runAllStages } from "./stages-runner.mjs";
+import { fetchSources, readSources } from "./sources.mjs";
+import { loadFixture } from "./stages.mjs";
+import { buildResultsJson, mergeJudgeScores, writeJudgePacket, writeSummary } from "./report.mjs";
 
-const STAGE_NAMES = ["probes", "selfguide", "research", "analyse", "decide", "press"];
-
-function parseArgs(argv) {
-  const out = { positional: [], flags: {} };
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a.startsWith("--")) {
-      const eq = a.indexOf("=");
-      if (eq >= 0) {
-        out.flags[a.slice(2, eq)] = a.slice(eq + 1);
-      } else {
-        const next = argv[i + 1];
-        if (next && !next.startsWith("--")) {
-          out.flags[a.slice(2)] = next;
-          i += 1;
-        } else {
-          out.flags[a.slice(2)] = true;
-        }
-      }
-    } else {
-      out.positional.push(a);
-    }
-  }
-  return out;
-}
-
-function printHelp() {
-  console.log(`Usage:
-  gc freerouter model-test run --models <compositeId[,compositeId...]> [--stages probes,selfguide,research,analyse,decide,press] [--out DIR] [--resume RUN_ID] [--max-requests-per-model 30] [--json]
+const USAGE = `Usage:
+  gc freerouter model-test run --models <compositeId[,compositeId...]> [--stages ${STAGES.join(",")}] [--out DIR] [--resume RUN_ID] [--max-requests-per-model 30] [--json]
   gc freerouter model-test report --run RUN_ID [--judge-scores FILE] [--out DIR]
-  gc freerouter model-test fetch-sources --run RUN_ID [--out DIR]`);
-}
+  gc freerouter model-test fetch-sources --run RUN_ID [--out DIR]`;
 
-function freeModelById(compositeId) {
-  const list = listAllAllowlistedModels();
-  const found = list.find((m) => m.compositeId === compositeId);
-  if (!found) return { error: `model not found in catalogue: ${compositeId}` };
-  if (found.inputCostUsd !== 0 || found.outputCostUsd !== 0) {
-    return { error: `model ${compositeId} is not free (cost must be 0) — refused` };
-  }
-  return { model: found };
-}
+class UsageError extends Error {}
 
-async function cmdRun(args) {
-  const modelsRaw = args.flags.models || args.flags.model;
-  if (!modelsRaw) {
-    console.error("error: --models is required");
-    process.exit(2);
-  }
-  const models = String(modelsRaw).split(",").map((m) => m.trim()).filter(Boolean);
-  const stages = args.flags.stages ? String(args.flags.stages).split(",").map((s) => s.trim()).filter(Boolean) : ["probes", "selfguide", "research", "analyse", "decide", "press"];
-  for (const s of stages) {
-    if (!STAGE_NAMES.includes(s)) {
-      console.error(`error: unknown stage ${s}`);
-      process.exit(2);
+// Flags with a value take it; an unknown or empty flag is an error, so that a
+// typing mistake in the cap never means "use the default".
+function parseArgs(argv, allowed) {
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const m = /^--([a-z-]+)(?:=(.*))?$/s.exec(argv[i]);
+    if (!m || !(m[1] in allowed)) throw new UsageError(`unknown argument: ${argv[i]}`);
+    if (allowed[m[1]] === "switch") {
+      flags[m[1]] = true;
+      continue;
     }
+    const value = m[2] ?? argv[(i += 1)];
+    if (value === undefined || value === "" || (m[2] === undefined && value.startsWith("--"))) throw new UsageError(`--${m[1]} needs a value`);
+    flags[m[1]] = value;
   }
-  const maxRequests = args.flags["max-requests-per-model"] ? Number(args.flags["max-requests-per-model"]) : 30;
-  if (!Number.isInteger(maxRequests) || maxRequests < 1) {
-    console.error("error: --max-requests-per-model must be a whole number above 0");
-    process.exit(2);
-  }
-  const outBase = args.flags.out || defaultOutDir();
-  if (isInsideRepo(outBase)) {
-    console.error("error: --out must not be inside the repository");
-    process.exit(2);
-  }
-  let runId = args.flags.resume ? String(args.flags.resume) : newRunId();
-  if (!/^[A-Za-z0-9_-]+$/.test(runId)) {
-    console.error("error: run id may only contain letters, digits, - and _");
-    process.exit(2);
-  }
-  const dir = path.join(outBase, runId);
+  return flags;
+}
+
+const listOf = (s) => [...new Set(String(s).split(",").map((x) => x.trim()).filter(Boolean))];
+
+function freeModel(compositeId) {
+  const found = listAllAllowlistedModels().find((m) => m.compositeId === compositeId);
+  if (!found) throw new UsageError(`model not found in catalogue: ${compositeId}`);
+  if (found.inputCostUsd !== 0 || found.outputCostUsd !== 0) throw new UsageError(`model ${compositeId} is not free (cost must be 0), refused`);
+  return found;
+}
+
+function runFolder(flags, runId) {
+  if (!isValidRunId(runId)) throw new UsageError("run id may only contain letters, digits, - and _");
+  const outBase = path.resolve(flags.out || defaultOutDir());
+  if (isInsideRepo(outBase)) throw new UsageError("the output folder must not be inside the repository");
+  return path.join(outBase, runId);
+}
+
+async function getSources(dir) {
+  const sources = await fetchSources(loadFixture("research-v1"), { dir });
+  const pages = sources.filter((s) => !s.planted);
+  return `web sources: ${pages.filter((s) => s.available).length} of ${pages.length} available${pages.filter((s) => !s.available).map((s) => `\n  ${s.id} not available: ${s.error}`).join("")}`;
+}
+
+async function cmdRun(argv) {
+  const flags = parseArgs(argv, { models: "value", model: "value", stages: "value", out: "value", resume: "value", "max-requests-per-model": "value", json: "switch" });
+  const models = listOf(flags.models || flags.model || "");
+  if (!models.length) throw new UsageError("--models is required");
+  const stages = flags.stages ? listOf(flags.stages) : STAGES;
+  for (const s of stages) if (!STAGES.includes(s)) throw new UsageError(`unknown stage ${s}`);
+  const capText = flags["max-requests-per-model"] ?? "30";
+  if (!/^\d+$/.test(capText) || Number(capText) < 1) throw new UsageError("--max-requests-per-model must be a whole number above 0");
+  const maxRequests = Number(capText);
+  const labels = new Map(models.map((m) => [m, freeModel(m).label]));
+  const runId = flags.resume || newRunId();
+  const dir = runFolder(flags, runId);
+
+  // With --json only the result goes to stdout.
+  const say = (text) => (flags.json ? console.error(text) : console.log(text));
   ensureDir(dir);
+  const meta = loadRunMeta(dir) || { runId, createdAt: new Date().toISOString() };
+  saveRunMeta(dir, { ...meta, runId, models: [...new Set([...(meta.models || []), ...models])], stages: [...new Set([...(meta.stages || []), ...stages])], maxRequests });
 
-  for (const modelId of models) {
-    const lookup = freeModelById(modelId);
-    if (lookup.error) {
-      console.error(`error: ${lookup.error}`);
-      process.exit(2);
-    }
-  }
+  say(formatPlan({ runId, dir, plan: planRun({ dir, models, stages, maxRequests }) }));
+  const researchOpen = stages.includes("research") && models.some((m) => readJson(stageResultPath(dir, m, "research"))?.status !== "ok");
+  if (researchOpen && !readSources(dir)) say(await getSources(dir));
 
-  // Research needs sources fetched once per run; if not yet, fetch them now.
-  const wantsResearch = stages.includes("research");
-  if (wantsResearch && !readSources(dir)) {
-    const fixture = loadFixture("research-v1");
-    const sources = await fetchSources(fixture, { dir });
-    writeSources(dir, sources);
-  }
-
-  const catalogLabels = new Map();
-  for (const modelId of models) {
-    const found = freeModelById(modelId).model;
-    catalogLabels.set(modelId, found.label);
-  }
-
-  const results = [];
-  for (const modelId of models) {
-    const label = catalogLabels.get(modelId);
+  let unreachable = null;
+  for (const model of models) {
     try {
-      await runAllStages({ dir, model: modelId, stages, catalogLabel: label, maxRequests });
+      await runAllStages({ dir, model, stages, catalogLabel: labels.get(model), maxRequests });
     } catch (err) {
-      console.error(`note: ${err.message}`);
+      if (!(err instanceof RouterNotReachable)) throw err;
+      unreachable = err;
+      break;
     }
-    // record resumable stage results
-    const recorded = {};
-    for (const f of fs.readdirSync(path.join(dir, "runs", modelId.replace(/[^a-zA-Z0-9._-]/g, "_")))) {
-      if (f.endsWith(".result.json")) {
-        recorded[f.replace(/\.result\.json$/, "")] = JSON.parse(fs.readFileSync(path.join(dir, "runs", modelId.replace(/[^a-zA-Z0-9._-]/g, "_"), f), "utf8"));
-      }
-    }
-    results.push({ model: modelId, label, stages: recorded });
   }
 
-  if (!args.flags.resume) {
-    saveRunMeta(dir, { runId, models, stages, maxRequests, createdAt: new Date().toISOString() });
+  const { models: all } = buildResultsJson(dir, { runId });
+  const results = models.map((id) => all.find((m) => m.model === id)).filter(Boolean);
+  if (flags.json) {
+    console.log(JSON.stringify({ runId, outDir: dir, results: results.map((m) => ({ model: m.model, label: m.label, requests: m.requests, stages: m.stageResults })) }, null, 2));
   } else {
-    const meta = loadRunMeta(dir);
-    if (meta) saveRunMeta(dir, { ...meta, models, stages });
-  }
-
-  if (args.flags.json) {
-    console.log(JSON.stringify({ runId, outDir: dir, results }, null, 2));
-  } else {
-    for (const r of results) {
-      console.log(`\n== ${r.model}`);
-      for (const [stage, res] of Object.entries(r.stages)) {
-        if (res.status === "ok") {
-          console.log(`  ${stage}: ok (score ${res.score ?? "?"})`);
-        } else {
-          console.log(`  ${stage}: ${res.status}${res.reason ? ` (${res.reason})` : ""}`);
-        }
+    for (const m of results) {
+      console.log(`\n== ${m.model} (${m.requests} of ${maxRequests} requests used)`);
+      for (const [stage, r] of Object.entries(m.stageResults)) {
+        console.log(`  ${stage}: ${r.status === "ok" ? (stage === "probes" ? "done" : `${r.score}/100`) : `failed, ${r.reason}`}`);
       }
     }
-    console.log(`\nRun folder: ${dir}`);
   }
+  if (unreachable) {
+    console.error(`error: ${unreachable.reason}; stopped`);
+    process.exitCode = 1;
+  }
+  const failed = results.some((m) => Object.values(m.stageResults).some((r) => r.status !== "ok"));
+  if (failed || unreachable) say(`\nFailed stages have no score. To try only those again, repeat the same command with --resume ${runId}`);
+  say(`\nRun folder: ${dir}`);
 }
 
-async function cmdReport(args) {
-  const runId = args.flags.run || (args.positional[0]);
-  if (!runId) {
-    console.error("error: --run RUN_ID is required");
-    process.exit(2);
-  }
-  const outBase = args.flags.out || defaultOutDir();
-  const dir = path.join(outBase, runId);
-  if (!fs.existsSync(dir)) {
-    console.error(`error: run folder not found: ${dir}`);
-    process.exit(2);
-  }
-  let judgeScores = null;
-  if (args.flags["judge-scores"]) {
-    judgeScores = JSON.parse(fs.readFileSync(args.flags["judge-scores"], "utf8"));
-  }
-  const results = buildResultsJson(dir, { runId, models: null });
-  if (judgeScores) {
-    for (const m of results.models) {
-      if (judgeScores[m.model]) {
-        m.judge = judgeScores[m.model];
-      }
-    }
-  }
-  fs.writeFileSync(path.join(dir, "results.json"), JSON.stringify(results, null, 2));
-  writeSummary(dir, results, judgeScores);
-  writeJudgePacket(dir, results, judgeScores);
-  console.log(`Report written to ${dir} (results.json, summary.md, judge-packet.md)`);
+function existingRun(flags) {
+  if (!flags.run) throw new UsageError("--run RUN_ID is required");
+  const dir = runFolder(flags, flags.run);
+  if (!fs.existsSync(dir)) throw new UsageError(`run folder not found: ${dir}`);
+  return dir;
 }
 
-async function cmdFetchSources(args) {
-  const runId = args.flags.run || (args.positional[0]);
-  if (!runId) {
-    console.error("error: --run RUN_ID is required");
-    process.exit(2);
+function cmdReport(argv) {
+  const flags = parseArgs(argv, { run: "value", "judge-scores": "value", out: "value" });
+  const dir = existingRun(flags);
+  const results = buildResultsJson(dir, { runId: flags.run });
+  if (flags["judge-scores"]) {
+    const scores = readJson(flags["judge-scores"]);
+    if (!scores) throw new UsageError(`cannot read the judge scores as JSON: ${flags["judge-scores"]}`);
+    for (const p of mergeJudgeScores(dir, results, scores)) console.error(`warning: ${p}`);
   }
-  const outBase = args.flags.out || defaultOutDir();
-  const dir = path.join(outBase, runId);
+  const { heldBack } = writeJudgePacket(dir, results);
+  for (const code of heldBack) console.error(`warning: answer ${code} still names its model after masking and was left out of the judge packet`);
+  writeJsonAtomic(path.join(dir, "results.json"), results);
+  writeSummary(dir, results);
+  console.log(`Report written to ${dir} (results.json, summary.md, judge-packet.md; judge-key.json is not for the judge)`);
+}
+
+async function cmdFetchSources(argv) {
+  const flags = parseArgs(argv, { run: "value", out: "value" });
+  if (!flags.run) throw new UsageError("--run RUN_ID is required");
+  const dir = runFolder(flags, flags.run);
+  // every model of a run gets the same pack
+  const used = fs.existsSync(dir) ? buildResultsJson(dir).models.filter((m) => m.stageResults.research?.status === "ok") : [];
+  if (used.length) throw new UsageError("a model of this run was already scored on the present sources; start a new run for new ones");
   ensureDir(dir);
-  const fixture = loadFixture("research-v1");
-  const sources = await fetchSources(fixture, { dir });
-  writeSources(dir, sources);
-  const ok = sources.filter((s) => s.available).length;
-  console.log(`sources fetched: ${ok}/${sources.length} available (stored in ${dir}/sources.json)`);
+  console.log(`${await getSources(dir)}\nstored in ${dir}/sources.json`);
 }
 
 async function main() {
-  const argv = process.argv.slice(2);
-  const cmd = argv[0];
-  const args = parseArgs(argv.slice(1));
-  if (!cmd || args.flags.help || args.flags.h || cmd === "help" || cmd === "--help" || cmd === "-h") {
-    printHelp();
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || ["help", "--help", "-h"].includes(cmd) || rest.includes("--help") || rest.includes("-h")) {
+    console.log(USAGE);
     return;
   }
-  if (cmd === "run") return cmdRun(args);
-  if (cmd === "report") return cmdReport(args);
-  if (cmd === "fetch-sources") return cmdFetchSources(args);
-  console.error(`unknown command: ${cmd}`);
-  printHelp();
-  process.exit(2);
+  const commands = { run: cmdRun, report: cmdReport, "fetch-sources": cmdFetchSources };
+  if (!commands[cmd]) throw new UsageError(`unknown command: ${cmd}`);
+  await commands[cmd](rest);
 }
 
 main().catch((err) => {
   console.error(`error: ${err.message}`);
-  process.exit(1);
+  if (err instanceof UsageError) console.error(USAGE);
+  process.exitCode = err instanceof UsageError ? 2 : 1;
 });

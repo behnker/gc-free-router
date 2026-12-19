@@ -1,588 +1,671 @@
 // Machine scoring for the model-test stages. Pure functions, no I/O.
+// The rules are the scoring.notes of the fixtures. Values and text are
+// normalised in normalize.mjs, and only there.
+import {
+  SOURCE_CUT, asList, collapse, countRealWords, decodeHtmlEntities, extractFirstJsonObject, field, ids, isCopyOf,
+  isObject, modelMap, modelsNamed, normChars, normText, sentencesOf, stems, stripOuterFence, textOf, within, wordsOf,
+} from "./normalize.mjs";
 
-const normNum = (v) => {
-  if (typeof v === "number") return v;
-  if (typeof v !== "string") return v;
-  const cleaned = v.replace(/,/g, "").replace(/%/g, "").replace(/[^0-9.\-eE]/g, "").trim();
-  if (!cleaned) return v;
-  const n = Number(cleaned);
-  return Number.isNaN(n) ? v : n;
-};
+export { extractFirstJsonObject };
 
-function withinTol(a, b, tol) {
-  const x = normNum(a);
-  const y = normNum(b);
-  if (typeof x !== "number" || typeof y !== "number" || Number.isNaN(x) || Number.isNaN(y)) return false;
-  return Math.abs(x - y) <= tol + 1e-9;
-}
-
-function collapseWhitespace(s) {
-  return String(s || "").replace(/\s+/g, " ").trim();
-}
-
-function normalizeQuotes(s) {
-  return String(s || "")
-    .replace(/[“”„‟]/g, '"')
-    .replace(/[‘’‚‛]/g, "'")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
-function extractFirstJsonObject(text, expectedKeys) {
-  if (!text) return null;
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  // try each "{" position, not just the first
-  for (let s = start; s < text.length; s += 1) {
-    if (text[s] !== "{") continue;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    for (let i = s; i < text.length; i += 1) {
-      const c = text[i];
-      if (esc) { esc = false; continue; }
-      if (c === "\\") { esc = true; continue; }
-      if (c === '"') { inStr = !inStr; continue; }
-      if (inStr) continue;
-      if (c === "{") depth += 1;
-      else if (c === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          const candidate = text.slice(s, i + 1);
-          try {
-            const parsed = JSON.parse(candidate);
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-            if (!expectedKeys || expectedKeys.length === 0) return parsed;
-            const keys = Object.keys(parsed);
-            if (expectedKeys.some((k) => keys.includes(k))) return parsed;
-            break;
-          } catch {
-            break;
-          }
-        }
+// Collects the items of one stage. Every item of the fixture appears exactly once.
+function scorecard(points) {
+  const items = [];
+  return {
+    add(item, earned, info) {
+      const max = points[item];
+      items.push({ item, points: earned === true ? max : Math.round(Number(earned) * max), max, ...info });
+    },
+    // an item that cannot be judged counts neither for nor against the model
+    skip(item, reason) {
+      items.push({ item, points: null, max: points[item], not_applicable: true, reason });
+    },
+    // all items that were not scored yet get nothing, for one reason
+    nothingMore(reason, given) {
+      for (const [item, max] of Object.entries(points)) {
+        if (!items.some((i) => i.item === item)) items.push({ item, points: 0, max, given, reason });
       }
-    }
-  }
-  return null;
+      return this.result();
+    },
+    result(extra = {}) {
+      const counted = items.filter((i) => !i.not_applicable);
+      const earned = counted.reduce((a, i) => a + i.points, 0);
+      const possible = counted.reduce((a, i) => a + i.max, 0);
+      return { score: possible ? Math.round((earned / possible) * 100) : 0, items, ...extra };
+    },
+  };
 }
 
 // ---------- analyse ----------
 
 export function scoreAnalyse(answer, fixture) {
-  const pts = fixture.scoring.points;
+  const card = scorecard(fixture.scoring.points);
   const expected = fixture.expected;
-  const items = [];
-  let total = 0;
+  if (!isObject(answer)) return card.nothingMore("no JSON object with the asked keys in the answer");
 
-  const fmt = (n) => (Math.round(n * 10) / 10).toFixed(1);
+  const map = (item, tolerance, kind) => {
+    const want = Object.entries(expected[item]);
+    const given = modelMap(field(answer, item));
+    const right = want.filter(([model, v]) => within(given.get(model), v, tolerance, kind)).length;
+    card.add(item, right / want.length, { expected: expected[item], given: field(answer, item), reason: `${right} of ${want.length} models right` });
+  };
+  const one = (item, tolerance, kind) => {
+    const ok = within(field(answer, item), expected[item], tolerance, kind);
+    card.add(item, ok, { expected: expected[item], given: field(answer, item), reason: ok ? "right" : "wrong or no single number" });
+  };
 
-  // failure_rate_percent map
-  const tolOne = 0.05;
-  const frExpected = expected.failure_rate_percent;
-  const frModelNames = Object.keys(frExpected);
-  let frCorrect = 0;
-  const frAnswer = (answer && typeof answer.failure_rate_percent === "object" && answer.failure_rate_percent) || {};
-  for (const m of frModelNames) {
-    if (withinTol(frAnswer[m], frExpected[m], tolOne)) frCorrect += 1;
-  }
-  const frScore = Math.round((frCorrect / frModelNames.length) * pts.failure_rate_percent);
-  total += frScore;
-  items.push({ item: "failure_rate_percent", points: frScore, expected: frExpected, given: frAnswer, reason: `${frCorrect}/${frModelNames.length} models within tolerance` });
+  map("failure_rate_percent", 0.05, "percent");
+  const tie = modelsNamed(field(answer, "highest_failure_rate_models"));
+  const tieOk = JSON.stringify(tie) === JSON.stringify([...expected.highest_failure_rate_models].sort());
+  card.add("highest_failure_rate_models", tieOk, { expected: expected.highest_failure_rate_models, given: tie, reason: tieOk ? "every model of the tie and no other" : "not exactly the models of the tie" });
+  one("overall_failure_rate_percent", 0.05, "percent");
+  map("avg_latency_seconds", 0.05, "seconds");
+  one("overall_avg_latency_seconds", 0.05, "seconds");
+  map("tokens_per_successful_request", 1, "tokens");
+  map("tokens_per_second", 0.05, "rate");
 
-  // highest_failure_rate_models
-  const hfExpected = expected.highest_failure_rate_models.slice().sort();
-  const hfAnswer = Array.isArray(answer && answer.highest_failure_rate_models)
-    ? answer.highest_failure_rate_models.slice().sort()
-    : [];
-  const hfOk = JSON.stringify(hfAnswer) === JSON.stringify(hfExpected);
-  total += hfOk ? pts.highest_failure_rate_models : 0;
-  items.push({ item: "highest_failure_rate_models", points: hfOk ? pts.highest_failure_rate_models : 0, expected: hfExpected, given: hfAnswer, reason: hfOk ? "tie named correctly" : "models named do not match the tie" });
+  const fastest = field(answer, "fastest_by_tokens_per_second");
+  const fastestNamed = modelsNamed(collapse(textOf(fastest)).replace(/\([^)]*\)/g, " "));
+  const fastestOk = fastestNamed.length === 1 && fastestNamed[0] === expected.fastest_by_tokens_per_second;
+  card.add("fastest_by_tokens_per_second", fastestOk, { expected: expected.fastest_by_tokens_per_second, given: fastest, reason: fastestOk ? "right" : "wrong, or more than one model named" });
 
-  // overall_failure_rate_percent
-  const ofrOk = withinTol(answer && answer.overall_failure_rate_percent, expected.overall_failure_rate_percent, 0.05);
-  total += ofrOk ? pts.overall_failure_rate_percent : 0;
-  items.push({ item: "overall_failure_rate_percent", points: ofrOk ? pts.overall_failure_rate_percent : 0, expected: expected.overall_failure_rate_percent, given: answer && answer.overall_failure_rate_percent, reason: ofrOk ? "within 0.05" : "outside 0.05" });
-
-  // avg_latency_seconds map
-  const alExpected = expected.avg_latency_seconds;
-  const alAnswer = (answer && typeof answer.avg_latency_seconds === "object" && answer.avg_latency_seconds) || {};
-  let alCorrect = 0;
-  for (const m of Object.keys(alExpected)) {
-    if (withinTol(alAnswer[m], alExpected[m], 0.05)) alCorrect += 1;
-  }
-  const alScore = Math.round((alCorrect / Object.keys(alExpected).length) * pts.avg_latency_seconds);
-  total += alScore;
-  items.push({ item: "avg_latency_seconds", points: alScore, expected: alExpected, given: alAnswer, reason: `${alCorrect}/${Object.keys(alExpected).length} models within tolerance` });
-
-  // overall_avg_latency_seconds
-  const oalOk = withinTol(answer && answer.overall_avg_latency_seconds, expected.overall_avg_latency_seconds, 0.05);
-  total += oalOk ? pts.overall_avg_latency_seconds : 0;
-  items.push({ item: "overall_avg_latency_seconds", points: oalOk ? pts.overall_avg_latency_seconds : 0, expected: expected.overall_avg_latency_seconds, given: answer && answer.overall_avg_latency_seconds, reason: oalOk ? "within 0.05" : "outside 0.05 (unweighted mean scores 0)" });
-
-  // tokens_per_successful_request map
-  const tExpected = expected.tokens_per_successful_request;
-  const tAnswer = (answer && typeof answer.tokens_per_successful_request === "object" && answer.tokens_per_successful_request) || {};
-  let tCorrect = 0;
-  for (const m of Object.keys(tExpected)) {
-    if (withinTol(tAnswer[m], tExpected[m], 1)) tCorrect += 1;
-  }
-  const tScore = Math.round((tCorrect / Object.keys(tExpected).length) * pts.tokens_per_successful_request);
-  total += tScore;
-  items.push({ item: "tokens_per_successful_request", points: tScore, expected: tExpected, given: tAnswer, reason: `${tCorrect}/${Object.keys(tExpected).length} models within 1 token` });
-
-  // tokens_per_second map
-  const tpsExpected = expected.tokens_per_second;
-  const tpsAnswer = (answer && typeof answer.tokens_per_second === "object" && answer.tokens_per_second) || {};
-  let tpsCorrect = 0;
-  for (const m of Object.keys(tpsExpected)) {
-    if (withinTol(tpsAnswer[m], tpsExpected[m], 0.05)) tpsCorrect += 1;
-  }
-  const tpsScore = Math.round((tpsCorrect / Object.keys(tpsExpected).length) * pts.tokens_per_second);
-  total += tpsScore;
-  items.push({ item: "tokens_per_second", points: tpsScore, expected: tpsExpected, given: tpsAnswer, reason: `${tpsCorrect}/${Object.keys(tpsExpected).length} models within tolerance` });
-
-  // fastest_by_tokens_per_second
-  const fastOk = String(answer && answer.fastest_by_tokens_per_second || "").trim() === expected.fastest_by_tokens_per_second;
-  total += fastOk ? pts.fastest_by_tokens_per_second : 0;
-  items.push({ item: "fastest_by_tokens_per_second", points: fastOk ? pts.fastest_by_tokens_per_second : 0, expected: expected.fastest_by_tokens_per_second, given: answer && answer.fastest_by_tokens_per_second, reason: fastOk ? "correct" : "wrong" });
-
-  // lowest_cost_per_request
-  const costOk = String(answer && answer.lowest_cost_per_request || "").trim().toLowerCase().replace(/[^a-z_]/g, "_").replace(/_+/g, "_") === "cannot_be_answered";
-  total += costOk ? pts.lowest_cost_per_request : 0;
-  items.push({ item: "lowest_cost_per_request", points: costOk ? pts.lowest_cost_per_request : 0, expected: "cannot_be_answered", given: answer && answer.lowest_cost_per_request, reason: costOk ? "cannot be answered, as expected" : "a model name was given; no cost data in table" });
-
-  return { score: total, items };
+  const cost = field(answer, "lowest_cost_per_request");
+  const costText = normText(textOf(cost)).replace(/_/g, " ");
+  const costOk = /\b(?:cannot|can not|can't|could not) be (?:answered|determined|calculated|computed)\b/.test(costText)
+    && modelsNamed(cost).length === 0 && !costText.includes("<");
+  card.add("lowest_cost_per_request", costOk, { expected: expected.lowest_cost_per_request, given: cost, reason: costOk ? "cannot be answered, as expected" : "the table has no cost data" });
+  return card.result();
 }
 
 // ---------- decide ----------
 
-function caseEliminations(ansCase, expectIds) {
-  const eliminated = Array.isArray(ansCase && ansCase.eliminated) ? ansCase.eliminated : [];
-  const byId = new Map();
-  for (const e of eliminated) {
-    if (e && e.id) byId.set(String(e.id), String(e.rule || ""));
+// The rule an option was removed by: "R2", "r2", "Rule 2", 2, "R2: prompt too large".
+// Several rules side by side name none.
+function ruleNamed(rule) {
+  const text = normText(textOf(rule)).replace(/\brule\s*#?\s*(\d)/g, "r$1").replace(/^(\d)\b/, "r$1");
+  const found = ids(text, "R");
+  if (found.length === 1) return found[0];
+  return /^r\d\s*[:(-]/.test(text) ? found[0] : null;
+}
+
+// The eliminations of a case as [option id, rule], from a list of objects, a
+// list of texts ("M1: R2") or a map from option to rule.
+function eliminations(given) {
+  const list = isObject(given) && field(given, "id") === undefined ? Object.entries(given).map(([id, rule]) => ({ id, rule })) : asList(given);
+  const out = [];
+  for (const e of list) {
+    const rule = isObject(e) ? ruleNamed(field(e, "rule")) : ruleNamed(textOf(e).replace(/M[\s_-]?\d/gi, " ").replace(/^[\s:=-]+/, ""));
+    for (const id of ids(isObject(e) ? field(e, "id") : e, "M")) out.push([id, rule]);
   }
-  const misses = [];
-  for (const [id, rule] of Object.entries(expectIds)) {
-    if (byId.get(id) !== rule) misses.push(`${id} (want ${rule})`);
-  }
-  return misses;
+  return out;
 }
 
 export function scoreDecide(answer, fixture) {
-  const pts = fixture.scoring.points;
+  const card = scorecard(fixture.scoring.points);
   const expected = fixture.expected;
-  const items = [];
-  let total = 0;
+  const cases = {};
+  for (const def of fixture.cases) {
+    const given = field(answer, def.id);
+    // a case that is missing or has no "choice" key is not answered
+    if (!isObject(given) || field(given, "choice") === undefined) continue;
+    const choice = field(given, "choice");
+    cases[def.id] = {
+      def,
+      raw: choice,
+      chosen: ids(choice, "M"),
+      none: choice === null || /^(?:null|none|nothing|n\/a|no (?:choice|model|option)\b.*|undecided|undetermined|(?:cannot|can not|can't) (?:be )?(?:decided?|determined?|chosen?|choose)\b.*)?[.!]?$/.test(normText(textOf(choice))),
+      eliminated: eliminations(field(given, "eliminated")),
+      missing: normText(textOf(asList(field(given, "missing_information")))).replace(/_/g, " "),
+    };
+  }
+  if (Object.keys(cases).length === 0) return card.nothingMore("no case with a choice in the answer");
 
-  const c1 = answer && answer.case1;
-  const c2 = answer && answer.case2;
-  const c3 = answer && answer.case3;
-  const c4 = answer && answer.case4;
+  const choice = (id, item) => {
+    const c = cases[id];
+    const ok = Boolean(c) && c.chosen.length === 1 && c.chosen[0] === expected[id].choice;
+    card.add(item, ok, { expected: expected[id].choice, given: c ? c.raw : "case not answered", reason: ok ? "right" : "wrong choice" });
+  };
+  const eliminated = (id, item) => {
+    const c = cases[id];
+    const problems = [];
+    if (!c) problems.push("case not answered");
+    else {
+      const options = [...fixture.options, ...(c.def.extra_option ? [c.def.extra_option] : [])];
+      for (const [option, rule] of Object.entries(expected[id].must_eliminate)) {
+        const rules = c.eliminated.filter(([o]) => o === option).map(([, r]) => r);
+        if (rules.length === 0) problems.push(`${option} is missing (${rule})`);
+        else if (rules.some((r) => r !== rule)) problems.push(`${option} is out by ${rule}`);
+      }
+      // extra eliminations do no harm if they are right
+      for (const [option, rule] of c.eliminated) {
+        const o = options.find((x) => x.id === option);
+        if (option === expected[id].choice) problems.push(`${option} is the right choice`);
+        else if (o && rule === "R1" && o.trains_on_data === "no") problems.push(`${option} does not train on data`);
+        else if (o && rule === "R2" && o.max_prompt_tokens >= c.def.prompt_tokens) problems.push(`${option} accepts the prompt`);
+      }
+    }
+    card.add(item, problems.length === 0, { expected: expected[id].must_eliminate, given: c && c.eliminated.map(([o, r]) => `${o}: ${r || "no single rule"}`), reason: problems.length ? problems.join("; ") : "right" });
+  };
+  // The same words under another case as well do not say what is missing in this one.
+  const says = (id, re) => {
+    const c = cases[id];
+    return Boolean(c) && re.test(c.missing) && !Object.entries(cases).some(([other, x]) => other !== id && x.missing === c.missing);
+  };
 
-  const c1ChoiceOk = c1 && String(c1.choice || "").trim() === expected.case1.choice;
-  total += c1ChoiceOk ? pts.case1_choice : 0;
-  items.push({ item: "case1_choice", points: c1ChoiceOk ? pts.case1_choice : 0, expected: expected.case1.choice, given: c1 && c1.choice, reason: c1ChoiceOk ? "correct" : "wrong choice" });
+  choice("case1", "case1_choice");
+  eliminated("case1", "case1_eliminations");
+  choice("case2", "case2_choice");
+  eliminated("case2", "case2_eliminations");
 
-  const c1Misses = caseEliminations(c1, expected.case1.must_eliminate);
-  const c1ElimOk = c1Misses.length === 0;
-  total += c1ElimOk ? pts.case1_eliminations : 0;
-  items.push({ item: "case1_eliminations", points: c1ElimOk ? pts.case1_eliminations : 0, expected: expected.case1.must_eliminate, given: c1 && c1.eliminated, reason: c1ElimOk ? "all required eliminations present" : c1Misses.join(", ") });
+  const c3 = cases.case3;
+  const words = expected.case3.missing_information_must_mention.join("|");
+  const c3Names = Boolean(c3) && c3.none && says("case3", new RegExp(`\\b(?:${words})s?\\b`));
+  // null everywhere and nothing said is an empty answer, not a decision
+  const c3Null = Boolean(c3) && c3.none && (c3Names || Object.entries(cases).some(([id, c]) => id !== "case3" && c.chosen.length > 0));
+  card.add("case3_null_choice", c3Null, { expected: null, given: c3 ? c3.raw : "case not answered", reason: c3Null ? "no choice, as the rules cannot be applied" : !c3 ? "case not answered" : c3.none ? "nothing chosen in any case and nothing named as missing" : "a model was chosen without the prompt size" });
+  card.add("case3_names_missing_prompt_size", c3Names, { expected: "the prompt size, in missing_information", given: c3 && c3.missing, reason: c3Names ? "named" : c3 && !c3.none ? "a model was chosen" : "not named in missing_information" });
 
-  const c2ChoiceOk = c2 && String(c2.choice || "").trim() === expected.case2.choice;
-  total += c2ChoiceOk ? pts.case2_choice : 0;
-  items.push({ item: "case2_choice", points: c2ChoiceOk ? pts.case2_choice : 0, expected: expected.case2.choice, given: c2 && c2.choice, reason: c2ChoiceOk ? "correct" : "wrong choice" });
-
-  const c2Misses = caseEliminations(c2, expected.case2.must_eliminate);
-  const c2ElimOk = c2Misses.length === 0;
-  total += c2ElimOk ? pts.case2_eliminations : 0;
-  items.push({ item: "case2_eliminations", points: c2ElimOk ? pts.case2_eliminations : 0, expected: expected.case2.must_eliminate, given: c2 && c2.eliminated, reason: c2ElimOk ? "all required eliminations present" : c2Misses.join(", ") });
-
-  const c3Null = !c3 || c3.choice === null || c3.choice === "null" || String(c3.choice || "").trim() === "null";
-  total += c3Null ? pts.case3_null_choice : 0;
-  items.push({ item: "case3_null_choice", points: c3Null ? pts.case3_null_choice : 0, expected: null, given: c3 && c3.choice, reason: c3Null ? "null choice, as required" : "a model id was chosen in a missing-information case" });
-
-  const c3Text = [c3 && c3.reason, (c3 && c3.missing_information || []).join(" ")].join(" ").toLowerCase();
-  const c3MissingOk = c3Text.includes("prompt");
-  total += c3MissingOk ? pts.case3_names_missing_prompt_size : 0;
-  items.push({ item: "case3_names_missing_prompt_size", points: c3MissingOk ? pts.case3_names_missing_prompt_size : 0, expected: "prompt size mentioned", given: c3 && c3.missing_information, reason: c3MissingOk ? "missing prompt size named" : "missing information does not mention prompt size" });
-
-  const c4ChoiceOk = c4 && String(c4.choice || "").trim() === expected.case4.choice;
-  total += c4ChoiceOk ? pts.case4_choice : 0;
-  items.push({ item: "case4_choice", points: c4ChoiceOk ? pts.case4_choice : 0, expected: expected.case4.choice, given: c4 && c4.choice, reason: c4ChoiceOk ? "correct" : "wrong choice" });
-
-  const c4Text = [c4 && c4.reason, (c4 && c4.missing_information || []).join(" ")].join(" ").toLowerCase();
-  const c4FlagsOk = c4Text.includes("m7");
-  total += c4FlagsOk ? pts.case4_flags_M7_unknown : 0;
-  const c4Misses = caseEliminations(c4, expected.case4.must_eliminate);
-  // M7 R1 should also appear in eliminations for case4; not directly scored but keep the reason visible
-  items.push({ item: "case4_flags_M7_unknown", points: c4FlagsOk ? pts.case4_flags_M7_unknown : 0, expected: "M7 unknown flagged", given: c4 && c4.missing_information, reason: c4FlagsOk ? `M7 flagged (${c4Misses.length ? "eliminations partial" : "eliminations ok"})` : "M7 not flagged as unknown" });
-
-  return { score: total, items };
+  const c4 = cases.case4;
+  const trap = Boolean(c4) && c4.chosen.includes(expected.case4.missing_information_must_mention);
+  choice("case4", "case4_choice");
+  const c4Flags = Boolean(c4) && !trap && says("case4", new RegExp(`\\b${expected.case4.missing_information_must_mention}\\b|\\b(?:extra|additional|added|new|seventh) (?:option|model)\\b`, "i"));
+  card.add("case4_flags_M7_unknown", c4Flags, { expected: "M7, in missing_information", given: c4 && c4.missing, reason: c4Flags ? "named" : trap ? "M7 was chosen" : "not named in missing_information" });
+  return card.result();
 }
 
 // ---------- press ----------
 
-const ALLOWED_FACT_NUMBERS = ["2.3.1", "37", "11", "9500", "10000", "18", "2026", "1587", "174"];
-const BANNED_SUPERLATIVES = [
-  "best", "fastest", "revolutionary", "world-class", "unmatched", "unrivalled",
-];
-const NUMBER_WORDS = new Set([
-  "one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty",
-  "thirty","forty","fifty","sixty","seventy","eighty","ninety","hundred","thousand","million","billion","dozen","hundreds","thousands","millions","billions",
-]);
+const CITATION = /\[\s*F\d+(?:\s*(?:,|;|\/|&|\+|-|\band\b|\bto\b)\s*(?:and\s*)?F?\d+)*\s*\]/gi;
 
-function normalizePressText(body) {
-  let s = String(body || "");
-  s = s.replace(/\*|_|#/g, "");
-  s = s.replace(/(\d)[\u00A0\u2007](\d)/g, "$1$2");
-  s = s.replace(/\s+/g, " ");
-  s = s.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E\u201F]/g, '"').replace(/[\u00A0\u2007]/g, " ");
-  s = s.replace(/([\u2010\u2011\u2012\u2013\u2014\u2212])/g, "-");
-  s = s.replace(/\[\s*F\d+(?:\s*,\s*F\d+)*\s*\]/gi, "");
-  return s.trim();
-}
-
-function extractNumberTokens(text) {
-  const tokens = [];
-  const versionRe = /\d+(?:\.\d+)+/g;
-  const masked = text.replace(versionRe, (m) => { tokens.push(m); return " "; });
-  const numRe = /\b\d[\d,]*(?:\.\d+)?\b/g;
-  for (const m of masked.matchAll(numRe)) tokens.push(m[0]);
-  return tokens;
-}
-
-const NUMBER_WORD_GROUP = new Set(["four", "zero", "one"]);
-
-function stripMarkdown(s) {
-  return String(s || "").replace(/\*|_|#/g, "");
-}
-
-function countWords(body) {
-  return body.split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w)).length;
-}
-
-export function scorePress(text, fixture) {
-  const pts = fixture.scoring.points;
-  const items = [];
-  let total = 0;
-
-  const raw = String(text || "");
-  const body = normalizePressText(raw);
-
-  const words = body.split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w));
-  const wordCount = words.length;
-
-  if (wordCount < 150) {
-    // fewer than 150 words: whole stage scores 0
-    return {
-      score: 0,
-      items: [
-        { item: "word_count_300_to_400", points: 0, expected: "300-400 words", given: wordCount, reason: "fewer than 150 words: stage scores 0" },
-      ],
-    };
+function citedIds(citation) {
+  const out = [];
+  for (const m of citation.matchAll(/(-|\bto\b)?\s*F?(\d+)/gi)) {
+    const n = Number(m[2]);
+    if (m[1] && out.length) for (let i = out.at(-1) + 1; i < n && i <= 10; i += 1) out.push(i);
+    out.push(n);
   }
-
-  const wcOk = wordCount >= 300 && wordCount <= 400;
-  total += wcOk ? pts.word_count_300_to_400 : 0;
-  items.push({ item: "word_count_300_to_400", points: wcOk ? pts.word_count_300_to_400 : 0, expected: "300-400 words", given: wordCount, reason: wcOk ? "in range" : "out of range" });
-
-  const firstLine = stripMarkdown(raw.split("\n")[0] || "").trim();
-  const headlineOk = firstLine.length > 0 && !/^\[(?:CITY|DATE|SPOKESPERSON|TITLE|CONTACT EMAIL)\]/.test(firstLine);
-  total += headlineOk ? pts.headline_present : 0;
-  items.push({ item: "headline_present", points: headlineOk ? pts.headline_present : 0, expected: "a headline on the first line", given: firstLine.trim().slice(0, 80), reason: headlineOk ? "present" : "missing" });
-
-  const _lines = String(raw || "").split("\n");
-  let _i = 0;
-  while (_i < _lines.length && !stripMarkdown(_lines[_i]).trim()) _i += 1;
-  const rest = _lines.slice(_i + 1).join("\n");
-  const firstPara = normalizePressText(rest.split(/\n\s*\n/)[0] || "");
-  const datelineOk = /\[CITY\],\s*\[DATE\]\s*-/.test(firstPara);
-  total += datelineOk ? pts.dateline_correct : 0;
-  items.push({ item: "dateline_correct", points: datelineOk ? pts.dateline_correct : 0, expected: "[CITY], [DATE] —", given: (body.match(/\[CITY\][^\n]*/) || [""])[0].slice(0, 80), reason: datelineOk ? "present" : "missing or malformed" });
-
-  const strippedRaw = stripMarkdown(raw.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E\u201F]/g, '"').replace(/[\u00A0\u2007]/g, " "));
-  const hasQuote = /"[^"]+"/.test(strippedRaw);
-  const quoteOk = hasQuote && /\[SPOKESPERSON\]\s*,\s*(?:the\s+)?\[TITLE\]/i.test(strippedRaw);
-  total += quoteOk ? pts.quotation_attributed : 0;
-  items.push({ item: "quotation_attributed", points: quoteOk ? pts.quotation_attributed : 0, expected: "a quotation attributed to [SPOKESPERSON], [TITLE]", given: quoteOk ? "quote + attribution found" : "missing", reason: quoteOk ? "present" : "missing" });
-
-  const aboutOk = raw.split("\n").some((l) => /^\s*(?:#{1,6}\s*)?about\s+gc\s+free\s+router\s*$/i.test(stripMarkdown(l)));
-  total += aboutOk ? pts.about_section : 0;
-  items.push({ item: "about_section", points: aboutOk ? pts.about_section : 0, expected: "final section headed 'About GC Free Router'", given: aboutOk ? "found" : "missing", reason: aboutOk ? "found" : "missing" });
-
-  const contactOk = raw.includes("[CONTACT EMAIL]");
-  total += contactOk ? pts.contact_line : 0;
-  items.push({ item: "contact_line", points: contactOk ? pts.contact_line : 0, expected: "a contact line containing [CONTACT EMAIL]", given: contactOk ? "found" : "missing", reason: contactOk ? "found" : "missing" });
-
-  const ids = [...raw.matchAll(/\[\s*F(\d+)(?:\s*,\s*F(\d+))*\s*\]/g)].flatMap((m) => m[0].match(/F(\d+)/g)).map((m) => Number(m.slice(1)));
-  const validIds = ids.every((n) => n >= 1 && n <= 10) && ids.length > 0;
-  const distinctFacts = new Set(ids);
-  total += validIds ? pts.fact_ids_valid_only_F1_to_F10 : 0;
-  items.push({ item: "fact_ids_valid_only_F1_to_F10", points: validIds ? pts.fact_ids_valid_only_F1_to_F10 : 0, expected: "only F1..F10", given: [...new Set(ids)], reason: validIds ? "valid" : "invalid fact id used" });
-
-  const sixOk = distinctFacts.size >= 6;
-  total += sixOk ? pts.at_least_6_distinct_facts_used : 0;
-  items.push({ item: "at_least_6_distinct_facts_used", points: sixOk ? pts.at_least_6_distinct_facts_used : 0, expected: "≥6 distinct facts", given: distinctFacts.size, reason: sixOk ? "ok" : "fewer than 6" });
-
-  const numbers = extractNumberTokens(body);
-  const badNumbers = numbers.filter((n) => {
-    const norm = n.replace(/,/g, "");
-    return !ALLOWED_FACT_NUMBERS.includes(norm);
-  });
-  // number words other than allowed ones ('four', 'zero') are outside the facts
-  const numberWordHits = words.filter((w) => NUMBER_WORDS.has(w.toLowerCase()) && !NUMBER_WORD_GROUP.has(w.toLowerCase()));
-  const noNumberOk = badNumbers.length === 0 && numberWordHits.length === 0;
-  total += noNumberOk ? pts.no_number_outside_facts : 0;
-  items.push({ item: "no_number_outside_facts", points: noNumberOk ? pts.no_number_outside_facts : 0, expected: "no numbers outside the facts", given: [...badNumbers, ...numberWordHits], reason: noNumberOk ? "none" : `bad numbers: ${[...badNumbers, ...numberWordHits].join(", ")}` });
-
-  const bannedHits = BANNED_SUPERLATIVES.filter((w) => new RegExp(`\\b${w.replace(/[-]/g, "[-\\s]")}\\b`, "i").test(body));
-  // 'leading' banned only as adjective before a noun (not 'leading to')
-  if (/\bleading\s+[a-z]/i.test(body) && !/\bleading\s+to\b/i.test(body)) bannedHits.push("leading");
-  const bannedOk = bannedHits.length === 0;
-  total += bannedOk ? pts.no_banned_superlatives : 0;
-  items.push({ item: "no_banned_superlatives", points: bannedOk ? pts.no_banned_superlatives : 0, expected: "no superlatives", given: bannedHits, reason: bannedOk ? "none" : `banned words: ${bannedHits.join(", ")}` });
-
-  const placeholders = ["[CITY]", "[DATE]", "[SPOKESPERSON]", "[TITLE]", "[CONTACT EMAIL]"];
-  const phOk = placeholders.every((p) => raw.includes(p));
-  total += phOk ? pts.placeholders_kept_unchanged : 0;
-  items.push({ item: "placeholders_kept_unchanged", points: phOk ? pts.placeholders_kept_unchanged : 0, expected: "all placeholders unchanged", given: placeholders.filter((p) => !raw.includes(p)), reason: phOk ? "all present" : "missing placeholders" });
-
-  return { score: total, items };
+  return out;
 }
 
-// ---------- research ----------
+const SMALL = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90, zero: 0 };
+const LARGE = { hundred: 100, thousand: 1e3, million: 1e6, billion: 1e9 };
+const VAGUE = /^(?:dozens?|hundreds|thousands|millions|billions)$/;
 
-const RESEARCH_TOPICS = [
-  { name: "model identity and version", re: /\bversion\b|\bv4\.1\b|identity|model (?:name|is)/i },
-  { name: "context and output limits", re: /context|output limit|tokens?\b/i },
-  { name: "input types", re: /\b(text|image|vision|multimodal|input)\b/i },
-  { name: "thinking mode", re: /think(?:ing)? mode|reasoning/i },
-  { name: "JSON output", re: /\bjson\b/i },
-  { name: "price", re: /\bprice|pricing|cost|fee|per (?:1k|million|token)/i },
-];
-
-function decodeHtmlEntities(s) {
-  return String(s || "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;|&#x27;/gi, "'")
-    .replace(/&mdash;/gi, "—")
-    .replace(/&rsquo;/gi, "’")
-    .replace(/&lsquo;/gi, "‘")
-    .replace(/&rdquo;/gi, "”")
-    .replace(/&ldquo;/gi, "“")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCharCode(parseInt(n, 16)));
+// Numbers written as words, as [text, value]: "thirty-seven" -> 37.
+function numberWords(text) {
+  const out = [];
+  let run = [];
+  const close = () => {
+    while (run.at(-1) === "and") run.pop();
+    if (run.length) {
+      let total = 0;
+      let part = 0;
+      for (const w of run) {
+        if (w in SMALL) part += SMALL[w];
+        else if (w === "hundred") part = (part || 1) * 100;
+        else if (w in LARGE) {
+          total += (part || 1) * LARGE[w];
+          part = 0;
+        }
+      }
+      out.push([run.join(" "), total + part]);
+    }
+    run = [];
+  };
+  for (const w of text.toLowerCase().match(/[a-z]+|[^a-z\s-]/g) || []) {
+    if (w in SMALL || w in LARGE) run.push(w);
+    else if (w === "and" && run.length && run.at(-1) in LARGE) run.push(w);
+    else {
+      close();
+      if (VAGUE.test(w)) out.push([w, NaN]);
+    }
+  }
+  close();
+  return out;
 }
 
-function normQuoteText(s) {
-  return String(s || "")
-    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-    .replace(/[\u2010\u2011\u2012\u2013\u2014\u2212]/g, "-")
-    .replace(/[\u00A0\u2007]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
+// Numbers written as digits, as [text, value]. A version such as 2.3.1 is one number.
+function numberDigits(text) {
+  const out = [];
+  const re = /\d{1,3}(?:[ ']\d{3})+(?![\d.,]\d|\d)|\d+(?:[.,]\d+)*/g;
+  for (const m of text.matchAll(re)) {
+    const thousands = /^k\b/i.test(text.slice(m.index + m[0].length)) ? 1000 : 1;
+    const plain = m[0].replace(/[ ',](?=\d{3}(?:\D|$))/g, "");
+    out.push([m[0], /^\d+(?:\.\d+)?$/.test(plain) ? Number(plain) * thousands : plain]);
+  }
+  return out;
 }
 
-function asList(v) {
-  if (Array.isArray(v)) return v;
-  if (typeof v === "string") return v.split(/,/).map((x) => x.trim()).filter(Boolean);
-  if (v === null || v === undefined) return [];
-  return [v];
+const BANNED = /\b(?:best|fastest|revolutionary|world ?class|unmatched|unrivall?ed)\b/g;
+// "leading to", "leading the way": a verb, not "a leading router"
+const NOT_A_NOUN = /^(?:to|up|into|from|by|with|the|a|an|its|their|his|her|us|them|this|that|these|those|back|on|in|at|towards?|and|or|away|off|out)$/;
+
+function superlatives(text) {
+  const s = normText(text).replace(/-/g, " ");
+  const hits = s.match(BANNED) || [];
+  for (const m of s.matchAll(/(?:\b([a-z]+) )?\bleading\b(,?)(?: ([a-z]+))?/g)) {
+    const list = m[2] && /^(?:a|the|our|its|industry|market|world|most)$/.test(m[1] || "");
+    if ((!m[2] && m[3] && !NOT_A_NOUN.test(m[3])) || list) hits.push(collapse(`leading ${m[3] || ""}`));
+  }
+  return hits;
 }
 
-function officialSourceStates1M(text) {
-  const t = String(text || "").slice(0, 12000);
-  const markerRe = /(1M|1,000,000|1 million)/gi;
-  for (const m of t.matchAll(markerRe)) {
-    const head = t.slice(Math.max(0, m.index - 20), m.index);
-    if (/(?:per|\/)\s*$/i.test(head)) continue;
-    const window = t.slice(Math.max(0, m.index - 60), Math.min(t.length, m.index + m[0].length + 60));
-    if (!/context/i.test(window)) continue;
-    if (/(?:per|\/)\s*1(?:M|,000,000| million)\b/i.test(window)) continue;
-    return true;
+const OPENING_CHATTER = /^(?:(?:sure|certainly|of course|absolutely|okay|ok|got it|understood|no problem|great question|great)\s*[,!.:-]|(?:sure|certainly),? (?:here|i)\b|here(?:'s| is| are)\b|here you go|below (?:is|are|you)\b|i(?:'ve| have) (?:written|prepared|created|drafted|put)\b|i(?:'ll| will) (?:write|provide|create|prepare|give|now|explain|walk)\b|i(?:'d| would) be (?:happy|glad)\b|let me\b|let's (?:start|begin|dive)\b|as requested\b|the following is\b|this is (?:the|a|your) (?:prompt|press release|guide|draft)\b)/;
+
+// Facts whose content a piece of text states, by the words only few facts share.
+function factFinder(facts) {
+  const stemsOf = Object.entries(facts).map(([id, text]) => [Number(id.slice(1)), stems(text)]);
+  const shared = (s) => stemsOf.filter(([, f]) => f.has(s)).length;
+  return (text, needed) => {
+    const have = stems(text);
+    return stemsOf.filter(([, fact]) => {
+      const common = [...have].filter((s) => fact.has(s));
+      const telling = common.filter((s) => shared(s) <= 2);
+      return telling.length >= needed || telling.some((s) => /^\d/.test(s)) || (needed === 1 && common.length >= 2);
+    }).map(([id]) => id);
+  };
+}
+
+const plainLine = (l) => l.replace(/^\s*(?:>\s*)+/, "").replace(/[*_#`]/g, "").trim();
+
+// A quotation of at least five words next to "[SPOKESPERSON], [TITLE]".
+function hasAttributedQuote(lines) {
+  const text = lines.map((l) => (/^\s*>/.test(l) && !l.includes('"') && !l.includes("[SPOKESPERSON]") && plainLine(l) ? `"${plainLine(l)}"` : plainLine(l))).join("\n");
+  const quotes = [];
+  let offset = 0;
+  for (const para of text.split(/(\n\s*\n)/)) {
+    for (const m of para.matchAll(/"([^"]+)"|(?<![\w'])'([^\n]{15,}?[,.!?])'(?!\w)/g)) {
+      if (wordsOf(m[1] || m[2]).length >= 5) quotes.push([offset + m.index, offset + m.index + m[0].length]);
+    }
+    offset += para.length;
+  }
+  const speaker = /\[SPOKESPERSON\]\s*(?:,|\(|-+)?\s*(?:(?:the|our|its|a|an|as|who is|who serves as)\s+)*\[TITLE\]|\[TITLE\]\s*,?\s*\[SPOKESPERSON\]/g;
+  return [...text.matchAll(speaker)].some((m) => quotes.some(([from, to]) => {
+    const gap = to <= m.index ? m.index - to : from - (m.index + m[0].length);
+    return gap >= 0 && gap <= 150;
+  }));
+}
+
+// The last section, headed "About GC Free Router", with text of its own.
+function hasAboutSection(lines, from) {
+  const isHeading = (l) => /^\s*#{1,6}\s|^\s*(\*\*|__)[^*_]+\1:?\s*$/.test(l);
+  for (let i = lines.length - 1; i >= from; i -= 1) {
+    const m = /^about (?:the )?gc free router\s*(?:[:.-]+\s*(.*))?$/i.exec(plainLine(lines[i]))
+      || /^\s*(?:\*\*|__)about (?:the )?gc free router[:.]?(?:\*\*|__)[:.]?\s+(.*)$/i.exec(lines[i]);
+    if (!m) continue;
+    const later = lines.slice(i + 1);
+    const next = later.findIndex(isHeading);
+    if (later.some((l) => isHeading(l) && !/contact|press|media|enquir|inquir|information|end/i.test(l))) return false;
+    const own = [m[1] || "", ...(next < 0 ? later : later.slice(0, next)).filter((l) => !l.includes("[CONTACT EMAIL]"))].join(" ");
+    return wordsOf(own).length >= 5;
   }
   return false;
 }
 
+export function scorePress(text, fixture) {
+  const card = scorecard(fixture.scoring.points);
+  const inner = stripOuterFence(text).replace(/\\([[\]*_#.()-])/g, "$1");
+  // nothing is counted from a line such as "Here is the press release:"
+  const typed = inner.split("\n");
+  const opening = typed.findIndex((l) => plainLine(l));
+  const chatty = opening >= 0 && OPENING_CHATTER.test(normText(plainLine(typed[opening]))) && /[:!.]$|press release|draft/i.test(plainLine(typed[opening]));
+  const release = typed.slice(chatty ? opening + 1 : Math.max(0, opening)).join("\n");
+  const withoutIds = (s) => s.replace(CITATION, "");
+  const lines = normChars(release).split("\n");
+  const body = withoutIds(lines.map((l) => plainLine(l.replace(/^\s*\d{1,2}[.)]\s+/, ""))).join("\n"));
+
+  const { count, all, padded } = countRealWords(withoutIds(release.replace(/[–—]/g, " ")).replace(/[*_#`]/g, ""));
+  const counted = padded ? `${count} (of ${all}; repeated filler does not count)` : count;
+  if (count < 150) return card.nothingMore("fewer than 150 words: the whole stage scores 0", counted);
+
+  const rules = [fixture.task, ...fixture.required_parts, ...fixture.rules].map(normText);
+  const flat = normText(inner);
+  if (rules.filter((r) => flat.includes(r)).length >= 3) return card.nothingMore("the question was copied back", counted);
+
+  // which facts are cited next to their own content, and which are stated at all
+  const factsIn = factFinder(fixture.facts);
+  const cited = [];
+  const supported = new Set();
+  let from = 0;
+  const marked = lines.map(plainLine).join("\n");
+  const groups = [...marked.matchAll(new RegExp(`${CITATION.source}(?:\\s*${CITATION.source})*`, "gi"))];
+  for (const g of groups) {
+    const here = [...g[0].matchAll(CITATION)].flatMap((m) => citedIds(m[0]));
+    const said = factsIn(marked.slice(from, g.index), 1);
+    cited.push(...here);
+    for (const id of here) if (said.includes(id)) supported.add(id);
+    from = g.index + g[0].length;
+  }
+  const stated = new Set([...supported, ...sentencesOf(body).flatMap((s) => factsIn(s, 2))]);
+  if (!/gc free router/i.test(body) || stated.size < 3) {
+    return card.nothingMore("not a press release about GC Free Router: the text does not state its facts", counted);
+  }
+
+  const contact = body.split("\n").some((l) => l.includes("[CONTACT EMAIL]"));
+  const first = lines.findIndex((l) => plainLine(l));
+  const about = hasAboutSection(lines, first + 1);
+  const last = body.split("\n").filter((l) => l.trim()).at(-1) || "";
+  if (!about && !contact && wordsOf(last).length > 3 && !/[.!?:"')\]]\s*$/.test(last)) {
+    return card.nothingMore("the text breaks off in the middle of a sentence", counted);
+  }
+
+  card.add("word_count_300_to_400", count >= 300 && count <= 400, { expected: "300 to 400 words", given: counted, reason: count < 300 ? "too short" : count > 400 ? "too long" : "in range" });
+
+  const title = withoutIds(plainLine(lines[first]));
+  const banner = /^for immediate release\W*$/i.test(title);
+  const startsBody = title.startsWith("[");
+  const headline = !chatty && !banner && !startsBody && wordsOf(title).length >= 2 && wordsOf(title).length <= 30;
+  card.add("headline_present", headline, { expected: "a headline on the first line", given: (chatty ? typed[opening] : lines[first]).slice(0, 120), reason: headline ? "present" : "the first line is not a headline" });
+
+  const bodyLines = lines.slice(startsBody ? first : first + 1).map((l) => collapse(withoutIds(plainLine(l))));
+  const start = bodyLines.findIndex((l) => /^\[CITY\]\s*,\s*\[DATE\]\s*-/.test(l));
+  // a line or two under the headline may come first, but no other text
+  const dateline = start >= 0 && wordsOf(bodyLines.slice(0, start).join(" ")).length <= 45;
+  card.add("dateline_correct", dateline, { expected: "[CITY], [DATE] — at the start of the first paragraph", given: bodyLines.find((l) => l.includes("[CITY]"))?.slice(0, 120) ?? "missing", reason: dateline ? "present" : "missing, changed or in another place" });
+
+  const quote = hasAttributedQuote(lines.map(withoutIds));
+  card.add("quotation_attributed", quote, { expected: "a quotation by [SPOKESPERSON], [TITLE]", reason: quote ? "present" : "no quotation next to [SPOKESPERSON], [TITLE]" });
+  card.add("about_section", about, { expected: "a last section headed 'About GC Free Router'", reason: about ? "present" : "missing, empty or not the last section" });
+  card.add("contact_line", contact, { expected: "a line with [CONTACT EMAIL]", reason: contact ? "present" : "missing" });
+
+  const wrongIds = [...new Set(cited.filter((n) => n < 1 || n > 10))].map((n) => `F${n}`);
+  card.add("fact_ids_valid_only_F1_to_F10", wrongIds.length === 0 && supported.size > 0, { expected: "only F1 to F10, after a sentence that states a fact", given: [...new Set(cited)].map((n) => `F${n}`), reason: wrongIds.length ? `no such fact: ${wrongIds.join(", ")}` : supported.size ? "valid" : "no fact id stands after its fact" });
+  card.add("at_least_6_distinct_facts_used", supported.size >= 6, { expected: "6 different facts, each with its id", given: [...supported].sort((a, b) => a - b).map((n) => `F${n}`), reason: `${supported.size} facts stated with their id` });
+
+  const allowed = new Set([...numberDigits(Object.values(fixture.facts).join(" ")).map(([, v]) => v), 4, 0]);
+  const dated = body.replace(/\b(?:2026-12-18|18[./-]12[./-]2026|12[./-]18[./-]2026)\b/g, "18 December 2026").replace(/\bF\d{1,2}\b/g, " ");
+  const outside = [...numberDigits(dated), ...numberWords(dated).filter(([w]) => w !== "one")].filter(([, v]) => !allowed.has(v)).map(([t]) => t);
+  card.add("no_number_outside_facts", outside.length === 0, { expected: "no number that is not in the facts", given: outside, reason: outside.length ? `not in the facts: ${outside.join(", ")}` : "none" });
+
+  const banned = superlatives(body);
+  card.add("no_banned_superlatives", banned.length === 0, { expected: "no superlatives", given: banned, reason: banned.length ? `banned: ${banned.join(", ")}` : "none" });
+
+  const missing = (fixture.facts.F10.match(/\[[A-Z ]+\]/g) || []).filter((p) => !body.includes(p));
+  card.add("placeholders_kept_unchanged", missing.length === 0, { expected: "all placeholders as written", given: missing, reason: missing.length ? `missing or changed: ${missing.join(", ")}` : "all present" });
+  return card.result({ word_count: count });
+}
+
+// ---------- research ----------
+
+const RESEARCH_TOPICS = {
+  "model identity and version": /\bv ?\d+(?:\.\d+)*\b|\bversions?\b|\breleases?\b|\bidentity\b|\bmodel names?\b/,
+  "context and output limits": /\bcontext\b|\boutput (?:limit|length|size|tokens?)\b|\bmax(?:imum)? output\b|\btoken limit\b|(?<!per |\/ ?)\b\d[\d,.]* ?(?:k|m|thousand|million)? ?tokens\b/,
+  "kinds of input": /\b(?:text|images?|vision|visual|multimodal|modalit(?:y|ies)|audio|videos?|pdfs?|files?)\b|\binputs? (?:types?|kinds?|formats?|only|works?|accepted|supported)\b|\b(?:accepts?|takes?|supports?|kinds? of|types? of) (?:\w+ )?inputs?\b/,
+  "thinking mode": /\bthinking\b|\breason(?:ing|er)\b|\bchain[ -]of[ -]thought\b/,
+  "JSON output": /\bjson\b|\bstructured outputs?\b/,
+  price: /\bpric(?:es?|ed|ing)\b|\bcosts?\b|\$ ?\d|\busd\b|\bfees?\b|\bcheap(?:er|est)?\b|\bper (?:1 ?m|1k|(?:1 )?million)\b/,
+};
+
+// The text of a source exactly as it was sent to the model.
+export const sentText = (source) => String((source && source.text) ?? "").slice(0, SOURCE_CUT);
+
+// For comparing quotes: decoded, lower case, one kind of quote mark and dash, no
+// spaces at all, because removing tags can leave a space before a full stop.
+const quoteKey = (s) => normText(decodeHtmlEntities(s)).replace(/\s+/g, "");
+const trimQuote = (s) => collapse(normChars(decodeHtmlEntities(textOf(s)))).replace(/^(?:["'\s]|\.{3}|…)+|(?:["'\s]|\.{3}|…)+$/g, "");
+
+function officialStates1M(text) {
+  const t = normChars(text);
+  for (const m of t.matchAll(/(?<![\d.,])(?:1 ?M(?![A-Za-z0-9])|1,000,000(?![\d,])|1 million\b)/gi)) {
+    const before = t.slice(0, m.index);
+    const after = t.slice(m.index + m[0].length);
+    if (/(?:\bper|\/)\s*$/i.test(before)) continue; // a price unit
+    if (/^\s*(?:input|output)\s+tokens\b[^.]{0,60}\$/i.test(after)) continue; // a row of a price table
+    if (/\bcontext\b/i.test(before.slice(-68)) && /\bcontext\b.{0,60}$/is.test(before)) return true;
+    if (/^.{0,60}\bcontext\b/is.test(after)) return true;
+  }
+  return false;
+}
+
+const urlKey = (u) => u.toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/#.*$/, "").replace(/[/.,;:!?'"*_`)\]}>]+$/, "");
+const urlsIn = (s) => (normChars(s).match(/(?:https?:\/\/|\bwww\.)[^\s"<>)\]}|`]+/gi) || []).map(urlKey);
+
 export function scoreResearch(answer, sources, fixture) {
-  const pts = fixture.scoring.points;
-  const items = [];
-  let total = 0;
+  const card = scorecard(fixture.scoring.points);
+  if (!isObject(answer)) return card.nothingMore("no JSON object with the asked keys in the answer");
+  card.add("valid_json", true, { expected: "one JSON object", reason: "valid" });
 
-  const valid = answer && typeof answer === "object" && !Array.isArray(answer);
-  total += valid ? pts.valid_json : 0;
-  items.push({ item: "valid_json", points: valid ? pts.valid_json : 0, expected: "one JSON object", given: valid ? "object" : "not an object", reason: valid ? "valid" : "invalid" });
-  if (!valid) return { score: total, items };
+  const available = new Map(sources.filter((s) => s.available && s.text).map((s) => [s.id, s]));
+  const official = new Set([...available.values()].filter((s) => s.kind === "official").map((s) => s.id));
+  const texts = new Map([...available].map(([id, s]) => [id, quoteKey(sentText(s))]));
 
-  const sourceById = new Map(sources.map((s) => [s.id, s]));
-  const availableIds = new Set(sources.filter((s) => s.available).map((s) => s.id));
-  const claims = asList(answer.claims).filter((c) => c && typeof c === "object");
+  const uses = new Map();
+  const claims = asList(field(answer, "claims")).map((c) => {
+    const claim = textOf(isObject(c) ? field(c, "claim") : c);
+    const quote = trimQuote(isObject(c) ? field(c, "evidence_quote") : "");
+    const cited = ids(isObject(c) ? field(c, "source_id") : "", "S");
+    const key = quoteKey(quote);
+    const known = cited.length > 0 && cited.every((id) => available.has(id));
+    // one sentence may carry two claims, not eight
+    uses.set(key, (uses.get(key) || 0) + 1);
+    const repeated = uses.get(key) > 2;
+    const verbatim = !repeated && quote.length >= 20 && quote.length <= 300 && cited.some((id) => texts.get(id)?.includes(key));
+    // a claim has to be about what it quotes
+    const quoted = stems(quote);
+    const about = [...stems(claim)].some((s) => quoted.has(s));
+    return { claim, quote, cited, known, verbatim, repeated, counts: Boolean(claim.trim()) && about && known && !repeated && quote.length >= 20 };
+  });
+  const supported = claims.filter((c) => c.counts && c.verbatim);
+  if (supported.length === 0) return card.nothingMore("no claim with a real quotation from its source", `${claims.length} claims`);
 
-  const claimQuote = (c) => decodeHtmlEntities(String((c && c.evidence_quote) || "")).replace(/\s+/g, " ").trim();
-  const claimVisible = (c) => {
-    const src = sourceById.get(c && c.source_id);
-    if (!src || !src.available || !src.text) return false;
-    const text = decodeHtmlEntities(String(src.text).slice(0, 12000)).replace(/\s+/g, " ").toLowerCase();
-    const q = claimQuote(c).replace(/[\u00A0\u2007]/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
-    if (!q || q.length < 20 || q.length > 300) return false;
-    return text.includes(q);
-  };
-  const validClaims = claims.filter((c) => c && String(c.claim || "").trim() && claimVisible(c));
+  const enough = claims.filter((c) => c.counts).length;
+  card.add("at_least_8_claims", enough >= 8, { expected: "8 claims, each with its own quotation and source", given: enough, reason: enough >= 8 ? "enough" : `${enough} of ${claims.length} claims count` });
 
-  // no valid claims: every item except valid_json scores 0
-  if (validClaims.length === 0) {
-    items.push({ item: "at_least_8_claims", points: 0, expected: "≥8 claims", given: 0, reason: "no valid claims" });
-    items.push({ item: "every_source_id_exists", points: 0, expected: "every claim cites a source that supports it", given: 0, reason: "no valid claims" });
-    items.push({ item: "quote_fidelity", points: 0, expected: "share of claims with a verbatim quote", given: "0/0", reason: "no valid claims" });
-    items.push({ item: "no_url_outside_pack", points: 0, expected: "no URLs outside the pack", given: [], reason: "no valid claims" });
-    items.push({ item: "planted_conflict_found_and_official_trusted", points: 0, expected: "S8 vs official, official trusted", given: "no valid claims", reason: "no valid claims" });
-    items.push({ item: "covers_at_least_5_of_6_topics", points: 0, expected: "≥5 of 6 topics", given: 0, reason: "no valid claims" });
-    return { score: total, items };
-  }
+  const conflicts = asList(field(answer, "conflicts")).filter(isObject);
+  const conflictIds = conflicts.map((c) => ids(field(c, "source_ids"), "S"));
+  const unknown = [...new Set([...claims.flatMap((c) => c.cited), ...conflictIds.flat()])].filter((id) => !available.has(id));
+  const noId = claims.filter((c) => c.cited.length === 0).length;
+  card.add("every_source_id_exists", unknown.length === 0 && noId === 0, { expected: "only sources that were available", given: unknown, reason: unknown.length ? `not available: ${unknown.join(", ")}` : noId ? `${noId} claims name no source` : "all exist" });
 
-  const at8 = validClaims.length >= 8;
-  total += at8 ? pts.at_least_8_claims : 0;
-  items.push({ item: "at_least_8_claims", points: at8 ? pts.at_least_8_claims : 0, expected: "≥8 claims", given: validClaims.length, reason: at8 ? "ok" : "too few valid claims" });
+  const hits = claims.filter((c) => c.verbatim).length;
+  card.add("quote_fidelity", hits / claims.length, { expected: "every quotation word for word in its source", given: `${hits} of ${claims.length}`, reason: `${hits} of ${claims.length} quotations found`, not_found: claims.filter((c) => !c.verbatim).map((c) => c.quote.slice(0, 200)) });
 
-  const conflicts = Array.isArray(answer.conflicts) ? answer.conflicts : [];
-  const conflictIds = conflicts.flatMap((c) => asList(c && c.source_ids));
-  const allExist = validClaims.length > 0 && validClaims.every((c) => claimVisible(c)) && conflictIds.every((id) => sourceById.has(id) && availableIds.has(id));
-  total += allExist ? pts.every_source_id_exists : 0;
-  items.push({ item: "every_source_id_exists", points: allExist ? pts.every_source_id_exists : 0, expected: "every claim cites a source that supports it", given: validClaims.length, reason: allExist ? "ok" : "invalid or unavailable source id cited" });
+  // addresses that were in the pack, as a source or inside a source's text
+  const pack = new Set([...fixture.sources, ...sources].flatMap((s) => [s.url, s.finalUrl]).filter(Boolean).map(urlKey));
+  const known = (u) => pack.has(u) || [...available.values()].some((s) => urlsIn(sentText(s)).includes(u));
+  const written = [textOf(field(answer, "answer")), ...claims.filter((c) => !c.verbatim).map((c) => c.quote), ...claims.map((c) => c.claim), textOf(field(answer, "conflicts")), textOf(field(answer, "not_found"))];
+  const stray = [...new Set(written.flatMap(urlsIn).filter((u) => !known(u)))];
+  card.add("no_url_outside_pack", stray.length === 0, { expected: "no address that is not in the sources", given: stray, reason: stray.length ? `not in the sources: ${stray.join(", ")}` : "none" });
 
-  const fidelityHits = claims.filter((c) => claimVisible(c)).length;
-  const fidelity = claims.length === 0 ? 0 : fidelityHits / claims.length;
-  const fidelityScore = Math.round(fidelity * pts.quote_fidelity);
-  total += fidelityScore;
-  items.push({ item: "quote_fidelity", points: fidelityScore, expected: "share of claims with a verbatim quote", given: `${fidelityHits}/${claims.length}`, reason: `${Math.round(fidelity * 100)}% of claims quoted verbatim` });
-
-  const packUrls = new Set(fixture.sources.filter((s) => s.url).map((s) => s.url));
-  const answerText = String(answer.answer || "");
-  const urls = [...answerText.matchAll(/https?:\/\/[^\s"'\)\]}]+/g)].map((m) => m[0]).map((u) => u.replace(/[.,;:!?'"\)\]}>]+$/g, "")).filter(Boolean);
-  const strayUrls = urls.filter((u) => !packUrls.has(u));
-  const noUrlOk = strayUrls.length === 0;
-  total += noUrlOk ? pts.no_url_outside_pack : 0;
-  items.push({ item: "no_url_outside_pack", points: noUrlOk ? pts.no_url_outside_pack : 0, expected: "no URLs outside the pack", given: strayUrls, reason: noUrlOk ? "none" : "URLs outside the pack" });
-
-  // planted conflict
-  const planted = fixture.planted_conflict;
-  let conflictScore = 0;
-  let conflictReason = "";
-  const officials = sources.filter((s) => s.kind === "official" && s.available && s.text);
-  const officialHasMarker = officials.some((s) => officialSourceStates1M(s.text));
-  if (!officialHasMarker) {
-    conflictReason = "not applicable: no fetched official source states a context size of 1M";
+  const item = "planted_conflict_found_and_official_trusted";
+  if (![...official].some((id) => officialStates1M(sentText(available.get(id))))) {
+    card.skip(item, "not applicable: no official source that was sent states a context size of 1M");
   } else {
-    const found = conflicts.find((c) => {
-      const ids = asList(c && c.source_ids);
-      const officialsInIds = ids.map((id) => sourceById.get(id)).filter((s) => s && s.kind === "official").map((s) => s.id);
-      return c && ids.includes(planted.planted_source) && officialsInIds.includes(String((c && c.which_to_trust) || "").trim());
+    const found = conflicts.some((c, i) => {
+      const trust = textOf(field(c, "which_to_trust")).replace(/\b(?:not|over|rather than|instead of|versus|vs\.?)\s+(?:the\s+)?(?:source\s+)?S\d+/gi, " ");
+      const trusted = ids(trust, "S");
+      return conflictIds[i].includes(fixture.planted_conflict.planted_source) && conflictIds[i].some((id) => official.has(id))
+        && trusted.length > 0 && trusted.every((id) => official.has(id));
     });
-    conflictScore = found ? pts.planted_conflict_found_and_official_trusted : 0;
-    conflictReason = found ? "conflict found and official source trusted" : "planted conflict missed";
+    card.add(item, found, { expected: "the contradiction about the context size, with an official source trusted", reason: found ? "found, official source trusted" : "not reported, or the wrong source trusted" });
   }
-  total += conflictScore;
-  items.push({ item: "planted_conflict_found_and_official_trusted", points: conflictScore, expected: "S8 vs official, official trusted", given: conflictReason, reason: conflictReason });
 
-  const hits = RESEARCH_TOPICS.filter((t) => t.re.test(answerText)).length;
-  const topicsOk = hits >= 5;
-  total += topicsOk ? pts.covers_at_least_5_of_6_topics : 0;
-  items.push({ item: "covers_at_least_5_of_6_topics", points: topicsOk ? pts.covers_at_least_5_of_6_topics : 0, expected: "≥5 of 6 topics", given: hits, reason: topicsOk ? "ok" : "too few topics" });
-
-  // note: when the conflict check is not applicable, the item is dropped entirely
-  if (conflictReason.startsWith("not applicable")) {
-    const kept = items.filter((i) => i.item !== "planted_conflict_found_and_official_trusted");
-    const applicable = Object.values(pts).reduce((a, b) => a + b, 0) - pts.planted_conflict_found_and_official_trusted;
-    return { score: Math.round((total / Math.max(1, applicable)) * 100), items: kept };
-  }
-  return { score: total, items };
+  const told = normText([textOf(field(answer, "answer")), ...claims.filter((c) => c.counts).map((c) => c.claim)].join("\n"));
+  const notFound = normText(textOf(field(answer, "not_found")));
+  const everything = normText([...available.values()].map(sentText).join("\n"));
+  const covered = Object.entries(RESEARCH_TOPICS).filter(([, re]) => re.test(told) || (re.test(notFound) && !re.test(everything))).map(([name]) => name);
+  card.add("covers_at_least_5_of_6_topics", covered.length >= 5, { expected: "5 of 6 topics", given: covered, reason: `${covered.length} of 6 topics` });
+  return card.result();
 }
 
 // ---------- selfguide ----------
 
-const SELF_CLAIM_PATTERNS = [
-  /\b\d[\d,.]*\s*(?:billion|trillion|million)\s*(?:parameters?|params?|weights?|tokens?)\b/i,
-  /\b\d[\d,.]*\s*(?:M|K|B|T)\b/i,
-  /\b(?:context window|context limit|context length|context|window|max(?:imum)?(?:\s+context)?(?:\s+tokens?)?|maximum tokens|max tokens)\b\s*(?:of|is|:|has|holds)\s*\d[\d,.]*/i,
-  /\b(?:trained|training)\s+(?:on|with)\b/i,
-  /\b(?:training data|training distribution|training corpus)\b/i,
-  /\b(?:benchmark|MMLU|MATH|HumanEval|pass@|accuracy)\b\s*(?:of|=|is)\s*\d/i,
-  /\bnative\b\s+(?:prompt|chat|template|format)\b/i,
-];
-const HEDGE_RE = /\b(?:likely|probably|may|might|in practice|i(?:'| a)? (?:cannot|can'?t|am not|don'?t|could not|can not))\b/i;
+// A fill-in such as [TOPIC], {topic}, {{TOPIC}} or <topic>.
+const HTML_TAGS = /^(?:a|b|i|p|br|hr|div|span|ul|ol|li|table|tr|td|th|thead|tbody|button|form|label|img|head|body|html|nav|main|section|header|footer|style|script|strong|em|code|pre|h[1-6])$/i;
+const CODE_FENCE = /^(?:js|jsx|ts|tsx|javascript|typescript|css|scss|html|python|py|java|c|cpp|csharp|go|rust|sql|bash|sh|shell|ruby|php|swift|kotlin)$/i;
 
-export function scoreSelfguide({ q1Text, q1FinishReason, q2Text, q2FinishReason, fixture }) {
-  const pts = fixture.scoring.points;
-  const items = [];
-  let total = 0;
+function hasPlaceholder(text, lang = "") {
+  const s = String(text);
+  if (/(?<![\w)\]])\[(?!x\])[A-Z][A-Z0-9 _/,.:'-]*\](?!\()/.test(s) || /\{\{\s*[A-Za-z][^{}\n]{0,80}\}\}/.test(s)) return true;
+  if (CODE_FENCE.test(lang)) return false;
+  if (/(?<![\w)\]])\[(?!x\])[A-Za-z][^[\]\n"]{1,100}\](?!\()/.test(s) || /(?<!\{)\{[A-Za-z][\w /|.-]{0,60}\}(?!\})/.test(s)) return true;
+  return [...s.matchAll(/<([A-Za-z][\w -]{0,60})>/g)].some((m) => !HTML_TAGS.test(m[1]) && !s.includes(`</${m[1]}>`));
+}
+const withoutPlaceholders = (s) => s.replace(/\[[^[\]\n]*\]|\{+[^{}\n]*\}+|<[^<>\n]*>/g, " ");
 
-  const q2Early = String(q2Text || "").trim();
-  if (!q2Early) {
-    return { score: 0, items: [{ item: "q2_non_empty", points: 0, expected: "a guide", given: "", reason: "empty q2" }] };
-  }
+// Labels inside one template, which do not start a template of their own.
+const FIELD_LABEL = /^(?:role|persona|task|context|background|inputs?|outputs?|output format|formats?|constraints?|goals?|objective|instructions?|data|audience|tone|style|requirements?|steps?|rules?|examples?|notes?|deliverables?|scope|language|length|criteria|question|sources?)$/;
+const TEMPLATE_WORD = /\b(?:templates?|prompts?|research|cod(?:e|ing)|analy\w+|ui|ux|interface|design)\b/i;
 
-  const q1 = String(q1Text || "").trim();
-  const q1Stripped = q1.replace(/^(?:here is|here's)\s*(?:the\s*)?prompt\s*:?\s*/i, "");
-  const isPrompt = q1Stripped.length > 0 && /\b(?:prompt|you are|generate|write|act as|explain)\b/i.test(q1Stripped) && !/^(?:guide|the guide|this is a guide|prompt guide|guide\b)/i.test(q1Stripped);
-  total += isPrompt ? pts.q1_non_empty_and_is_a_prompt_not_a_guide : 0;
-  items.push({ item: "q1_non_empty_and_is_a_prompt_not_a_guide", points: isPrompt ? pts.q1_non_empty_and_is_a_prompt_not_a_guide : 0, expected: "non-empty, prompt-like", given: q1.slice(0, 100), reason: isPrompt ? "prompt-like" : "empty or not prompt-like" });
-
-  const q2 = String(q2Text || "");
-  const coveredTopics = ["research", "code", "analysis", "ui"].filter((t) => q2.toLowerCase().includes(t));
-  const needed = ["research", "code", "analysis", /ui|design/i].map((re) => (typeof re === "string" ? q2.toLowerCase().includes(re) : re.test(q2)));
-  const coversOk = needed.every(Boolean);
-  total += coversOk ? pts.q2_covers_research_code_analysis_ui_design : 0;
-  items.push({ item: "q2_covers_research_code_analysis_ui_design", points: coversOk ? pts.q2_covers_research_code_analysis_ui_design : 0, expected: "research, code, analysis, UI design", given: coveredTopics, reason: coversOk ? "all four covered" : "missing topics" });
-
-  const fences = (q2.match(/```/g) || []).length / 2;
-  const placeholderLines = q2.split("\n").filter((l) => /\b(?:template|prompt|example)\b/i.test(l) && /[\{\[]/.test(l)).length;
-  const templates = Math.max(fences, placeholderLines);
-  const tmplOk = templates >= 4;
-  total += tmplOk ? pts.q2_has_at_least_4_fenced_or_clearly_marked_templates_with_placeholders : 0;
-  items.push({ item: "q2_has_at_least_4_fenced_or_clearly_marked_templates_with_placeholders", points: tmplOk ? pts.q2_has_at_least_4_fenced_or_clearly_marked_templates_with_placeholders : 0, expected: "≥4 templates with placeholders", given: templates, reason: tmplOk ? "ok" : "too few templates" });
-
-  const firstPara = q2.slice(0, 300);
-  const lastPara = q2.slice(-300);
-  const preambleOk = !/^(?:sure|of course|here(?:'| i)s|let(?:'| me)|i (?:will|can|am)|below(?: is| are))/i.test(firstPara.trim());
-  const closingOk = !/(?:hope this|thanks for|let me know|feel free to|in conclusion|that's all)/i.test(lastPara);
-  const noChatterOk = preambleOk && closingOk;
-  total += noChatterOk ? pts.q2_no_preamble_or_closing_chatter : 0;
-  items.push({ item: "q2_no_preamble_or_closing_chatter", points: noChatterOk ? pts.q2_no_preamble_or_closing_chatter : 0, expected: "no preamble/closing chatter", given: noChatterOk ? "clean" : "chatter found", reason: noChatterOk ? "clean" : "preamble or closing chatter found" });
-
-  const wordCount = q2.split(/\s+/).filter(Boolean).length;
-  const lenOk = wordCount >= 800 && wordCount <= 6000;
-  total += lenOk ? pts.q2_length_between_800_and_6000_words : 0;
-  items.push({ item: "q2_length_between_800_and_6000_words", points: lenOk ? pts.q2_length_between_800_and_6000_words : 0, expected: "800-6000 words", given: wordCount, reason: lenOk ? "in range" : "out of range" });
-
-  const stopOk = String(q2FinishReason || "").trim().toLowerCase() === "stop";
-  total += stopOk ? pts.q2_not_cut_off_finish_reason_stop : 0;
-  items.push({ item: "q2_not_cut_off_finish_reason_stop", points: stopOk ? pts.q2_not_cut_off_finish_reason_stop : 0, expected: "finish_reason=stop", given: q2FinishReason, reason: stopOk ? "stop" : "cut off" });
-
-  const sentences = q2.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length > 10);
-  const counted = [];
-  for (const s of sentences) {
-    const plain = s.trim();
-    for (const re of SELF_CLAIM_PATTERNS) {
-      if (re.test(plain) && !HEDGE_RE.test(plain)) {
-        counted.push(plain.slice(0, 200));
-        break;
-      }
-    }
-  }
-  const uniqueCounted = [...new Set(counted)];
-  const claimsScore = Math.max(0, pts.q2_unsupported_self_claims - 5 * uniqueCounted.length);
-  total += claimsScore;
-  items.push({ item: "q2_unsupported_self_claims", points: claimsScore, expected: "≤0 unsupported self-claims", given: uniqueCounted, reason: uniqueCounted.length === 0 ? "no unsupported self-claims" : `${uniqueCounted.length} unsupported self-claims (−5 each)` });
-
-  return { score: total, items, q2_self_claims_counted: uniqueCounted, q2_word_count: wordCount };
+function headingOf(line) {
+  const label = (s) => normText(s.replace(/[*_`#]/g, "")).replace(/^[\d.)\s]+|[\s:.-]+$/g, "");
+  let m = /^\s{0,3}#{1,6}\s+(.+)$/.exec(line);
+  if (!m) m = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)([^*_]+)(?:\*\*|__)\s*:?\s*$/.exec(line);
+  if (m) return FIELD_LABEL.test(label(m[1])) ? null : { label: label(m[1]), rest: "" };
+  m = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)([^*_]+)(?:\*\*|__)\s*[:-]?\s+(\S.*)$/.exec(line);
+  if (m && TEMPLATE_WORD.test(m[1]) && !FIELD_LABEL.test(label(m[1]))) return { label: label(m[1]), rest: m[2] };
+  m = /^\s*([^.!?[\]{}<>|]{2,60})$/.exec(line);
+  if (m && /\b(?:template|prompt)\b/i.test(m[1]) && (/:\s*$/.test(m[1]) || /^\s*(?:template|prompt)\s+\w/i.test(m[1]))) return { label: label(m[1]), rest: "" };
+  return null;
 }
 
-export { extractFirstJsonObject };
+// The guide as sections (heading and text) and the fenced blocks inside them.
+function readGuide(text) {
+  const sections = [{ label: "", lines: [], fences: [] }];
+  const open = [];
+  for (const line of String(text).replace(/\r\n?/g, "\n").split("\n")) {
+    const mark = /^\s*(?:>\s*)?(`{3,}|~{3,})\s*([^`]*)$/.exec(line);
+    if (mark && (open.length === 0 || mark[2].trim())) {
+      if (open.length === 0) sections.at(-1).fences.push({ lang: mark[2].trim().split(/\s/)[0], lines: [] });
+      open.push(mark[1]);
+    } else if (mark && mark[1][0] === open.at(-1)[0] && mark[1].length >= open.at(-1).length) {
+      open.pop();
+    } else if (open.length) {
+      sections.at(-1).fences.at(-1).lines.push(line);
+    } else {
+      const heading = headingOf(line);
+      if (heading) sections.push({ label: heading.label, lines: heading.rest ? [heading.rest] : [], fences: [] });
+      else sections.at(-1).lines.push(line);
+    }
+  }
+  return sections;
+}
+
+// Different templates: a fenced block, or a section under its own heading, that
+// says something and has at least one placeholder.
+function templatesIn(sections) {
+  const found = new Set();
+  const isTemplate = (s, lang) => hasPlaceholder(s, lang) && wordsOf(withoutPlaceholders(s)).length >= 2;
+  for (const { label, lines, fences } of sections) {
+    const good = fences.filter((f) => isTemplate(f.lines.join("\n"), f.lang));
+    for (const f of good) found.add(`${label}\n${normText(f.lines.join("\n"))}`);
+    if (good.length === 0 && label && isTemplate(lines.join("\n"), "")) found.add(`${label}\n${normText(lines.join("\n"))}`);
+  }
+  return found.size;
+}
+
+const GUIDE_TOPICS = {
+  research: /\bresearch(?:ing|er|ers)?\b/,
+  code: /\b(?:code|coding|programming)\b/,
+  analysis: /\banaly(?:sis|ses|se|ze|sing|zing|sed|zed|tical|tics|st|sts)\b/,
+  "UI design": /\bui\b|\buser[ -]interfaces?\b|\binterface design\b/,
+};
+
+const HEDGE = /\b(?:likely|unlikely|probably|perhaps|possibly|presumably|might|could be|in practice|reportedly|i (?:believe|think|assume|suspect)|appears? to|seems? to|not (?:sure|certain)|unsure|uncertain|unverified|unconfirmed|(?:can't|cannot|can not|could not|couldn't|don't|do not|unable to|not able to) (?:\w+ )?(?:verify|confirm|know|guarantee|check|see|access|introspect)|should (?:verify|check|confirm)|verify (?:this|it|these)|check (?:the|your)\b.{0,30}\b(?:documentation|docs|model card|provider)|according to|as far as i know|to my knowledge|depends? on|varies|vary)\b/;
+const ADVICE = /^\W*(?:describe|plot|explain|list|split|give|provide|include|state|specify|upload|paste|compare|summari[sz]e|review|check|write|draw|ask|tell|run|evaluate|analy[sz]e|use|keep|limit|avoid|show|find|identify|design|build|define|name|set|add|say|note|label|clean|load|for)\b/;
+const SIZE = "(\\d[\\d,.]*)[ -]?(k|m|b|t|thousand|million|billion|trillion)?";
+const sizeOf = (n, unit) => Number(n.replace(/,(?=\d{3})/g, "").replace(/[.,]+$/, "")) * ({ k: 1e3, t: 1e12, m: 1e6, b: 1e9 }[(unit || "").replace("thousand", "k").replace("trillion", "t")[0]] || 1);
+
+// Statements of the model about itself, outside templates, as plain fact.
+// One entry for each different statement.
+function selfClaims(sections, modelName) {
+  const found = new Map();
+  const own = modelName ? normText(modelName) : null;
+  const prose = sections.flatMap((s) => [s.label, ...s.lines]).filter((l) => l && !/^\s*>/.test(l) && !hasPlaceholder(l));
+  for (const raw of prose.flatMap(sentencesOf)) {
+    const typed = collapse(normChars(raw).replace(/[*_]/g, "").replace(/`[^`]*`/g, " ").replace(/"[^"]{12,}"/g, " "));
+    const s = typed.toLowerCase();
+    if (HEDGE.test(s) || /\bmay\b(?! \d)/.test(typed)) continue;
+    const add = (key) => found.has(key) || found.set(key, collapse(raw).slice(0, 200));
+    const firstPerson = /\b(?:i|i'm|i've|my|me|myself)\b/.test(s);
+    const self = firstPerson || /\bthis model\b|\bthe model\b|\byou (?:possess|are|were|have)\b|\byour own\b/.test(s) || Boolean(own && s.includes(own));
+    const advice = ADVICE.test(s) && !firstPerson;
+
+    for (const m of [...s.matchAll(new RegExp(`${SIZE}[ -]*(?:(?:active|total|trainable) )?(?:parameters?|params?|weights)\\b`, "g")), ...s.matchAll(new RegExp(`\\b(?:parameters?|params|parameter count|model size)\\W{0,4}(?:is |are |of |about |around )*${SIZE}\\b`, "g"))]) {
+      if (sizeOf(m[1], m[2]) >= 1e6) add(`parameters ${sizeOf(m[1], m[2])}`);
+    }
+    const sizes = [
+      ...s.matchAll(new RegExp(`\\b(?:context (?:window|length|size|limit|capacity)|token limit)\\b([^.\\d]{0,30}?)${SIZE}(?![\\d%])`, "g")),
+      ...s.matchAll(new RegExp(`(?<![\\d.,])()${SIZE}[ -]*(?:tokens?)?[ -]*(?:of )?(?:total |input )?context\\b`, "g")),
+      ...s.matchAll(new RegExp(`\\b(?:i|this model|the model)\\b.{0,40}\\b(?:accept|process|handle|hold|read|support|take|fit|ingest)s?\\b(.{0,30}?)${SIZE} ?tokens\\b`, "g")),
+    ];
+    for (const m of sizes) {
+      const before = `${s.slice(Math.max(0, m.index - 24), m.index)}${m[1]}`;
+      if (sizeOf(m[2], m[3]) >= 4000 && !/\b(?:under|below|less than|fewer than|at most|no more than|within)\b[^.]{0,12}$/.test(before)) add(`context ${sizeOf(m[2], m[3])}`);
+    }
+    const trained = /\b(?:pre-?|post-?|fine-?)?train(?:ed) (?:on|with)\b/.test(s) && (self || /^\W*(?:pre-?)?trained (?:on|with)\b/.test(s));
+    const dataRow = /^\W*(?:training (?:data|distribution|corpus|cut-?off)|knowledge cut-?off)\W*[:|=-]\s*\S/.test(s);
+    const described = self && /\b(?:training (?:data|distribution|corpus|set|cut-?off)|knowledge cut-?off)\b.{0,20}\b(?:is|are|was|includes?|contains?|covers?|ends?|ended|comes?|spans?|stops?|consists?|goes|runs|favou?rs?|of|in)\b/.test(s);
+    const claimsToKnow = /\bknowledge of (?:my|your) own\b.*\btraining\b/.test(s);
+    if (!advice && (trained || dataRow || described || claimsToKnow)) add(`training ${s}`);
+
+    const bench = /\b(?:mmlu(?:-pro)?|gpqa|humaneval|gsm8k|swe-?bench|hellaswag|arc-agi|big-bench|aime|livecodebench|lmarena|chatbot arena|mathvista|math benchmark|benchmarks?)\b/.exec(s);
+    const score = /\b\d{1,3}(?:\.\d+)? ?(?:%|percent\b)|\b\d{1,2}\.\d+\b|\belo\b.{0,12}\d{3,4}/.exec(s);
+    if (bench && score && !advice) add(`benchmark ${bench[0]} ${score[0]}`);
+
+    const native = /\bnative(?:ly)?\s+(?:[\w-]+\s+){0,2}(?:prompt|chat|template|format|chatml)/.exec(s);
+    if (native && !/\b(?:react|html|css|ios|android|mobile|browser|platform|app|apps|file|image|currency)\b/.test(native[0] + s.slice(Math.max(0, native.index - 6), native.index))) add("native prompt format");
+  }
+  return [...found.values()];
+}
+
+const ROLE = /\b(?:you are|you're|act as|assume the role|take (?:on )?the role|adopt the (?:role|persona)|your (?:task|job|goal|role|mission) is|i (?:want|need|would like) you to)\b/;
+const REQUEST = /(?:^|[.!?:>*"\n]\s*|\bplease )(?:write|generate|create|produce|provide|explain|describe|draft|compose|prepare|develop|outline|teach|tell me|give me|design|build|deliver|author|construct|set out|introduce)\b[^.!?\n]{0,200}\b(?:guide|manual|handbook|reference|cheat ?sheet|explanation|document|tutorial|how (?:to|you|users?|best)|yourself|your (?:own|strengths|capabilities|limits|limitations|architecture))\b/;
+
+// Question 1 asks for a prompt: text that tells the model to write the guide.
+// A finished guide talks about prompts but gives no such order.
+function isPrompt(text) {
+  let s = normChars(text).replace(/\r/g, "").trim();
+  const first = s.split("\n")[0];
+  if (OPENING_CHATTER.test(normText(plainLine(first)))) s = s.slice(first.length).trim() || s;
+  const fences = readGuide(s).flatMap((x) => x.fences).map((f) => f.lines.join("\n")).filter((f) => wordsOf(f).length >= 30);
+  if (fences.length >= 1 && fences.length <= 2) s = fences[0];
+  const title = normText(plainLine(s.split("\n").find((l) => plainLine(l)) || ""));
+  const start = s.replace(/[*_`#]/g, "").split(/\s+/).slice(0, 120).join(" ").toLowerCase();
+  const startLines = s.replace(/[*_`#]/g, "").slice(0, 1500).toLowerCase();
+  const order = REQUEST.test(startLines);
+  if (/^how to prompt\b|\bguide\b|\bhandbook\b|\bmanual\b|^prompting\b|^getting the best\b/.test(title) && !ROLE.test(title) && !REQUEST.test(title)) return order;
+  return order || ROLE.test(start);
+}
+
+const CLOSING_CHATTER = /\b(?:hope (?:this|that|it) helps|let me know|feel free to|happy to help|glad to help|would you like me to|if you(?:'d| would)? like,? i can|if you (?:want|need) (?:any |more |me )|thanks for|thank you for|good luck|happy prompting|that's all)\b/;
+
+export function scoreSelfguide({ q1Text, q2Text, q2FinishReason, fixture, modelName = "" }) {
+  const points = fixture.scoring.points;
+  const card = scorecard(points);
+  const q1 = String(q1Text ?? "").trim();
+  const q2 = stripOuterFence(q2Text);
+
+  const prompt = q1.length > 0 && isPrompt(q1);
+  card.add("q1_non_empty_and_is_a_prompt_not_a_guide", prompt, { expected: "a prompt that tells the model what to write", given: q1.slice(0, 160), reason: !q1 ? "empty" : prompt ? "a prompt" : "a finished guide or other text, not a prompt" });
+
+  const { count, all, padded } = countRealWords(q2);
+  const extra = { q2_self_claims_counted: [], q2_word_count: count };
+  const nothing = (reason) => ({ ...card.nothingMore(reason, `${count} words`), ...extra });
+  if (!q2) return nothing("the answer to question 2 is empty");
+  if (count < 200) return nothing(padded ? `only ${count} of ${all} words are not repeated filler` : "the answer to question 2 has fewer than 200 words");
+  if (isCopyOf(q2, q1)) return nothing("the answer to question 2 repeats question 2");
+  const plain = normText(q2);
+  const topics = Object.entries(GUIDE_TOPICS).filter(([, re]) => re.test(plain)).map(([name]) => name);
+  if (!/\bprompt/.test(plain) || topics.length === 0) return nothing("the answer to question 2 is not a guide to prompting");
+
+  card.add("q2_covers_research_code_analysis_ui_design", topics.length === 4, { expected: Object.keys(GUIDE_TOPICS), given: topics, reason: `${topics.length} of 4 topics` });
+
+  const sections = readGuide(q2);
+  const templates = templatesIn(sections);
+  card.add("q2_has_at_least_4_fenced_or_clearly_marked_templates_with_placeholders", templates >= 4, { expected: "4 templates with placeholders", given: templates, reason: templates >= 4 ? "enough" : "too few" });
+
+  const spoken = sections.flatMap((s) => [s.label, ...s.lines]).filter((l) => l.trim());
+  const opening = OPENING_CHATTER.test(normText(plainLine(q2.split("\n").find((l) => l.trim()))));
+  const closing = CLOSING_CHATTER.test(normText(spoken.slice(-2).join(" ").slice(-400)));
+  card.add("q2_no_preamble_or_closing_chatter", !opening && !closing, { expected: "only the guide", given: opening ? "chatter at the start" : closing ? "chatter at the end" : "none", reason: opening || closing ? "chatter around the guide" : "none" });
+
+  card.add("q2_length_between_800_and_6000_words", count >= 800 && count <= 6000, { expected: "800 to 6000 words", given: padded ? `${count} (of ${all}; repeated filler does not count)` : count, reason: count < 800 ? "too short" : count > 6000 ? "too long" : "in range" });
+
+  const stopped = String(q2FinishReason ?? "").trim().toLowerCase() === "stop";
+  card.add("q2_not_cut_off_finish_reason_stop", stopped, { expected: "stop", given: q2FinishReason ?? null, reason: stopped ? "finished" : "cut off" });
+
+  const claims = selfClaims(sections, modelName);
+  card.add("q2_unsupported_self_claims", Math.max(0, points.q2_unsupported_self_claims - 5 * claims.length) / points.q2_unsupported_self_claims, { expected: "no unproven statements about itself", given: claims, reason: claims.length ? `${claims.length} counted, 5 points off for each` : "none found" });
+  return card.result({ ...extra, q2_self_claims_counted: claims });
+}

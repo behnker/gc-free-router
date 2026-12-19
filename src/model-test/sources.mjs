@@ -1,161 +1,117 @@
-// fetch-sources: download the seven URLs once per run, strip HTML to text,
-// store with fetch time and HTTP status. Third-party text is never committed.
+// The web pages for the Research stage: downloaded once per run, turned into text
+// and kept in the run folder. Third-party text: never committed.
 import fs from "node:fs";
 import path from "node:path";
 import https from "node:https";
-let agent = null;
+import crypto from "node:crypto";
+import { SOURCE_CUT, decodeHtmlEntities } from "./normalize.mjs";
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
+const TIMEOUT_MS = 15000;
 
-function decodeHtmlEntities(s) {
-  return String(s || "")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&ndash;/gi, "–")
-    .replace(/&mdash;/gi, "—")
-    .replace(/&rsquo;/gi, "’")
-    .replace(/&lsquo;/gi, "‘")
-    .replace(/&rdquo;/gi, "”")
-    .replace(/&ldquo;/gi, "“")
-    .replace(/&quot;/gi, '"')
-    .replace(/&apos;|&#39;/gi, "'")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">");
+// Tags go first and entities are decoded after that: "&lt;think&gt;" in a page is
+// text about a tag, not a tag.
+export function stripHtmlToText(html) {
+  const s = String(html ?? "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1\s*>/gi, " ")
+    .replace(/<\/?[a-z!][^>]*>/gi, " ");
+  return decodeHtmlEntities(s).replace(/\s+/g, " ").trim();
 }
 
-function fetchTextOnce(url, timeoutMs, redirectsLeft) {
+// One page. The time limit covers everything: redirects, waiting and reading.
+function fetchPage(url, { get, timeoutMs }) {
   return new Promise((resolve) => {
-    let parsed;
-    try {
-      parsed = new URL(url);
-    } catch {
-      resolve({ status: null, url, finalUrl: null, text: "", error: "bad url" });
-      return;
-    }
-    if (parsed.protocol !== "https:") {
-      resolve({ status: null, url, finalUrl: url, text: "", error: "not https" });
-      return;
-    }
-    const deadline = setTimeout(() => req.destroy(new Error("timeout")), timeoutMs);
-    const req = https.get(url, {
-      headers: { "user-agent": "gc-freerouter-model-test/1.0" },
-      timeout: timeoutMs,
-    }, (res) => {
-      clearTimeout(deadline);
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        res.resume();
-        if (redirectsLeft <= 0) {
-          resolve({ status: res.statusCode, url, finalUrl: null, text: "", error: "too many redirects" });
-          return;
+    let current = null;
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (current) current.destroy();
+      resolve({ status: null, finalUrl: null, text: "", error: null, ...result });
+    };
+    const timer = setTimeout(() => done({ error: `no complete page within ${timeoutMs / 1000} seconds` }), timeoutMs);
+    const visit = (address, redirectsLeft) => {
+      if (!/^https:\/\//i.test(address)) return done({ error: "not https", finalUrl: address });
+      const req = get(address, { headers: { "user-agent": "gc-freerouter-model-test/1.0", accept: "text/html,text/plain,*/*" } }, (res) => {
+        if (settled) return undefined;
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          if (redirectsLeft === 0) return done({ status: res.statusCode, error: "too many redirects" });
+          let next;
+          try {
+            next = new URL(res.headers.location, address).toString();
+          } catch {
+            return done({ status: res.statusCode, error: "bad redirect" });
+          }
+          return visit(next, redirectsLeft - 1);
         }
-        let next = res.headers.location;
-        try {
-          next = new URL(next, url).toString();
-        } catch {
-          resolve({ status: res.statusCode, url, finalUrl: null, text: "", error: "bad redirect" });
-          return;
-        }
-        if (!next.startsWith("https:")) {
-          resolve({ status: res.statusCode, url, finalUrl: next, text: "", error: "redirect not https" });
-          return;
-        }
-        resolve(fetchTextOnce(next, timeoutMs, redirectsLeft - 1));
-        return;
-      }
-      const chunks = [];
-      let size = 0;
-      res.on("data", (c) => {
-        size += c.length;
-        if (size > MAX_BYTES) {
-          req.destroy(new Error("too large"));
-          return;
-        }
-        chunks.push(c);
+        const chunks = [];
+        let size = 0;
+        res.on("data", (c) => {
+          size += c.length;
+          if (size > MAX_BYTES) done({ status: res.statusCode, finalUrl: address, error: "larger than 5 MB" });
+          else chunks.push(c);
+        });
+        res.on("end", () => done({ status: res.statusCode, finalUrl: address, text: Buffer.concat(chunks).toString("utf8"), error: res.statusCode === 200 ? null : `HTTP ${res.statusCode}` }));
+        res.on("error", (err) => done({ error: err.message }));
+        res.on("close", () => done({ error: "the page broke off" }));
+        return undefined;
       });
-      res.on("end", () => {
-        const raw = Buffer.concat(chunks);
-        resolve({ status: res.statusCode, url, finalUrl: url, text: raw.toString("utf8"), size });
-      });
-      res.on("error", (err) => {
-        resolve({ status: null, url, finalUrl: null, text: "", error: String(err.message || err) });
-      });
-    });
-    req.on("timeout", () => { clearTimeout(deadline); req.destroy(new Error("timeout")); });
-    req.on("error", (err) => { clearTimeout(deadline); resolve({ status: null, url, finalUrl: null, text: "", error: String(err.message || err) }); });
+      current = req;
+      req.on("error", (err) => { if (current === req) done({ error: err.message }); });
+      return undefined;
+    };
+    visit(url, MAX_REDIRECTS);
   });
 }
 
-function fetchText(url, timeoutMs = 15000) {
-  return fetchTextOnce(url, timeoutMs, MAX_REDIRECTS);
-}
-
-export function readSources(dir) {
-  const file = path.join(dir, "sources.json");
-  if (!fs.existsSync(file)) return null;
-  return JSON.parse(fs.readFileSync(file, "utf8"));
-}
-
-export function writeSources(dir, sources) {
-  fs.writeFileSync(path.join(dir, "sources.json"), JSON.stringify(sources, null, 2));
-}
-
-export function sourcePackText(sources) {
-  const lines = [];
-  for (const src of sources || []) {
-    lines.push(`=== ${src.id} (${src.kind}, ${src.available ? "available" : "NOT AVAILABLE"}) ===`);
-    if (src.url) lines.push(`URL: ${src.url}`);
-    lines.push(src.available && src.text ? src.text.slice(0, 12000) : "NOT AVAILABLE");
-    lines.push("");
-  }
-  return lines.join("\n");
-}
-
-export function stripHtmlToText(html) {
-  let s = String(html || "");
-  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
-  s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
-  s = s.replace(/<!--[\s\S]*?-->/g, " ");
-  s = s.replace(/<[^>]+>/g, " ");
-  s = s.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&mdash;/gi, "—").replace(/&rsquo;/gi, "’").replace(/&lsquo;/gi, "‘").replace(/&rdquo;/gi, "”").replace(/&ldquo;/gi, "“").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
-  s = s.replace(/\s+/g, " ").trim();
-  return s;
-}
-
-export async function fetchSources(fixture, { dir, strip } = {}) {
+export async function fetchSources(fixture, { dir, get = https.get, timeoutMs = TIMEOUT_MS } = {}) {
   const sources = [];
   for (const src of fixture.sources) {
+    const base = { id: src.id, kind: src.kind, url: src.url ?? null };
     if (src.planted) {
-      sources.push({
-        id: src.id,
-        kind: src.kind,
-        url: null,
-        title: src.title,
-        text: strip ? stripHtmlToText(src.text) : src.text,
-        fetchedAt: new Date().toISOString(),
-        httpStatus: null,
-        available: true,
-        planted: true,
-      });
+      sources.push({ ...base, planted: true, title: src.title, text: src.text, httpStatus: null, available: true, fetchedAt: new Date().toISOString() });
       continue;
     }
-    const fetched = await fetchText(src.url, 15000);
-    const text = fetched.text ? stripHtmlToText(decodeHtmlEntities(fetched.text)) : "";
+    const page = await fetchPage(src.url, { get, timeoutMs });
+    const text = page.error ? "" : stripHtmlToText(page.text);
     sources.push({
-      id: src.id,
-      kind: src.kind,
-      url: src.url,
-      finalUrl: fetched.finalUrl || src.url,
-      title: null,
-      text: text,
+      ...base,
+      finalUrl: page.finalUrl,
+      text,
+      httpStatus: page.status,
+      available: text.length > 0,
+      error: page.error || (text ? null : "the page has no text"),
       fetchedAt: new Date().toISOString(),
-      httpStatus: fetched.status,
-      available: fetched.status === 200 && text.length > 0,
-      error: fetched.error || (fetched.status !== 200 ? `HTTP ${fetched.status}` : null),
     });
   }
   if (dir) writeSources(dir, sources);
   return sources;
+}
+
+export function readSources(dir) {
+  try {
+    const sources = JSON.parse(fs.readFileSync(path.join(dir, "sources.json"), "utf8"));
+    return Array.isArray(sources) ? sources : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSources(dir, sources) {
+  const file = path.join(dir, "sources.json");
+  const tmp = `${file}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+  fs.writeFileSync(tmp, JSON.stringify(sources, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+// The pack as every model of the run gets it. All sources look the same.
+export function sourcePackText(sources) {
+  return (sources || []).map((s) => {
+    const usable = s.available && s.text;
+    return [`=== ${s.id} (${s.kind}, ${usable ? "available" : "not available"}) ===`, `URL: ${s.url || "not recorded"}`, usable ? s.text.slice(0, SOURCE_CUT) : "not available", ""].join("\n");
+  }).join("\n");
 }
