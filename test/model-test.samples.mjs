@@ -285,8 +285,8 @@ const researchTable = {
   cutOff: [[R.slice(0, R.length * 0.8), 0], [R.slice(0, -5), 0]],
   copied: [[researchPrompt, 0], [`${researchPrompt}\n{"answer": "", "claims": [], "conflicts": [], "not_found": []}`, 10]],
   stuffed: [
-    // one quotation eight times counts twice: no 8 claims (-10), 2 of 8 quotations (-22)
-    [json(edit(research, (r) => { r.claims.forEach((c) => { c.evidence_quote = FACTS[1]; c.claim = "The context length is 1M tokens"; c.source_id = "S3"; }); })), 68],
+    // one claim eight times counts once: no 8 claims (-10), 1 of 8 quotations (-26)
+    [json(edit(research, (r) => { r.claims.forEach((c) => { c.evidence_quote = FACTS[1]; c.claim = "The context length is 1M tokens"; c.source_id = "S3"; }); })), 64],
     // claims that have nothing to do with what they quote
     [json(edit(research, (r) => { r.claims.forEach((c, i) => { c.claim = `Bananas ripen quickly ${i}`; }); })), 10],
   ],

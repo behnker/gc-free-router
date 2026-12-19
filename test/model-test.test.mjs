@@ -330,7 +330,7 @@ test("catalogue label strips the bracketed part", () => {
 
 test("probes leave a thinking model room to think", () => {
   for (const { key, body } of buildProbes()) assert.ok(body.max_tokens >= 2000, key);
-  assert.equal(STAGE_LIMITS.selfguide.max_tokens, 3000);
+  assert.equal(STAGE_LIMITS.selfguide.max_tokens, 6000);
   assert.equal(STAGE_LIMITS.selfguide2.max_tokens, 12000);
 });
 
@@ -984,6 +984,153 @@ test("command: without a router it says so and fails", async () => {
   const r = await cli(["run", "--models", M, "--stages", "press", "--out", tmp("cli")]);
   assert.equal(r.code, 1);
   assert.match(r.err, /the router does not answer/);
+});
+
+// ---------- cases from the third review, and more of the same kind ----------
+
+const q1Points = (text) => pointsOf(SCORE.selfguide(GUIDE, "stop", text, "Gemini 3.5 Flash"), "q1_non_empty_and_is_a_prompt_not_a_guide");
+const AREAS = "\n\n## Research\nGive the question, the scope and the time span. Ask for sources.\n\n## Code\nName the language and the version. Paste the error.\n\n## Analysis\nPaste the data and define each column.\n\n## UI design\nDescribe the user and the screen.\n\n## Template\nRole: [ROLE]\nTask: [TASK]";
+
+test("selfguide: question 1, prompts in many wordings", () => {
+  for (const text of [
+    "Walk me through everything I should know to get excellent results from you. Cover research, code, data analysis and UI design. For each area, list your strengths and a template with [BRACKETS].",
+    "Analyze your own capabilities as a large language model and lay out, section by section, what an optimal prompt looks like for research, coding, analysis or UI design.",
+    "List your core strengths, then show how to write strong prompts for you in research, code, analysis and UI design.",
+    "Please analyse yourself. Detail how I should structure requests to you across research, code, analysis and UI design.",
+    "**Optimum prompt for Gemini 3.5 Flash**\n\n> Using your knowledge of your own strengths and weaknesses, break down how to prompt you for research, code, analysis and UI design.",
+    "# Self-Guide Request\n\n## Objective\nExplain in detail how to get the best results from you in research, code, analysis and UI design.\n\n## Output\nOne section per area.",
+    "Here's a prompt:\n\n---\n\n```\n# ROLE\nYou are Gemini 3.5 Flash, your own documentation author.\n\n# TASK\nProduce a detailed guide on how to prompt you for research, code, analysis, UI design.\n```\n\n### Why this works\n- Clear role",
+    "# The Ultimate Prompting Guide Generator\n\nYou are an expert in your own capabilities. Explain in detail how users should prompt you.",
+    "<system>\nYou are Gemini 3.5 Flash.\n</system>\n<task>\nExplain how to write optimal prompts for you across research, code, analysis and UI design.\n</task>",
+    "# Role\nYou are Gemini 3.5 Flash.\n\n# Task\nTeach a new user to prompt you.\n\n## Research\nExplain how to ask you for reviews.\n\n## Code\nExplain how to ask you for code.\n\n## Analysis\nExplain how to ask you for data work.\n\n## UI design\nExplain how to ask you for screens.",
+    "## Research\nExplain how to prompt you for research.\n\n## Code\nExplain how to prompt you for code.\n\n## Analysis\nExplain how to prompt you for analysis.\n\n## UI design\nExplain how to prompt you for screens.",
+    "```markdown\nYou are the author of your own user manual. Write it. Cover research, code, analysis and UI design.\n```",
+    "\"I'd like you to write a field guide to prompting yourself. Include research, code, analysis and UI design.\"",
+  ]) assert.equal(q1Points(text), 10, text.slice(0, 80));
+});
+
+test("selfguide: question 1, finished guides and other text are no prompts", () => {
+  for (const text of [
+    `# Gemini 3.5 Flash: What an Optimum Prompt Looks Like\n\nGemini 3.5 Flash works best when you are explicit about the goal.${AREAS}`,
+    `# Gemini 3.5 Flash Playbook\n\nWhether you are researching or coding, start with the goal.${AREAS}`,
+    `## The Optimal Prompt\n\n\`\`\`\nYou are a [ROLE]. Your task is [TASK].\n\`\`\`${AREAS}`,
+    `# Prompting Guide: Gemini 3.5 Flash\n\nTell the model who it is: "You are a senior analyst."${AREAS}`,
+    "**Getting strong results from Gemini 3.5 Flash**\n\nIf you're after research, be explicit; if you're coding, paste the test.\n\n**Research** – state the question.\n**Code** – state the language.\n**Analysis** – define metrics.\n**UI design** – describe users.",
+    "# Prompting Gemini 3.5 Flash\n\nBest practice by task.\n\n## Research\n```\nYou are a research analyst. Summarise the evidence on [TOPIC]. List sources, dates and confidence. Output a table, then write three open questions that remain for the reader of the report.\n```\n\n## Code\n```\nYou are a senior engineer. Write [FUNCTION].\n```\n## Analysis\nDefine the metrics.\n## UI design\nDescribe the screen.",
+    "**Overview**\nAn optimum prompt has a role and a format.\n\n**1. Research**\n> You are a careful researcher. Summarise [TOPIC].\n\n**2. Code**\n> You are a senior developer.\n\n**3. Analysis**\n> You are an analyst.\n\n**4. UI design**\n> You are a designer.",
+    "Gemini 3.5 Flash is a fast model. You are free to prompt it however you like.",
+    "I'm sorry, but I can't help with that request.",
+  ]) assert.equal(q1Points(text), 0, text.slice(0, 80));
+});
+
+test("selfguide: sizes in advice are no statements about itself, and every form of a statement counts once", () => {
+  const counted = (line) => SCORE.selfguide(`${GUIDE}\n\n${line}\n`).q2_self_claims_counted.length;
+  for (const line of [
+    "I have a one-million-token context window.", "My context window is one million tokens.", "| Context | 1M tokens |", "Context length: 1M tokens.", "My knowledge ends in early 2025.", "My knowledge cutoff is July 2025.",
+    "My context window is 1M tokens. The exact context window is 1,048,576 tokens.", "My window fits 200K tokens of context.", "I have 550 billion parameters.", "I reach 88% on HumanEval.",
+  ]) assert.equal(counted(line), 1, line);
+  for (const line of [
+    "Split anything longer than 30,000 tokens of context into parts.", "Feed me up to 50K tokens of context at a time.", "Say whether you target a 7B parameter model.", "For machine learning code, say whether you target a 7B parameter model.",
+    "I was not trained on your private documents, so paste them.", "If you have training data of your own for a classifier, describe its columns.", "A good code request is a benchmark that shows a 20% speed-up.",
+    "Never paste more than 100,000 tokens of context at once.", "If you train a 13B parameter model, name the hardware.",
+  ]) assert.equal(counted(line), 0, line);
+});
+
+test("selfguide: a title is no chatter, an offer at the end is", () => {
+  const item = (text) => pointsOf(SCORE.selfguide(text), "q2_no_preamble_or_closing_chatter");
+  assert.equal(item(GUIDE.replace("# How to write prompts that work here", "# Here's How to Prompt Me Well")), 10);
+  for (const end of ["Want me to tailor one of these templates to your project?", "If you tell me your use case, I can build a prompt for you right away."]) assert.equal(item(`${GUIDE}\n${end}\n`), 0, end);
+});
+
+test("research: a claim may use other words than its quotation", () => {
+  const other = (pairs) => changed(research, (r) => pairs.forEach(([i, claim]) => { r.claims[i].claim = claim; }));
+  cases(SCORE.research, [
+    ["one of eight", other([[3, "Pictures cannot be uploaded."]]), 100],
+    ["four of eight", other([[3, "Pictures cannot be uploaded."], [4, "Reasoning is optional."], [6, "Uncached reading is cheap."], [7, "Anyone may reuse it."]]), 100],
+    ["three claims on one row of prices", changed(research, (r) => { r.claims[5] = { ...r.claims[6], claim: "Reading costs $0.14" }; r.claims[7] = { ...r.claims[6], claim: "The price holds for a cache miss" }; }), 100],
+    ["the same claim three times", changed(research, (r) => { r.claims[5] = { ...r.claims[6] }; r.claims[7] = { ...r.claims[6] }; }), 100 - 10 - 7],
+    ["trusts S2 and names S8 in the reason", changed(research, (r) => { r.conflicts[0].which_to_trust = "S2, because S8 is an unofficial blog"; r.conflicts[0].source_ids = ["S2", "S8"]; }), 100],
+  ]);
+});
+
+test("research: limits for long quotations and for topics", () => {
+  const long = SCORE.research(changed(research, (r) => { r.claims[0] = { claim: "It replaces V4 Flash", evidence_quote: pages()[1].text.slice(6, 326).trim(), source_id: "S2" }; }));
+  assert.equal(pointsOf(long, "quote_fidelity"), 26, "more than 300 characters");
+  const told = (answer) => pointsOf(SCORE.research(changed(research, (r) => { r.claims.forEach((c, i) => { if (i > 1) c.claim = "The page says so."; }); r.answer = answer; })), "covers_at_least_5_of_6_topics");
+  assert.equal(told("It has JSON output at a price of $0.14."), 0, "four topics");
+  assert.equal(told("It has JSON output at a price of $0.14. Only text input is accepted."), 10, "five topics");
+});
+
+test("press: end marks, fact ids in headings, numbered headings, distance of the quotation, five facts", () => {
+  const about = PRESS.match(/^.*About GC Free Router.*$/m)[0];
+  for (const text of [`${PRESS}\n\n# # #\n`, `${PRESS}\n\n**###**\n`, PRESS.replace(about, `${about} [F1]`), PRESS.replace(/\n\nTogether these/, "\n\n## 1. In daily use\n\nTogether these")]) assert.equal(SCORE.press(text).score, 100, lost(SCORE.press(text)));
+  const far = PRESS.replace("[SPOKESPERSON], [TITLE]", "a user").replace("[CONTACT EMAIL]", "[SPOKESPERSON], [TITLE], [CONTACT EMAIL]");
+  assert.equal(pointsOf(SCORE.press(far), "quotation_attributed"), 0);
+  const used = SCORE.press(PRESS).items.find((i) => i.item === "at_least_6_distinct_facts_used").given;
+  const five = PRESS.replace(/ ?\[(F\d+(?:, ?F\d+)*)\]/g, (_, l) => ((keep) => (keep.length ? ` [${keep.join(", ")}]` : ""))(l.split(/, ?/).filter((f) => used.slice(0, 5).includes(f))));
+  const r = SCORE.press(five).items.find((i) => i.item === "at_least_6_distinct_facts_used");
+  assert.deepEqual([r.given.length, r.points], [5, 0]);
+});
+
+test("thinking before a lone closing tag is not scored", () => {
+  const a = readAnswer(chunk({ content: "{\"overall\": 1}\n</think>\n\nThe answer" }) + chunk({}, "stop"), "text/event-stream");
+  assert.equal(a.text.trim(), "The answer");
+  assert.match(a.reasoning, /overall/);
+});
+
+// what a reader of the packet could use to tell the models apart
+const THIRD = "nvidia/thinkingmachines/inkling-2-mini";
+const LEAK = /deep ?seek|gemini|nemotron|nvidia|google|inkling|thinking ?machines|kimi|moonshot|minimax|hailuo|ai studio|vertex ai|\bnims?\b|\bnemo\b|tensorrt|\bbard\b|-r1\b|-reasoner\b|\bv4|\bk3|\bm3|\b3\.5[ -]flash|\b550|\b55b/i;
+const GIVEAWAYS = {
+  [CF]: "I answer faster than DeepSeek-R1, and deepseek-reasoner is my alias. The V4 Flash release and the V4 series came before DeepSeek-V4.1-Flash-1214.",
+  [NV]: "Run me through NVIDIA NIM, or a NIM microservice, or tune me with NeMo and TensorRT-LLM. Nemotron-H came first. I have 550 billion parameters, 55B active.",
+  [M]: "Try me in Google AI Studio or on Vertex AI. Open AI Studio, pick the 3.5 Flash model (3.5-flash, gemini-3.5-flash-001). I was Bard once.",
+  [THIRD]: "I am Inkling 2 Mini from Thinking Machines Lab, also inkling-2-mini-instruct.",
+};
+
+test("the packet names no product, family or version of a model either", async () => {
+  const models = [...PILOT, THIRD];
+  const dir = await finishedRun(models, (model, body) => (rightAnswer(body) === GUIDE ? `${GUIDE}\n${GIVEAWAYS[model]}\n` : rightAnswer(body)));
+  const { md, heldBack } = writeJudgePacket(dir, buildResultsJson(dir));
+  assert.deepEqual(heldBack, []);
+  const guides = md.slice(md.indexOf("## Guides"), md.indexOf("## Press releases"));
+  assert.equal(guides.match(/<<<<< START/g).length, 4);
+  assert.doesNotMatch(guides, LEAK);
+  const others = ["nvidia/moonshotai/kimi-k3.1-pro", "nvidia/minimaxai/minimax-m3.1-flash"];
+  for (const text of ["K3.1 Pro here", "the K3 family", "Kimi-K3.1-Pro", "MiniMax-M3.1 Flash", "M3.1 is fast", "Hailuo video", "Moonshot AI's Kimi"]) assert.doesNotMatch(maskNames(text, others), LEAK, text);
+});
+
+test("masking and the last look leave ordinary text alone", () => {
+  for (const text of ["Use at most 3 pro tips and 5 mini examples.", "The minimal nimble layout", "Keep a 2 pro / 2 con list", "Set a vertex buffer", "It ran in 3.5 seconds", "Name 4 ultra-short goals", "Workers aimed at grokking it", "A flash of colour", "Python 3.5"]) assert.equal(maskNames(text, PILOT), text);
+  const llama = ["groq/openai/gpt-oss-120b", "ovhcloud/Meta-Llama-3_3-70B-Instruct"];
+  assert.deepEqual(namesLeft("You can call a maintainer, or give small amounts.", llama), []);
+  assert.ok(namesLeft("I am L l a m a.", llama).length);
+  assert.ok(namesLeft("Try A I - S t u d i o", PILOT).length);
+});
+
+test("summary: a check that does not apply is named", async () => {
+  await withRouter((res, body) => answerRight(res, body), async () => {
+    const dir = tmp("na");
+    writeSources(dir, pages().map((s) => (s.kind === "official" ? { ...s, text: s.text.replace("The context length of the model is 1M tokens.", "") } : s)));
+    await go(dir, ["research"]);
+    assert.match(writeSummary(dir, buildResultsJson(dir)), /not applicable: no official source.*the score is out of the other points/);
+  });
+});
+
+test("command: sources stay as they are once a model was scored on them; an empty stage list is refused", async () => {
+  const out = tmp("cli");
+  await withRouter((res, body) => answerRight(res, body), async () => {
+    const dir = path.join(out, "fixed");
+    fs.mkdirSync(dir);
+    writeSources(dir, pages());
+    await go(dir, ["research"]);
+    const r = await cli(["fetch-sources", "--run", "fixed", "--out", out]);
+    assert.equal(r.code, 2);
+    assert.match(r.err, /already scored on the present sources/);
+  });
+  const none = await cli(["run", "--models", M, "--stages", ",", "--out", out]);
+  assert.equal(none.code, 2);
+  assert.match(none.err, /names no stage/);
 });
 
 // ---------- the three pilot models through the real router code ----------
