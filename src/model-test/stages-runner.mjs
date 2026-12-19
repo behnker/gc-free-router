@@ -60,8 +60,14 @@ const JUDGE_PROBE = {
 // Ends other than "stop" that are a result of the probe itself.
 const PROBE_ENDS = { long_output: ["length"], tool_call: ["tool_calls", "function_call"] };
 
+// The first probe is a plain question. When even that is refused, the model is not available, and the
+// refusals of the other probes say nothing about what it can do. Such a result is not kept.
+const refusedAll = (result) => result?.capability?.speed?.supported === false;
+const probesBefore = (result) => (refusedAll(result) ? {} : result?.capability || {});
+const isDone = (result) => result?.status === "ok" && !refusedAll(result);
+
 async function runProbes(ctx) {
-  const before = ctx.previous?.capability || {};
+  const before = probesBefore(ctx.previous);
   const capability = {};
   let stopped = null;
   for (const { key, body } of buildProbes()) {
@@ -78,6 +84,7 @@ async function runProbes(ctx) {
     try {
       const answer = await ctx.runner.request("probes", body, { allow: PROBE_ENDS[key] });
       if (!answer.httpError) capability[key] = { ...JUDGE_PROBE[key](answer), finishReason: answer.finish };
+      else if (key === "speed") throw new StageFailure(FAILED.unavailable, `model unavailable, a plain question was refused: ${answer.reason}`);
       else if ([400, 404, 415, 422].includes(answer.httpError)) capability[key] = { supported: false, evidence: answer.reason };
       else capability[key] = { supported: null, status: FAILED.notFinished, evidence: answer.reason };
     } catch (err) {
@@ -171,7 +178,7 @@ export async function runAllStages({ dir, model, maxRequests = 30, stages = STAG
     const file = stageResultPath(dir, model, stage);
     const previous = readJson(file);
     // only a finished stage is skipped; a failed one is tried again
-    if (previous && previous.status === "ok") continue;
+    if (isDone(previous)) continue;
     let result;
     let stop = null;
     try {
@@ -211,11 +218,11 @@ export function planRun({ dir, models, stages = STAGES, maxRequests = 30 }) {
     const skipped = [];
     for (const stage of stages) {
       const previous = readJson(stageResultPath(dir, model, stage));
-      if (previous?.status === "ok") {
+      if (isDone(previous)) {
         skipped.push(stage);
       } else if (stage === "probes") {
         for (const { key, body } of buildProbes()) {
-          if (typeof previous?.capability?.[key]?.supported !== "boolean") requests.push({ stage, in: tokensOf(JSON.stringify(body)), out: body.max_tokens });
+          if (typeof probesBefore(previous)[key]?.supported !== "boolean") requests.push({ stage, in: tokensOf(JSON.stringify(body)), out: body.max_tokens });
         }
       } else if (stage === "selfguide") {
         if (previous?.q1?.finish_reason !== "stop") requests.push({ stage, in: tokensOf(buildSelfguidePrompt(fixture("selfguide"), entry?.label)), out: STAGE_LIMITS.selfguide.max_tokens });

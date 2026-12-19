@@ -355,7 +355,12 @@ export class Runner {
       if (status !== 200) {
         this.used.seconds += seconds;
         let why = raw;
-        try { why = errorText(JSON.parse(raw).error); } catch { /* plain text */ }
+        try {
+          const j = JSON.parse(raw);
+          why = errorText(j.error ?? { code: j.title, message: j.detail ?? j.message });
+        } catch { /* plain text */ }
+        // NVIDIA's word for a model it has taken out of service for now. It says nothing about the question.
+        if (/\bDEGRADED\b/.test(raw)) fail(FAILED.unavailable, `model unavailable: HTTP ${status}: ${why}`);
         return { httpError: status, reason: `HTTP ${status}: ${String(why).slice(0, 300)}` };
       }
 

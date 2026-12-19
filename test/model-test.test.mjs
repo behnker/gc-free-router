@@ -14,7 +14,7 @@ import {
   catalogueLabelWithoutBrackets, extractJsonFromAnswer, STAGE_LIMITS, stripHtmlToText,
 } from "../src/model-test/stages.mjs";
 import { STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
-import { RouterNotReachable, isInsideRepo, isValidRunId, readAnswer } from "../src/model-test/runner.mjs";
+import { RouterNotReachable, isInsideRepo, isValidRunId, readAnswer, stageResultPath } from "../src/model-test/runner.mjs";
 import { fetchSources, sourcePackText, writeSources } from "../src/model-test/sources.mjs";
 import { buildResultsJson, maskNames, mergeJudgeScores, namesLeft, writeJudgePacket, writeSummary } from "../src/model-test/report.mjs";
 import { GUIDE, PRESS, Q1, TABLE, analyse, decide, fixtures, pages, research } from "./model-test.samples.mjs";
@@ -675,6 +675,51 @@ test("probes: HTTP 400 is 'not supported'; a cut-off or failed probe is neither 
     await go(dir, ["probes"]);
     assert.equal(seen.length, 6, "only the open probe is sent again");
     assert.equal(resultOf(dir, "probes").status, "ok");
+  });
+});
+
+const DEGRADED = JSON.stringify({ status: 400, title: "Bad Request", detail: "Function id 'x': DEGRADED function cannot be invoked" });
+
+test("a model its provider took out of service is unavailable, not 'not supported', and is asked again on resume", async () => {
+  const dir = tmp("degraded");
+  await withRouter((res) => { res.writeHead(400, served()); res.end(DEGRADED); }, async (seen) => {
+    await go(dir, ["probes", "analyse"]);
+    assert.equal(seen.length, 2, "one probe and one stage, no retries");
+  });
+  const { status, capability } = resultOf(dir, "probes");
+  assert.equal(status, "model unavailable");
+  assert.ok(Object.values(capability).every((c) => c.supported === null));
+  assert.match(capability.speed.evidence, /DEGRADED function cannot be invoked/);
+  assert.deepEqual([resultOf(dir, "analyse").status, resultOf(dir, "analyse").score], ["model unavailable", undefined]);
+  await withRouter((res, body) => answerRight(res, body), async () => {
+    await go(dir, ["probes", "analyse"]);
+    assert.ok(Object.values(resultOf(dir, "probes").capability).every((c) => c.supported === true));
+    assert.equal(resultOf(dir, "analyse").score, 100);
+  });
+});
+
+test("probes: when even a plain question is refused, nothing is said about what the model can do", async () => {
+  for (const code of [400, 404, 500]) {
+    await withRouter((res) => { res.writeHead(code, served()); res.end('{"error":{"message":"no"}}'); }, async (seen) => {
+      const dir = tmp("refused");
+      await go(dir, ["probes"]);
+      const r = resultOf(dir, "probes");
+      assert.deepEqual([r.status, seen.length], ["model unavailable", 1], String(code));
+      assert.ok(Object.values(r.capability).every((c) => c.supported === null));
+    });
+  }
+});
+
+test("a probe result saved by the first version, with everything refused, is not kept", async () => {
+  const dir = tmp("old-probes");
+  const no = { supported: false, evidence: "HTTP 400: no details" };
+  const file = stageResultPath(dir, M, "probes");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ stage: "probes", model: M, status: "ok", capability: { speed: no, json: no, long_output: no, tool_call: no, image_input: no } }));
+  assert.equal(planRun({ dir, models: [M], stages: ["probes"] })[0].planned_requests, 5);
+  await withRouter((res, body) => answerRight(res, body), async () => {
+    await go(dir, ["probes"]);
+    assert.ok(Object.values(resultOf(dir, "probes").capability).every((c) => c.supported === true));
   });
 });
 
