@@ -169,10 +169,8 @@ code.stamp-cmd, .stamp-cmd {
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(470px, 1fr)); gap: 14px; margin-bottom: 16px; }
 @media (max-width: 600px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
 
-.bar { height: 7px; background: var(--gc-border); border-radius: 999px; overflow: hidden; margin-top: 8px; }
-.bar-fill { height: 100%; background: linear-gradient(90deg, var(--gc-info), var(--gc-success)); width: 0%; transition: width 0.3s ease; }
-.bar-fill.low, .bar-fill.exhausted { background: linear-gradient(90deg, var(--gc-warning), var(--gc-warning), var(--gc-danger)); }
-.bar-fill.exhausted { background: var(--gc-danger); }
+/* Quota bars are GCDS .gc-progress; this only spaces them in their card. */
+.quota-bar { margin-top: 8px; }
 
 .version-pill { font-family: var(--gc-font-mono); font-size: 0.72rem; color: var(--gc-accent); border: 1px solid var(--gc-accent-border); background: var(--gc-accent-subtle); padding: 3px 10px; border-radius: 999px; letter-spacing: 0.08em; }
 
@@ -267,6 +265,9 @@ body.calm-view .operator-only { display: none !important; }
 .inline-stack { display: flex; flex-wrap: wrap; gap: 6px; }
 .inline-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .inline-row-gap { gap: 6px; align-items: center; flex-wrap: wrap; }
+.inline-row-6 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.live-tag { margin-right: 5px; }
+.muted { color: var(--gc-text-muted); }
 .tight-note { margin-top: 5px; }
 .margin-top-6 { margin-top: 6px; }
 .margin-top-8 { margin-top: 8px; }
@@ -306,3 +307,18 @@ body.calm-view .operator-only { display: none !important; }
 .strong { font-weight: 600; }
 .wide-min { min-width: 175px; }
 .mono-pre { font-family: var(--gc-font-mono); font-size: 0.76rem; white-space: pre-wrap; }
+
+/* Visible GCDS focus ring on the cockpit's own controls (gc- components ring themselves). */
+.tab-btn:focus-visible,
+.filter-pill:focus-visible,
+.seg-switch button:focus-visible,
+.jargon-chip:focus-visible,
+.jargon-term:focus-visible,
+.link-button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: var(--gc-focus-ring-width) solid var(--gc-focus-ring-color);
+  outline-offset: var(--gc-focus-ring-offset);
+}

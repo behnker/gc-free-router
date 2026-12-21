@@ -82,7 +82,7 @@ export function renderDashboardHtml() {
         <div>
           <div class="card-label">Today's Paid API Spend Guarantee</div>
           <div class="hero-val" id="paid-spend-val">$0.0000</div>
-          <div class="bar hero-bar-wrap"><div class="bar-fill" id="paid-bar"></div></div>
+          <progress class="gc-progress gc-progress--success quota-bar hero-bar-wrap" id="paid-bar" max="100" value="0" aria-label="Paid API spend used of today's cap">0%</progress>
           <div class="card-sub" id="paid-spend-sub">All paid API models blocked pre-flight (HTTP 403)</div>
         </div>
         <div class="hero-side">
@@ -105,7 +105,7 @@ export function renderDashboardHtml() {
         <div class="gc-glass card">
           <div class="card-label">Cloudflare Free <button type="button" class="jargon-term" data-jargon="Neurons">Neurons</button></div>
           <div class="card-val" id="cf-neurons">0 / 9,500</div>
-          <div class="bar"><div class="bar-fill" id="cf-bar"></div></div>
+          <progress class="gc-progress gc-progress--success quota-bar" id="cf-bar" max="100" value="0" aria-label="Cloudflare neurons used today">0%</progress>
           <div class="card-sub" id="cf-reset-sub">Resets at 00:00 UTC</div>
         </div>
         <div class="gc-glass card">

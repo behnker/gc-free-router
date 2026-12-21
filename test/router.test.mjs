@@ -1575,6 +1575,20 @@ test("25. Served page has no inline scripts or styles and no remote URLs", async
   assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), "no inline <script> blocks allowed");
   assert.ok(!/<style/i.test(html), "no inline <style> blocks allowed");
   assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(html), "no remote URLs in emitted page");
+  assert.ok(!/\sstyle=/i.test(html), "no inline style= attributes (blocked by style-src 'self')");
+  const fsMod = await import("node:fs");
+  const cockpitJs = fsMod.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
+  assert.ok(!/\sstyle=/i.test(cockpitJs), "markup built by cockpit.js has no inline style= attributes");
+  assert.ok(!/className\s*=\s*"badge\b|class="(badge|btn|bar|bar-fill|glass-panel)[\s"]/.test(cockpitJs), "cockpit.js uses GCDS gc- classes, not the old cockpit classes");
+  for (const file of ["cockpit.css", "cockpit.js"]) {
+    const text = fsMod.readFileSync(new URL(`../public/${file}`, import.meta.url), "utf8");
+    assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "").replace(/xmlns(:\w+)?="http:\/\/www\.w3\.org\/[^"]*"/g, "")), `no remote URLs in ${file}`);
+  }
+  const tokens = fsMod.readFileSync(new URL("../public/gcds/tokens.css", import.meta.url), "utf8");
+  const cockpitCssText = fsMod.readFileSync(new URL("../public/cockpit.css", import.meta.url), "utf8");
+  for (const [, name] of (cockpitCssText + cockpitJs + html).matchAll(/var\((--gc-[a-z0-9-]+)/g)) {
+    assert.ok(tokens.includes(name + ":"), `${name} is not a GCDS token`);
+  }
   const scriptSrc = [...html.matchAll(/<script[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
   assert.ok(scriptSrc.includes("/cockpit/theme-init.js"), "theme-init.js is referenced");
   assert.ok(scriptSrc.includes("/cockpit/cockpit.js"), "cockpit.js is referenced");
@@ -3469,7 +3483,7 @@ test("94. Zero requests remaining blocks a provider only until its reset time", 
 test("95. The dashboard shows an unmeasured model as not measured", async () => {
   const fs = await import("node:fs");
   const js = fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
-  const [, expr] = js.match(/badge info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
+  const [, expr] = js.match(/gc-tag--info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
   const show = new Function("f", "esc", `return ${expr}`);
   assert.equal(show({ suitabilityScore: null }, String), "not measured");
   assert.equal(show({ suitabilityScore: 81.5 }, String), "81.5/100");

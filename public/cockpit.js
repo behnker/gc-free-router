@@ -116,10 +116,10 @@ let latestData = null;
     function renderToleranceBadge(tol) {
       const t = String(tol || "moderate").toLowerCase();
       const map = {
-        critical: { key: "Critical τ=0", cls: "badge critical", html: "🔒 Critical τ=0" },
-        strict: { key: "Strict", cls: "badge info", html: "Strict τ&lt;0.02" },
-        lenient: { key: "Lenient", cls: "badge slate", html: "Lenient τ&lt;0.10" },
-        moderate: { key: "Moderate", cls: "badge slate", html: "Moderate τ&lt;0.05" },
+        critical: { key: "Critical τ=0", cls: "gc-badge gc-badge--accent", html: "🔒 Critical τ=0" },
+        strict: { key: "Strict", cls: "gc-tag gc-tag--info", html: "Strict τ&lt;0.02" },
+        lenient: { key: "Lenient", cls: "gc-tag", html: "Lenient τ&lt;0.10" },
+        moderate: { key: "Moderate", cls: "gc-tag", html: "Moderate τ&lt;0.05" },
       };
       const m = map[t] || map.moderate;
       return '<button type="button" class="' + m.cls + ' jargon-term" data-jargon="' + esc(m.key) + '">' + m.html + '</button>';
@@ -182,24 +182,24 @@ let latestData = null;
         const elapsedSec = ((nowMs - it.startedAtMs) / 1000).toFixed(1);
         const mod = it.providerId && it.modelId ? (it.providerId + "/" + it.modelId) : it.requestedModel;
         const trainBadge = it.trainsOnData
-          ? '<span class="badge copper">Trains: YES</span>'
-          : '<span class="badge">Zero-Train</span>';
+          ? '<span class="gc-tag gc-tag--warning">Trains: YES</span>'
+          : '<span class="gc-tag gc-tag--success">Zero-Train</span>';
         const tolBadge = renderToleranceBadge(it.tolerance);
         return '<div class="sub-box gold-trim">' +
           '<div class="row-between">' +
             '<div>' +
-              '<span class="badge info">' + esc(it.project) + '</span> ' +
+              '<span class="gc-tag gc-tag--info">' + esc(it.project) + '</span> ' +
               '<code>' + esc(it.job) + '</code> • ' +
               '<span class="reset-sub">' + esc(it.agent) + '</span> → ' +
               '<strong><code>' + esc(mod) + '</code></strong>' +
             '</div>' +
-            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<div class="inline-row-6">' +
               tolBadge +
               trainBadge +
-              '<span class="badge slate">' + esc(elapsedSec) + 's</span>' +
+              '<span class="gc-tag">' + esc(elapsedSec) + 's</span>' +
             '</div>' +
           '</div>' +
-          (it.rationale ? '<div class="reset-sub" style="margin-top:5px;">' + esc(it.rationale) + '</div>' : '') +
+          (it.rationale ? '<div class="reset-sub margin-top-5">' + esc(it.rationale) + '</div>' : '') +
         '</div>';
       }).join("");
     }
@@ -220,7 +220,7 @@ let latestData = null;
       const agyBody = document.getElementById("agy-body");
       if (agy && agy.loggedIn) {
         agyBadge.textContent = "LIVE • ZERO-TRAIN";
-        agyBadge.className = "badge";
+        agyBadge.className = "gc-badge gc-badge--success";
         const boxes = [];
         for (const g of agy.groups || []) {
           const gLabel = g.displayName || g.name;
@@ -229,17 +229,17 @@ let latestData = null;
             const used = usedFillPct(b);
             const cd = fmtCountdownMs(b.resetAtMs, nowMs);
             const loc = fmtLocalClock(b.resetAtMs);
-            const lowClass = used != null && used >= 85 ? "low" : "";
+            const barTone = used != null && used >= 85 ? "warning" : "success";
             const barPct = used == null ? 0 : used;
             const badge = used == null ? "Unknown" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
             boxes.push(
               '<div class="sub-box">' +
                 '<div class="row-between">' +
                   '<strong>' + esc(gLabel) + ' • ' + esc(b.name.replace(" Limit Remaining", "")) + '</strong>' +
-                  '<span class="badge ' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
+                  '<span class="gc-tag gc-tag--' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
                 '</div>' +
-                '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + barPct + '%"></div></div>' +
-                '<div class="reset-sub" style="margin-top:5px;">' +
+                '<progress class="gc-progress gc-progress--' + barTone + ' quota-bar" max="100" value="' + barPct + '" aria-label="' + esc(badge) + '">' + esc(badge) + '</progress>' +
+                '<div class="reset-sub margin-top-5">' +
                   (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : esc(b.description)) +
                 '</div>' +
               '</div>'
@@ -249,7 +249,7 @@ let latestData = null;
         agyBody.innerHTML = boxes.join("") || "No active quota buckets.";
       } else {
         agyBadge.textContent = "OFFLINE";
-        agyBadge.className = "badge warn";
+        agyBadge.className = "gc-badge gc-badge--warning";
         agyBody.innerHTML = "Run <code>agy login</code> to view live Gemini &amp; AGY quota bars.";
       }
 
@@ -258,7 +258,7 @@ let latestData = null;
           const used = usedFillPct(bk);
           const cd = fmtCountdownMs(bk.resetAtMs, nowMs);
           const loc = fmtLocalClock(bk.resetAtMs);
-          const lowClass = used != null && used >= 85 ? "low" : "";
+          const barTone = used != null && used >= 85 ? "warning" : "success";
           const barPct = used == null ? 0 : used;
           const isUnknown = used == null;
           const badge = isUnknown ? "Unknown since reset — click Paste usage" : Math.round(used) + "% used • " + Math.round(100 - used) + "% left";
@@ -267,10 +267,10 @@ let latestData = null;
             '<div class="sub-box">' +
               '<div class="row-between">' +
                 '<strong>' + esc(bk.name) + '</strong>' +
-                '<span class="badge ' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
+                '<span class="gc-tag gc-tag--' + (used != null && used >= 85 ? "danger" : "info") + '">' + esc(badge) + '</span>' +
               '</div>' +
-              '<div class="bar"><div class="bar-fill ' + lowClass + '" style="width:' + barPct + '%"></div></div>' +
-              '<div class="reset-sub" style="margin-top:5px;">' +
+              '<progress class="gc-progress gc-progress--' + barTone + ' quota-bar" max="100" value="' + barPct + '" aria-label="' + esc(badge) + '">' + esc(badge) + '</progress>' +
+              '<div class="reset-sub margin-top-5">' +
                 (cd ? 'Resets in <strong>' + esc(cd) + '</strong> (' + esc(loc) + ')' : '') +
                 (bk.dayOfCycle ? (cd ? ' • ' : '') + esc(bk.dayOfCycle) : '') +
                 (bk.note ? ' • ' + esc(bk.note) : '') +
@@ -289,13 +289,13 @@ let latestData = null;
           : (claude.subscriptionType || "Not signed in");
         if (claudeBadge) {
           claudeBadge.textContent = claude.loggedIn ? "ACTIVE • " + plan + " • ZERO-TRAIN" : "LOGGED OUT";
-          claudeBadge.className = "badge " + (claude.loggedIn ? "" : "warn");
+          claudeBadge.className = "gc-badge gc-badge--" + (claude.loggedIn ? "success" : "warning");
         }
         const b = claude.localBurn || {};
         const claudeBars = renderBucketList(claude.buckets);
         claudeBody.innerHTML =
           (claudeBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Paste Claude usage…</strong> to paste your claude.ai Ultra &amp; Fable % bars.</div></div>') +
-          '<div class="reset-sub" style="margin-top:6px;">Anthropic Claude CLI only • <strong>5h:</strong> ' +
+          '<div class="reset-sub margin-top-6">Anthropic Claude CLI only • <strong>5h:</strong> ' +
           fmtNum(b.turns5h) + ' turns (' + fmtNum((b.tokensIn5h || 0) + (b.tokensOut5h || 0)) + ' tok) • <strong>7d:</strong> ' +
           fmtNum(b.turns7d) + ' turns' +
           (b.turnsSinceSync ? ' • <strong>Since sync:</strong> +' + fmtNum(b.turnsSinceSync) + ' turns' : '') +
@@ -307,13 +307,13 @@ let latestData = null;
       if (codex && codexBody) {
         if (codexBadge) {
           codexBadge.textContent = codex.loggedIn ? (codex.authMode || "ChatGPT Active") : "LOGGED OUT";
-          codexBadge.className = "badge " + (codex.loggedIn ? "" : "warn");
+          codexBadge.className = "gc-badge gc-badge--" + (codex.loggedIn ? "success" : "warning");
         }
         const cb = codex.localBurn || {};
         const codexBars = renderBucketList(codex.buckets);
         codexBody.innerHTML =
           (codexBars || '<div class="sub-box"><div class="reset-sub">Click <strong>Paste ChatGPT usage…</strong> to paste your 5-hour &amp; Weekly % bars.</div></div>') +
-          '<div class="reset-sub" style="margin-top:6px;">Shared across ChatGPT &amp; Codex (OpenAI only) • <strong>5h:</strong> ' +
+          '<div class="reset-sub margin-top-6">Shared across ChatGPT &amp; Codex (OpenAI only) • <strong>5h:</strong> ' +
           fmtNum(cb.sessions5h) + ' sess • <strong>7d:</strong> ' + fmtNum(cb.sessions7d) + ' sess' +
           (cb.sessionsSinceSync ? ' • <strong>Since sync:</strong> +' + fmtNum(cb.sessionsSinceSync) + ' sess' : '') +
           '</div>';
@@ -324,13 +324,13 @@ let latestData = null;
       const orBody = document.getElementById("or-body");
       if (or.configured) {
         orBadge.textContent = "CONNECTED";
-        orBadge.className = "badge";
+        orBadge.className = "gc-badge gc-badge--success";
         const acct = or.accountCredits;
         const ks = or.keyScoped;
         let orHtml = "";
         if (acct) {
           orHtml +=
-            '<div class="sub-box"><div class="row-between"><strong>Account Balance</strong><span class="badge">$' +
+            '<div class="sub-box"><div class="row-between"><strong>Account Balance</strong><span class="gc-tag gc-tag--success">$' +
             esc(acct.remainingUsd.toFixed(4)) + ' left</span></div>' +
             '<div class="reset-sub">Purchased: $' + esc(acct.totalCreditsUsd.toFixed(2)) + ' • Used: $' + esc(acct.totalUsageUsd.toFixed(4)) + '</div></div>';
         }
@@ -339,18 +339,18 @@ let latestData = null;
             ? 'Key Limit: $' + esc(Number(ks.limitRemainingUsd || 0).toFixed(2)) + ' / $' + esc(Number(ks.limitUsd).toFixed(2)) + ' left • '
             : '';
           orHtml +=
-            '<div class="sub-box"><div class="row-between"><strong>Key Allowance &amp; Spend</strong><span class="badge info">Today $' +
+            '<div class="sub-box"><div class="row-between"><strong>Key Allowance &amp; Spend</strong><span class="gc-tag gc-tag--info">Today $' +
             esc(ks.usageDailyUsd.toFixed(4)) + '</span></div>' +
             '<div class="reset-sub">' + limitInfo + '7d: $' + esc(ks.usageWeeklyUsd.toFixed(4)) + ' • Month: $' + esc(ks.usageMonthlyUsd.toFixed(4)) + '</div></div>';
         }
         orBody.innerHTML = orHtml || "OpenRouter key active.";
       } else {
         orBadge.textContent = "NO KEY YET";
-        orBadge.className = "badge warn";
+        orBadge.className = "gc-badge gc-badge--warning";
         orBody.innerHTML =
           '<div class="sub-box">' +
             '<strong>OpenRouter Credits &amp; Paid Cap</strong>' +
-            '<div class="reset-sub" style="margin-top:5px;">Run <code>freerouter add-key openrouter</code> and optional <code>freerouter set-budget 2.00</code>.</div>' +
+            '<div class="reset-sub margin-top-5">Run <code>freerouter add-key openrouter</code> and optional <code>freerouter set-budget 2.00</code>.</div>' +
           '</div>';
       }
 
@@ -370,18 +370,18 @@ let latestData = null;
       }
       el.innerHTML = policies.map((p) => {
         const modeBadge = p.mode === "free-only"
-          ? '<span class="badge">FREE ONLY ($0)</span>'
+          ? '<span class="gc-tag gc-tag--success">FREE ONLY ($0)</span>'
           : p.mode === "subscription-only"
-            ? '<span class="badge info">SUBSCRIPTION ONLY (' + esc(p.preferredSubscription || "agy") + ')</span>'
+            ? '<span class="gc-tag gc-tag--info">SUBSCRIPTION ONLY (' + esc(p.preferredSubscription || "agy") + ')</span>'
             : p.mode === "paid-api-only"
-              ? '<span class="badge warn">PAID API ONLY</span>'
-              : '<span class="badge slate">OPTIMUM MIX</span>';
+              ? '<span class="gc-tag gc-tag--warning">PAID API ONLY</span>'
+              : '<span class="gc-tag">OPTIMUM MIX</span>';
         const trainBadge = p.requireNoDataTraining
-          ? '<span class="badge">ZERO-TRAIN LOCKED</span>'
-          : '<span class="badge warn">OSS / FREE OK</span>';
+          ? '<span class="gc-tag gc-tag--success">ZERO-TRAIN LOCKED</span>'
+          : '<span class="gc-tag gc-tag--warning">OSS / FREE OK</span>';
         return '<div class="sub-box row-between">' +
           '<div><strong>' + esc(p.project) + '</strong> ' + modeBadge + ' ' + trainBadge + '</div>' +
-          '<button class="btn" type="button" data-remove-policy="' + esc(p.project) + '">Remove</button>' +
+          '<button class="gc-btn" type="button" data-remove-policy="' + esc(p.project) + '">Remove</button>' +
         '</div>';
       }).join("");
     }
@@ -439,21 +439,21 @@ let latestData = null;
         let html = '<div class="sub-box ' + (isCrit ? "gold-trim" : "emerald-trim") + '">' +
           '<div class="row-between">' +
             '<strong>Optimum Mix Verdict</strong>' +
-            '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
+            '<div class="inline-row-6">' +
               renderToleranceBadge(d.tolerance) +
-              '<span class="badge">' + esc(d.recommendedChoice ? d.recommendedChoice.tier.toUpperCase() : "RECOMMENDED") + '</span>' +
+              '<span class="gc-tag gc-tag--success">' + esc(d.recommendedChoice ? d.recommendedChoice.tier.toUpperCase() : "RECOMMENDED") + '</span>' +
             '</div>' +
           '</div>' +
-          '<div style="color:var(--gc-text-primary);margin-top:6px;">' + esc(d.rationale) + '</div>' +
+          '<div class="verdict-body">' + esc(d.rationale) + '</div>' +
         '</div>';
 
         if (d.formulaMetadata) {
           html += '<div class="sub-box">' +
             '<div class="row-between">' +
               '<strong>Formula Bead Metadata (<code>provider-forge</code>)</strong>' +
-              '<button type="button" class="btn" style="padding:3px 9px;font-size:0.74rem;" data-copy-stamp="1">Copy Stamp Cmd</button>' +
+              '<button type="button" class="gc-btn gc-btn--sm" data-copy-stamp="1">Copy Stamp Cmd</button>' +
             '</div>' +
-            '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">' +
+            '<div class="inline-stack margin-top-6">' +
               '<code>gc.run_target=' + esc(fm["gc.run_target"]) + '</code>' +
               '<code>gc.provider=' + esc(fm["gc.provider"]) + '</code>' +
               '<code>gc.model=' + esc(fm["gc.model"]) + '</code>' +
@@ -466,20 +466,20 @@ let latestData = null;
         if (f) {
           html += '<div class="sub-box"><div class="row-between">' +
             '<span><strong>Best Qualifying Free:</strong> <code>' + esc(f.id) + '</code></span>' +
-            '<span><span class="badge info">' + (f.suitabilityScore == null ? "not measured" : esc(f.suitabilityScore) + "/100") + '</span> ' +
-            '<span class="badge ' + (f.trainsOnData ? "copper" : "") + '">' + (f.trainsOnData ? "Trains: YES" : "Zero-Train") + '</span></span>' +
+            '<span><span class="gc-tag gc-tag--info">' + (f.suitabilityScore == null ? "not measured" : esc(f.suitabilityScore) + "/100") + '</span> ' +
+            '<span class="gc-tag gc-tag--' + (f.trainsOnData ? "warning" : "success") + '">' + (f.trainsOnData ? "Trains: YES" : "Zero-Train") + '</span></span>' +
           '</div><div class="reset-sub">' + esc(f.readyNow ? "READY NOW • $0.00" : "Add key / waiting reset • $0.00") + '</div></div>';
         }
         if (s) {
           html += '<div class="sub-box"><div class="row-between">' +
             '<span><strong>Best Subscription:</strong> <code>' + esc(s.id) + '</code></span>' +
-            '<span><span class="badge info">' + esc(s.suitabilityScore) + '/100</span> <span class="badge">Zero-Train</span></span>' +
+            '<span><span class="gc-tag gc-tag--info">' + esc(s.suitabilityScore) + '/100</span> <span class="gc-tag gc-tag--success">Zero-Train</span></span>' +
           '</div><div class="reset-sub">' + esc(s.quotaStatus) + ' • city.toml provider: <code>' + esc(s.cityProvider) + '</code></div></div>';
         }
         if (p) {
           html += '<div class="sub-box"><div class="row-between">' +
             '<span><strong>Best Paid API:</strong> <code>' + esc(p.id) + '</code></span>' +
-            '<span><span class="badge info">' + esc(p.suitabilityScore) + '/100</span> <span class="badge">Zero-Train</span></span>' +
+            '<span><span class="gc-tag gc-tag--info">' + esc(p.suitabilityScore) + '/100</span> <span class="gc-tag gc-tag--success">Zero-Train</span></span>' +
           '</div><div class="reset-sub">' + esc(p.costSummary) + '</div></div>';
         }
         out.innerHTML = html;
@@ -526,12 +526,12 @@ let latestData = null;
         const pWrap = document.getElementById("audit-projects-wrap");
         if (d.byProject && d.byProject.length > 0) {
           pWrap.innerHTML =
-            '<div class="card-sub" style="margin-bottom:6px;"><strong>Per-Project Summary (click project to filter):</strong></div>' +
-            '<div style="overflow-x:auto;"><table><thead><tr><th>Project / Rig</th><th>Jobs</th><th>Calls</th><th>Tokens (In/Out)</th><th>Models Used</th><th>Data-Training Exposure</th><th>Paid Spend</th></tr></thead><tbody>' +
+            '<div class="card-sub margin-bottom-6"><strong>Per-Project Summary (click project to filter):</strong></div>' +
+            '<div class="gc-table-wrap"><table class="gc-table"><thead><tr><th>Project / Rig</th><th>Jobs</th><th>Calls</th><th>Tokens (In/Out)</th><th>Models Used</th><th>Data-Training Exposure</th><th>Paid Spend</th></tr></thead><tbody>' +
             d.byProject.map((p) => {
               const expBadge = p.trainedOnDataRequests > 0
-                ? '<span class="badge copper">' + p.trainedOnDataRequests + ' trained / ' + p.zeroTrainRequests + ' zero-train</span>'
-                : '<span class="badge">100% Zero-Train (' + p.zeroTrainRequests + ')</span>';
+                ? '<span class="gc-tag gc-tag--warning">' + p.trainedOnDataRequests + ' trained / ' + p.zeroTrainRequests + ' zero-train</span>'
+                : '<span class="gc-tag gc-tag--success">100% Zero-Train (' + p.zeroTrainRequests + ')</span>';
               return '<tr>' +
                 '<td><a href="#" class="aud-project-link" data-project="' + esc(p.project) + '"><strong>' + esc(p.project) + '</strong></a></td>' +
                 '<td>' + esc(p.jobsCount) + '</td>' +
@@ -539,7 +539,7 @@ let latestData = null;
                 '<td>' + fmtNum(p.tokensIn) + ' / ' + fmtNum(p.tokensOut) + '</td>' +
                 '<td>' + (p.modelsUsed || []).map((m) => '<code>' + esc(m) + '</code>').join(" ") + '</td>' +
                 '<td>' + expBadge + '</td>' +
-                '<td style="color:var(--gc-emerald);font-family:var(--gc-font-mono);">$' + Number(p.costUsd || 0).toFixed(4) + '</td>' +
+                '<td class="table-cell-num success-val">$' + Number(p.costUsd || 0).toFixed(4) + '</td>' +
               '</tr>';
             }).join("") +
             '</tbody></table></div>';
@@ -549,34 +549,34 @@ let latestData = null;
 
         const tbody = document.getElementById("audit-tbody");
         if (!d.entries || d.entries.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="11" style="color:var(--gc-text-muted);">No matching audit records yet. Send a request via kilo-gc or /v1/chat/completions to see live project, quality gate &amp; plain-English rationale tracking.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="11" class="muted">No matching audit records yet. Send a request via kilo-gc or /v1/chat/completions to see live project, quality gate &amp; plain-English rationale tracking.</td></tr>';
           return;
         }
         tbody.innerHTML = d.entries.map((e) => {
           const tLocal = new Date(e.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
           const modStr = e.compositeModel || e.requestedModel || "-";
-          const statusWarn = e.status !== "ok" ? ' <span class="badge danger">' + esc(e.errorCode || e.status) + '</span>' : '';
+          const statusWarn = e.status !== "ok" ? ' <span class="gc-tag gc-tag--danger">' + esc(e.errorCode || e.status) + '</span>' : '';
           const tierBadge = e.tier === "paid-api"
-            ? '<span class="badge info">paid-api</span>'
-            : '<span class="badge">free ($0)</span>';
+            ? '<span class="gc-tag gc-tag--info">paid-api</span>'
+            : '<span class="gc-tag gc-tag--success">free ($0)</span>';
           const trBadge = e.trainsOnData
-            ? '<span class="badge copper">Trains: YES</span>'
-            : '<span class="badge">Zero-Train</span>';
+            ? '<span class="gc-tag gc-tag--warning">Trains: YES</span>'
+            : '<span class="gc-tag gc-tag--success">Zero-Train</span>';
           const tolBadge = renderToleranceBadge(e.tolerance);
           const rationaleText = e.rationale || (e.status === "ok" ? "Routed via free-token waterfall" : (e.errorCode || e.status));
           const costNum = Number(e.costUsd || 0);
           return '<tr>' +
-            '<td style="white-space:nowrap;font-family:var(--gc-font-mono);font-size:0.76rem;">' + esc(tLocal) + '</td>' +
+            '<td class="nowrap mono">' + esc(tLocal) + '</td>' +
             '<td><strong>' + esc(e.project) + '</strong></td>' +
             '<td><code>' + esc(e.job) + '</code></td>' +
             '<td class="reset-sub">' + esc(e.agent) + '</td>' +
             '<td><code>' + esc(modStr) + '</code>' + statusWarn + '</td>' +
             '<td>' + tolBadge + '</td>' +
             '<td class="rationale-cell">' + esc(rationaleText) + '</td>' +
-            '<td style="white-space:nowrap;">' + tierBadge + ' ' + trBadge + '</td>' +
-            '<td style="font-family:var(--gc-font-mono);font-size:0.76rem;">' + esc(e.latencyMs) + 'ms</td>' +
-            '<td style="font-family:var(--gc-font-mono);font-size:0.76rem;">' + fmtNum(e.tokensIn) + '/' + fmtNum(e.tokensOut) + '</td>' +
-            '<td style="font-family:var(--gc-font-mono);font-size:0.76rem;color:' + (costNum === 0 ? 'var(--gc-emerald)' : 'var(--gc-amber)') + ';">$' + costNum.toFixed(4) + '</td>' +
+            '<td class="nowrap">' + tierBadge + ' ' + trBadge + '</td>' +
+            '<td class="mono">' + esc(e.latencyMs) + 'ms</td>' +
+            '<td class="mono">' + fmtNum(e.tokensIn) + '/' + fmtNum(e.tokensOut) + '</td>' +
+            '<td class="' + (costNum === 0 ? 'mono-cost-zero' : 'mono-cost') + '">$' + costNum.toFixed(4) + '</td>' +
           '</tr>';
         }).join("");
       } catch (e) {
@@ -607,15 +607,15 @@ let latestData = null;
 
       if (pb.enabled) {
         policyBadge.textContent = "OPTIMUM MIX • PAID CAP $" + pb.dailyCapUsd.toFixed(2) + "/DAY";
-        policyBadge.className = "badge info";
+        policyBadge.className = "gc-badge gc-badge--info";
         paidVal.textContent = "$" + pb.spentTodayUsd.toFixed(4) + " / $" + pb.dailyCapUsd.toFixed(2);
-        if (paidBar) paidBar.style.width = Math.min(100, (pb.spentTodayUsd / pb.dailyCapUsd) * 100).toFixed(1) + "%";
+        if (paidBar) paidBar.value = Math.min(100, (pb.spentTodayUsd / pb.dailyCapUsd) * 100).toFixed(1);
         paidSub.textContent = "$" + pb.remainingTodayUsd.toFixed(4) + " remaining today before auto-cutoff";
       } else {
         policyBadge.textContent = "ONLINE • STRICT $0.00 ONLY";
-        policyBadge.className = "badge";
+        policyBadge.className = "gc-badge gc-badge--success";
         paidVal.textContent = "$0.0000";
-        if (paidBar) paidBar.style.width = "0%";
+        if (paidBar) paidBar.value = 0;
         paidSub.textContent = "All paid API models blocked pre-flight (HTTP 403)";
       }
 
@@ -623,9 +623,9 @@ let latestData = null;
       const cap = d.cloudflare.neuronWatermarkCap;
       document.getElementById("cf-neurons").textContent = used + " / " + cap;
       const barEl = document.getElementById("cf-bar");
-      barEl.style.width = Math.min(100, (used / cap) * 100).toFixed(1) + "%";
-      if (used >= cap) barEl.classList.add("exhausted");
-      else barEl.classList.remove("exhausted");
+      barEl.value = Math.min(100, (used / cap) * 100).toFixed(1);
+      barEl.classList.toggle("gc-progress--danger", used >= cap);
+      barEl.classList.toggle("gc-progress--success", used < cap);
 
       const cfCd = fmtCountdownMs(d.cloudflare.resetsAtMs, nowMs);
       const cfLocal = fmtLocalClock(d.cloudflare.resetsAtMs);
@@ -638,11 +638,11 @@ let latestData = null;
       const gwSub = document.getElementById("cf-gw-sub");
       if (d.cloudflare.gatewayRoutingReady) {
         gwEl.textContent = d.cloudflare.gatewayId;
-        gwEl.style.color = "var(--gc-emerald)";
+        gwEl.classList.remove("warning-val"); gwEl.classList.add("success-val");
         gwSub.textContent = "Edge caching & cf-aig-authorization active";
       } else {
         gwEl.textContent = "Direct Mode";
-        gwEl.style.color = "var(--gc-amber)";
+        gwEl.classList.remove("success-val"); gwEl.classList.add("warning-val");
         gwSub.textContent = "Run freerouter add-key cloudflare for gas-city-gw";
       }
 
@@ -684,46 +684,46 @@ let latestData = null;
         if (!list || list.length === 0) continue;
         rows += '<tr class="provider-group-row"><td colspan="7">' + esc(grp.label) + '</td></tr>';
         rows += list.map((p) => {
-        let badge = '<span class="badge warn">MISSING KEY</span>';
+        let badge = '<span class="gc-tag gc-tag--warning">MISSING KEY</span>';
         if (p.configured) {
           if (p.quotaExhaustedUntilReset) {
-            badge = '<span class="badge danger">DAILY CAP REACHED</span>';
+            badge = '<span class="gc-tag gc-tag--danger">DAILY CAP REACHED</span>';
           } else if (p.cooldownRemainingSec > 0) {
             const liveCd = fmtCountdownMs(p.nextResetAtMs, nowMs) || (p.cooldownRemainingSec + "s");
-            badge = '<span class="badge copper">COOLDOWN ' + esc(liveCd) + '</span>';
+            badge = '<span class="gc-tag gc-tag--warning">COOLDOWN ' + esc(liveCd) + '</span>';
           } else {
-            badge = '<span class="badge">READY</span>';
+            badge = '<span class="gc-tag gc-tag--success">READY</span>';
           }
         }
         const trainBadge = p.trainsOnData
-          ? '<span class="badge copper">' + esc(p.trainsOnDataBadge || "YES (Free Tier)") + '</span>'
-          : '<span class="badge">' + esc(p.trainsOnDataBadge || "NO (Zero-Train)") + '</span>';
+          ? '<span class="gc-tag gc-tag--warning">' + esc(p.trainsOnDataBadge || "YES (Free Tier)") + '</span>'
+          : '<span class="gc-tag gc-tag--success">' + esc(p.trainsOnDataBadge || "NO (Zero-Train)") + '</span>';
         const hasCritModel = Array.isArray(p.models) && p.models.some((m) => m.criticalEligible);
         const critSeal = hasCritModel
-          ? ' <button type="button" class="badge critical jargon-term" data-jargon="Critical τ=0">τ=0 Ready</button>'
+          ? ' <button type="button" class="gc-badge gc-badge--accent jargon-term" data-jargon="Critical τ=0">τ=0 Ready</button>'
           : '';
         const trainCell =
           trainBadge +
-          '<div class="reset-sub" style="margin-top:4px;max-width:210px;">' +
+          '<div class="reset-sub margin-top-4 max-w-210">' +
           esc(p.dataPolicyNote || "") +
           '</div>';
 
         let modelCell = "";
         if (!p.configured) {
-          modelCell += '<div class="reset-sub" style="margin-top:4px;">Run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect</div>';
+          modelCell += '<div class="reset-sub margin-top-4">Run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect</div>';
         }
         if (p.lastUsedModel) {
           modelCell +=
-            '<div><span class="badge" style="margin-right:5px;">LIVE</span><code>' +
+            '<div><span class="gc-tag gc-tag--success live-tag">LIVE</span><code>' +
             esc(p.lastUsedModel) +
             '</code></div>';
         }
         const sameRingModel = p.activeCodingModel === p.activePatrolModel;
         if (sameRingModel && p.activeCodingModel) {
-          modelCell += '<div class="reset-sub" style="margin-top:4px;">Default: <code>' + esc(p.activeCodingModel) + '</code>' + critSeal + '</div>';
+          modelCell += '<div class="reset-sub margin-top-4">Default: <code>' + esc(p.activeCodingModel) + '</code>' + critSeal + '</div>';
         } else {
           modelCell +=
-            '<div class="reset-sub" style="margin-top:4px;">' +
+            '<div class="reset-sub margin-top-4">' +
             (p.activeCodingModel ? 'Code: <code>' + esc(p.activeCodingModel) + '</code>' + critSeal + '<br/>' : '') +
             (p.activePatrolModel ? 'Patrol: <code>' + esc(p.activePatrolModel) + '</code>' : '') +
             '</div>';
@@ -745,14 +745,14 @@ let latestData = null;
         return "<tr>" +
           "<td>" +
             "<a href=\"" + esc(p.signupUrl) + "\" target=\"_blank\" rel=\"noopener\"><strong>" + esc(p.name) + "</strong></a>" +
-            "<div class=\"reset-sub\" style=\"margin-top:3px;\"><code>" + esc(p.authMode) + "</code> • " + esc(p.freeQuotaSummary) + "</div>" +
+            "<div class=\"reset-sub margin-top-3\"><code>" + esc(p.authMode) + "</code> • " + esc(p.freeQuotaSummary) + "</div>" +
           "</td>" +
           "<td>" + modelCell + "</td>" +
           "<td>" + trainCell + "</td>" +
           "<td>" + badge + "</td>" +
           "<td>" + resetCell + "</td>" +
-          "<td style=\"font-family:var(--gc-font-mono);\">" + esc(p.requestsToday) + "</td>" +
-          "<td style=\"font-family:var(--gc-font-mono);\">" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
+          "<td class=\"table-cell-num\">" + esc(p.requestsToday) + "</td>" +
+          "<td class=\"table-cell-num\">" + esc(p.tokensInToday) + " / " + esc(p.tokensOutToday) + "</td>" +
           "</tr>";
       }).join("");
       }
@@ -900,21 +900,21 @@ let latestData = null;
         const d = await r.json();
         const wrap = document.getElementById("packs-wrap");
         wrap.innerHTML = (d.packs || []).map((p) => {
-          const freeRows = (p.freeTierStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.modelId) + '</code> ' + (s.zeroTrain ? '<span class="badge">Zero-Train</span>' : '<span class="badge copper">OSS</span>') + '</div>').join("");
+          const freeRows = (p.freeTierStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.modelId) + '</code> ' + (s.zeroTrain ? '<span class="gc-tag gc-tag--success">Zero-Train</span>' : '<span class="gc-tag gc-tag--warning">OSS</span>') + '</div>').join("");
           const paidRows = (p.paidApiStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.modelId) + '</code> (' + esc(s.estCostPerTask || "") + ')</div>').join("");
           const subRows = (p.subscriptionStack || []).map((s) => '<div>• <strong>' + esc(s.role) + ':</strong> <code>' + esc(s.tool) + '</code> (' + esc(s.model) + ')</div>').join("");
-          return '<div class="glass-panel pack-card">' +
+          return '<div class="gc-glass pack-card">' +
             '<div class="row-between"><h3>' + esc(p.icon) + ' ' + esc(p.title) + '</h3>' + renderToleranceBadge(p.recommendedTolerance) + '</div>' +
             '<div class="card-sub">' + esc(p.tagline) + '</div>' +
-            '<div class="reset-sub" style="margin-top:6px;"><strong>Why they pair well:</strong> ' + esc(p.whyTheseWorkTogether) + '</div>' +
+            '<div class="reset-sub margin-top-6"><strong>Why they pair well:</strong> ' + esc(p.whyTheseWorkTogether) + '</div>' +
             '<div class="pack-stack-grid">' +
               '<div class="stack-box"><div class="stack-title">$0.00 Free Tier Stack</div>' + freeRows + '</div>' +
               '<div class="stack-box"><div class="stack-title">Paid API Stack</div>' + paidRows + '</div>' +
               '<div class="stack-box"><div class="stack-title">Subscription Stack</div>' + subRows + '</div>' +
             '</div>' +
-            '<div class="row-between" style="margin-top:8px;">' +
+            '<div class="row-between margin-top-8">' +
               '<code>model = "' + esc(p.recommendedVirtualModel) + '"</code>' +
-              '<button class="btn" type="button" data-snippet="' + esc(p.applySnippet || "") + '">Copy Config Snippet</button>' +
+              '<button class="gc-btn" type="button" data-snippet="' + esc(p.applySnippet || "") + '">Copy Config Snippet</button>' +
             '</div>' +
           '</div>';
         }).join("");
@@ -931,17 +931,17 @@ let latestData = null;
 
         const bRows = Object.values(b.results || {}).map((r) => {
           const isFr = /FreeRouter/i.test(r.label);
-          return '<tr' + (isFr ? ' style="background:rgba(215,179,93,0.10);"' : '') + '>' +
-            '<td><strong>' + esc(r.label) + '</strong>' + (isFr ? ' <span class="badge critical">WINNER</span>' : '') + '</td>' +
+          return '<tr' + (isFr ? ' class="winner-row"' : '') + '>' +
+            '<td><strong>' + esc(r.label) + '</strong>' + (isFr ? ' <span class="gc-badge gc-badge--accent">WINNER</span>' : '') + '</td>' +
             '<td>' + r.qualityGatePassPct.toFixed(1) + '%</td>' +
             '<td>' + r.privacyCompliancePct.toFixed(1) + '%</td>' +
             '<td>' + r.availabilityUnder429Pct.toFixed(1) + '%</td>' +
-            '<td style="font-family:var(--gc-font-mono);color:var(--gc-emerald);">$' + r.simulatedDailyCostUsd.toFixed(2) + '</td>' +
+            '<td class="table-cell-num success-val">$' + r.simulatedDailyCostUsd.toFixed(2) + '</td>' +
             '<td><strong>' + r.overallCompositeScore.toFixed(1) + ' / 100</strong></td>' +
           '</tr>';
         }).join("");
         document.getElementById("benchmark-wrap").innerHTML =
-          '<table><thead><tr><th>Selector Strategy</th><th>Critical Quality Gate</th><th>Zero-Train Privacy</th><th>429 Storm Availability</th><th>Sim Cost/Day</th><th>Composite Score</th></tr></thead><tbody>' + bRows + '</tbody></table>';
+          '<table class="gc-table"><thead><tr><th>Selector Strategy</th><th>Critical Quality Gate</th><th>Zero-Train Privacy</th><th>429 Storm Availability</th><th>Sim Cost/Day</th><th>Composite Score</th></tr></thead><tbody>' + bRows + '</tbody></table>';
       } catch (e) {}
     }
 
@@ -969,20 +969,20 @@ let latestData = null;
       if (badgeEl) badgeEl.textContent = filtered.length + " of " + encyclopediaData.length + " models";
       document.getElementById("encyclopedia-wrap").innerHTML = filtered.map((m) => {
         const perf = m.measuredPerf && m.measuredPerf.benchmarkScore
-          ? '<span class="badge info">' + esc(m.measuredPerf.benchmarkScore) + ' • ' + esc(m.measuredPerf.speedTokPerSec || "-") + ' tok/s</span>'
+          ? '<span class="gc-tag gc-tag--info">' + esc(m.measuredPerf.benchmarkScore) + ' • ' + esc(m.measuredPerf.speedTokPerSec || "-") + ' tok/s</span>'
           : '';
-        return '<div class="glass-panel model-card">' +
+        return '<div class="gc-glass model-card">' +
           '<div class="row-between"><strong><code>' + esc(m.providerId + "/" + m.id) + '</code></strong>' +
-            '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+            '<div class="model-card-chips">' +
               perf +
-              (m.criticalEligible ? '<button type="button" class="badge critical jargon-term" data-jargon="Critical τ=0">τ=0 Frontier</button>' : '') +
-              '<span class="badge ' + (m.trainsOnData ? "copper" : "") + '">' + esc(m.privacyBadge) + '</span>' +
+              (m.criticalEligible ? '<button type="button" class="gc-badge gc-badge--accent jargon-term" data-jargon="Critical τ=0">τ=0 Frontier</button>' : '') +
+              '<span class="gc-tag gc-tag--' + (m.trainsOnData ? "warning" : "success") + '">' + esc(m.privacyBadge) + '</span>' +
             '</div>' +
           '</div>' +
-          '<div class="card-sub" style="margin-top:6px;">' + esc(m.overview) + '</div>' +
-          '<div class="sub-box" style="margin-top:8px;"><strong>Capable Of (Best For):</strong><br/>• ' + (m.bestFor || []).map(esc).join("<br/>• ") + '</div>' +
-          '<div class="sub-box" style="margin-top:6px;border-color:rgba(229,107,111,0.35);"><strong>Not Suitable For:</strong><br/>• ' + (m.notSuitableFor || []).map(esc).join("<br/>• ") + '</div>' +
-          '<div class="reset-sub" style="margin-top:6px;">Context: ' + fmtNum(m.contextWindow) + ' tok • Best GC Roles: ' + (m.recommendedRoles || []).map((r) => '<code>' + esc(r) + '</code>').join(" ") + '</div>' +
+          '<div class="card-sub model-card-meta">' + esc(m.overview) + '</div>' +
+          '<div class="sub-box model-card-bestfor"><strong>Capable Of (Best For):</strong><br/>• ' + (m.bestFor || []).map(esc).join("<br/>• ") + '</div>' +
+          '<div class="sub-box model-card-notsuitable"><strong>Not Suitable For:</strong><br/>• ' + (m.notSuitableFor || []).map(esc).join("<br/>• ") + '</div>' +
+          '<div class="reset-sub margin-top-6">Context: ' + fmtNum(m.contextWindow) + ' tok • Best GC Roles: ' + (m.recommendedRoles || []).map((r) => '<code>' + esc(r) + '</code>').join(" ") + '</div>' +
         '</div>';
       }).join("");
     }
