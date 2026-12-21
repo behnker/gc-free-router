@@ -3467,9 +3467,9 @@ test("94. Zero requests remaining blocks a provider only until its reset time", 
 });
 
 test("95. The dashboard shows an unmeasured model as not measured", async () => {
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const [, expr] = html.match(/badge info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
+  const fs = await import("node:fs");
+  const js = fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
+  const [, expr] = js.match(/badge info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
   const show = new Function("f", "esc", `return ${expr}`);
   assert.equal(show({ suitabilityScore: null }, String), "not measured");
   assert.equal(show({ suitabilityScore: 81.5 }, String), "81.5/100");
