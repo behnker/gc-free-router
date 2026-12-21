@@ -1516,3 +1516,57 @@ test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors
     new Function(src); // throws on syntax error
   }
 });
+
+test("28. collectAntigravitySubscription uses >=35s timeout and preserves login/groups on error", async () => {
+  const accountsSrc = fs.readFileSync(
+    new URL("../src/accounts.mjs", import.meta.url),
+    "utf8"
+  );
+  const timeoutMatch = accountsSrc.match(
+    /collectAntigravitySubscription[\s\S]*?timeout:\s*(\d+)/
+  );
+  assert.ok(timeoutMatch, "expected timeout option in collectAntigravitySubscription");
+  assert.ok(
+    Number(timeoutMatch[1]) >= 30000,
+    `expected timeout >= 30000ms, got ${timeoutMatch[1]}`
+  );
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agy-fallback-"));
+  const origHome = process.env.HOME;
+  try {
+    const binDir = path.join(tmpHome, ".local", "bin");
+    const cfgDir = path.join(tmpHome, ".gemini", "antigravity-cli");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const fakeAgy = path.join(binDir, "agy");
+    fs.writeFileSync(fakeAgy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(cfgDir, "antigravity-oauth-token"), "{}");
+
+    process.env.HOME = tmpHome;
+    const { collectAntigravitySubscription } = await import(
+      "../src/accounts.mjs"
+    );
+    const prevGroups = [
+      { name: "Gemini Models", displayName: "Gemini Models", buckets: [] },
+    ];
+    const res = await collectAntigravitySubscription(Date.now(), {
+      installed: true,
+      loggedIn: true,
+      groups: prevGroups,
+    });
+    assert.equal(res.installed, true);
+    assert.equal(res.loggedIn, true);
+    assert.equal(res.toolScope, "google-antigravity");
+    assert.deepEqual(res.groups, prevGroups);
+    assert.equal(res.stale, true);
+
+    const resNoPrev = await collectAntigravitySubscription(Date.now(), null);
+    assert.equal(resNoPrev.installed, true);
+    assert.equal(resNoPrev.loggedIn, true);
+    assert.equal(resNoPrev.toolScope, "google-antigravity");
+    assert.deepEqual(resNoPrev.groups, []);
+  } finally {
+    process.env.HOME = origHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

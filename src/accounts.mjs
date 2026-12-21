@@ -323,15 +323,24 @@ function walkRecentJsonlFiles(rootDir, minMtimeMs, maxFiles = 120) {
   return results.slice(0, maxFiles).map((r) => r.path);
 }
 
-export async function collectAntigravitySubscription(nowMs = Date.now()) {
+export async function collectAntigravitySubscription(
+  nowMs = Date.now(),
+  prevAgy = null
+) {
   const bin = resolveBinary([
     path.join(os.homedir(), ".local", "bin", "agy"),
     "/usr/local/bin/agy",
     "agy",
   ]);
+  const tokenFile = path.join(
+    os.homedir(),
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token"
+  );
   try {
     const { stdout } = await execFileAsync(bin, ["usage", "--json"], {
-      timeout: 6500,
+      timeout: 35000,
       maxBuffer: 1024 * 1024,
     });
     const parsed = JSON.parse(stdout.trim());
@@ -386,14 +395,22 @@ export async function collectAntigravitySubscription(nowMs = Date.now()) {
       groups,
     };
   } catch (err) {
+    const installed =
+      (bin !== "agy" && fs.existsSync(bin)) || prevAgy?.installed === true;
+    const loggedIn =
+      fs.existsSync(tokenFile) || prevAgy?.loggedIn === true;
+    const groups =
+      prevAgy?.groups && prevAgy.groups.length > 0 ? prevAgy.groups : [];
     return {
       provider: "antigravity",
+      toolScope: "google-antigravity",
       label: "Google AI / Antigravity (agy)",
-      installed: false,
-      loggedIn: false,
+      installed,
+      loggedIn,
       exactQuotaSupported: true,
       error: err.message,
-      groups: [],
+      stale: groups.length > 0,
+      groups,
     };
   }
 }
@@ -835,8 +852,12 @@ export class AccountsTelemetryCache {
 
     this.inflightPromise = (async () => {
       try {
+        const prevAgy =
+          this.cached?.subscriptions?.find(
+            (s) => s.provider === "antigravity"
+          ) || null;
         const [agy, claude, codex, openrouter] = await Promise.all([
-          collectAntigravitySubscription(nowMs),
+          collectAntigravitySubscription(nowMs, prevAgy),
           collectClaudeSubscription(nowMs, this.calibrationFile),
           collectCodexSubscription(nowMs, this.calibrationFile),
           collectOpenRouterBalance(env),
