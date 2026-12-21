@@ -196,4 +196,11 @@ export const STAGE_LIMITS = {
   decide: { max_tokens: 8000, temperature: 0.2 },
   // The longest answer of all: in the pilot a model spent 8,000 tokens on thinking alone (operator, 2026-12-19).
   press: { max_tokens: 16000, temperature: 0.5 },
+  // Part 2. Code and pages are long answers, and a model that thinks first needs room for that too.
+  design: { max_tokens: 12000, temperature: 0.3 },
+  build: { max_tokens: 32000, temperature: 0.3 },
+  test: { max_tokens: 16000, temperature: 0.2 },
+  video: { max_tokens: 24000, temperature: 0.4 },
+  showcase: { max_tokens: 32000, temperature: 0.4 },
+  promo: { max_tokens: 24000, temperature: 0.4 },
 };

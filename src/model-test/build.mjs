@@ -54,6 +54,7 @@ export function defaultBrief(fixture) {
 const REMOTE = /(?:^|["'(\s=])(?:https?:)?\/\/[^\s"')]+/i;
 
 export function htmlRules(html, css) {
+  if (!String(html ?? "").trim()) return htmlRules("<!-- no index.html -->", css).map((r) => ({ ...r, ok: false }));
   const h = String(html ?? "");
   const c = String(css ?? "");
   const attr = (tag, re) => [...h.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "gi"))].some((m) => re.test(m[0]));
@@ -95,7 +96,7 @@ export function importAllowed(spec, allowed) {
 
 const RUST_BANNED = [
   [/\binclude(?:_str|_bytes)?\s*!/, "include!"], [/\b(?:option_)?env\s*!/, "env!"], [/#\s*\[\s*path\b/, "#[path]"],
-  [/^\s*(?:pub\s+)?mod\s+\w+\s*;/m, "a mod declaration of another file"], [/\bextern\s+crate\s+(?!core\b|std\b|alloc\b)\w+/, "extern crate"],
+  [/^\s*(?:pub\s+)?mod\s+\w+\s*;/m, "a mod declaration of another file"], [/\bextern\s+crate\b/, "extern crate"],
 ];
 
 export const rustBanned = (code) => RUST_BANNED.filter(([re]) => re.test(String(code ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""))).map(([, name]) => name);

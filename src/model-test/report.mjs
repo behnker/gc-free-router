@@ -8,10 +8,12 @@ import { FAILED, countPriorRequests, loadRunMeta, readJson, writeFileAtomic, wri
 import { decideItem } from "./scoring.mjs";
 import { readSources } from "./sources.mjs";
 import { catalogueLabelWithoutBrackets, loadFixture } from "./stages.mjs";
+import { CHAINED, SCORED_STAGES, STAGE_TITLES } from "./chain.mjs";
 
-const STAGE_ORDER = ["probes", "selfguide", "research", "analyse", "decide", "press"];
-const SCORED = STAGE_ORDER.slice(1);
-const STAGE_NAMES = { probes: "Capabilities", selfguide: "Self-guide", research: "Research", analyse: "Analyse", decide: "Decide", press: "Press release" };
+const SCORED = SCORED_STAGES;
+const STAGE_ORDER = ["probes", ...SCORED, ...CHAINED];
+const STAGE_NAMES = STAGE_TITLES;
+const FIXTURE_IDS = ["selfguide-v1", "research-v1", "analyse-v1", "decide-v1", "press-v1", "design-v1", "build-v1", "test-v1", "video-v1"];
 const PROBE_NAMES = { speed: "Short answer", json: "JSON", long_output: "Long output", tool_call: "Tool call", image_input: "Image input" };
 
 export const stageOrder = () => STAGE_ORDER;
@@ -66,7 +68,7 @@ export function buildResultsJson(runDir, opts = {}) {
     run_id: opts.runId ?? meta.runId ?? null,
     generated_at: new Date().toISOString(),
     out_dir: runDir,
-    fixture_revision: Object.fromEntries(SCORED.map((s) => [`${s}-v1`, loadFixture(`${s}-v1`).revision ?? null])),
+    fixture_revision: Object.fromEntries(FIXTURE_IDS.map((id) => [id, loadFixture(id).revision ?? null])),
     sources: sources ? sources.map(({ id, kind, url, available, httpStatus, error, fetchedAt }) => ({ id, kind, url, available, httpStatus, error: error || null, fetchedAt })) : null,
     models,
   };
@@ -184,6 +186,11 @@ export function writeSummary(runDir, results) {
     "Scores are points out of 100, given by machine. \"failed\" is not a score: the stage has no valid answer and is tried again when the run is resumed.", "",
     ...table(["Model", ...SCORED.map((s) => STAGE_NAMES[s]), "Speed", "Requests"], models.map((m) => [
       m.model, ...SCORED.map((s) => scoreCell(m.stageResults?.[s])), speedOf(m), `${m.requests ?? 0}${m.max_requests ? ` of ${m.max_requests}` : ""}`,
+    ])),
+    "", "## Made from its own answers (not scored)", "",
+    "The showcase page is the Build stage and the promo video the Video stage, each on the model's own Self-guide, press release and measured figures instead of the fixed inputs. The machine checks of those stages were run on them; their points are shown, but they are no score of the model.", "",
+    ...table(["Model", ...CHAINED.map((s) => STAGE_NAMES[s]), "Model card"], models.map((m) => [
+      m.model, ...CHAINED.map((s) => ((r) => (!r ? "not run" : r.status === "ok" ? `checks ${r.score}/100` : `failed: ${r.status}`))(m.stageResults?.[s])), `cards/${m.modelFile}/index.html`,
     ])),
     "", "## Capabilities", "",
     ...table(["Model", ...Object.values(PROBE_NAMES)], models.map((m) => [

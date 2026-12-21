@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { createRouterServer } from "../src/server.mjs";
 import { decideItem, extractFirstJsonObject, scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "../src/model-test/scoring.mjs";
@@ -13,7 +14,8 @@ import {
   bareJson, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildProbes, buildResearchPrompt, buildSelfguidePrompt,
   catalogueLabelWithoutBrackets, extractJsonFromAnswer, STAGE_LIMITS, stripHtmlToText,
 } from "../src/model-test/stages.mjs";
-import { STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
+// part 1 stays as it was; part 2 has its own tests in model-test.part2.test.mjs
+import { PART1_STAGES as STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
 import { RouterNotReachable, isInsideRepo, isValidRunId, readAnswer, stageResultPath } from "../src/model-test/runner.mjs";
 import { fetchSources, sourcePackText, writeSources } from "../src/model-test/sources.mjs";
 import { buildResultsJson, maskNames, mergeJudgeScores, namesLeft, writeJudgePacket, writeSummary } from "../src/model-test/report.mjs";
@@ -805,14 +807,14 @@ test("run ids and output folders", () => {
 
 test("the plan names requests, tokens and the cap before anything is sent", () => {
   const dir = tmp("plan");
-  const plan = planRun({ dir, models: PILOT, maxRequests: 30 });
+  const plan = planRun({ dir, models: PILOT, stages: STAGES, maxRequests: 30 });
   for (const p of plan) assert.deepEqual([p.planned_requests, p.cap, p.left, p.already_sent], [11, 30, 30, 0]);
   assert.ok(plan[0].cloudflare_units_limit > 1000 && plan[1].cloudflare_units_limit === null);
   const text = formatPlan({ runId: "pilot-1", dir, plan });
   assert.match(text, /11 requests, and at most 30 with retries \(cap 30/);
   assert.match(text, /Total: 33 requests planned, at most 90 with retries/);
   assert.ok(text.includes(dir) && text.includes("pilot-1"));
-  assert.match(formatPlan({ runId: "x", dir, plan: planRun({ dir, models: [M], maxRequests: 4 }) }), /WARNING: the cap leaves 4/);
+  assert.match(formatPlan({ runId: "x", dir, plan: planRun({ dir, models: [M], stages: STAGES, maxRequests: 4 }) }), /WARNING: the cap leaves 4/);
 });
 
 // ---------- web sources ----------
@@ -1012,7 +1014,7 @@ test("summary: one row for each model, failures as failures, no total", async ()
   });
   const md = writeSummary(dir, buildResultsJson(dir));
   const row = (m) => md.split("\n").find((l) => l.startsWith(`| ${m} |`));
-  assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable \| not reported \| \d+ of 30 \|$/);
+  assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable( \| not run){4} \| not reported \| \d+ of 30 \|$/);
   assert.match(row(M), /\| not run \| not run \| 100\/100 \| not run \| failed: cut off \|/);
   assert.doesNotMatch(md, /\b0\/100/);
   assert.match(md, /deepseek-v4\.1-flash-1214: retries among its requests: \d+/);
@@ -1027,7 +1029,9 @@ test("summary: one row for each model, failures as failures, no total", async ()
 
 // ---------- the command ----------
 
-const cli = (args, port = 9, cwd = os.tmpdir(), env = {}) => new Promise((resolve) => {
+// a port where nothing listens: on some machines low ports such as 9 are filtered, so a connection there waits instead of being refused
+const CLOSED = await new Promise((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
+const cli = (args, port = CLOSED, cwd = os.tmpdir(), env = {}) => new Promise((resolve) => {
   const child = spawn("bash", [path.join(ROOT, "commands", "model-test", "run.sh"), ...args], { cwd, env: { PATH: process.env.PATH, HOME: tmp("home"), GC_FREEROUTER_PORT: String(port), ...env } });
   let out = "";
   let err = "";
@@ -1060,7 +1064,7 @@ test("command: a model of the catalogue that costs money is refused", async () =
   for (const cost of ["inputCostUsd", "outputCostUsd"]) {
     const file = path.join(out, `${cost}.mjs`);
     fs.writeFileSync(file, `import { PROVIDERS } from ${JSON.stringify(new URL("../src/catalog.mjs", import.meta.url).href)};\nPROVIDERS.google.models.find((m) => m.id === "gemini-3.5-flash").${cost} = 0.01;\n`);
-    const r = await cli(["run", "--models", M, "--stages", "press", "--out", path.join(out, cost)], 9, os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
+    const r = await cli(["run", "--models", M, "--stages", "press", "--out", path.join(out, cost)], CLOSED, os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
     assert.equal(r.code, 2, r.err);
     assert.match(r.err, /is not free/);
     assert.ok(!fs.existsSync(path.join(out, cost)));
@@ -1100,7 +1104,8 @@ test("command: help, plan first, run, resume and report", async () => {
     assert.match(fs.readFileSync(path.join(dir, "summary.md"), "utf8"), /## Judge scores/);
     const results = JSON.parse(fs.readFileSync(path.join(dir, "results.json"), "utf8"));
     assert.equal(results.models.find((m) => m.model === A).judge.press.would_publish, "yes");
-    assert.deepEqual(new Set(Object.values(results.fixture_revision)), new Set([2]));
+    const part1 = ["selfguide-v1", "research-v1", "analyse-v1", "decide-v1", "press-v1"];
+    assert.deepEqual(new Set(part1.map((id) => results.fixture_revision[id])), new Set([2]));
   });
 });
 
