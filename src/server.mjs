@@ -59,6 +59,20 @@ async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   return JSON.parse(rawBody || "{}");
 }
 
+const PUBLIC_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "public");
+const CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'";
+const STATIC_MIME = {
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
 export function createRouterServer(options = {}) {
   const envFilePath = options.envFilePath || DEFAULT_ENV_FILE;
   const ledgerFilePath = options.ledgerFilePath || DEFAULT_LEDGER_FILE;
@@ -147,6 +161,33 @@ export function createRouterServer(options = {}) {
       return;
     }
 
+    if (req.method === "GET" || req.method === "HEAD") {
+      const rawPath = url.pathname || "/";
+      if (rawPath.startsWith("/cockpit/")) {
+        const rel = decodeURIComponent(rawPath.slice("/cockpit/".length));
+        const safeRel = path.normalize(rel).replace(/^(\.\.(\/|$))+/, "");
+        const filePath = path.join(PUBLIC_DIR, safeRel);
+        if (!filePath.startsWith(PUBLIC_DIR)) {
+          res.writeHead(403); res.end(); return;
+        }
+        const ext = path.extname(filePath).toLowerCase();
+        const mime = STATIC_MIME[ext];
+        if (mime && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const body = req.method === "HEAD" ? "" : fs.readFileSync(filePath);
+          res.writeHead(200, {
+            "content-type": mime,
+            "cache-control": "no-cache",
+            "content-security-policy": CSP,
+          });
+          res.end(body);
+          return;
+        }
+        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+        res.end("not found");
+        return;
+      }
+    }
+
     try {
       if (
         (req.method === "GET" || req.method === "HEAD") &&
@@ -154,7 +195,7 @@ export function createRouterServer(options = {}) {
           (pathname === "/v1" &&
             String(req.headers.accept || "").includes("text/html")))
       ) {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": CSP });
         res.end(req.method === "HEAD" ? "" : renderDashboardHtml());
         return;
       }

@@ -1095,19 +1095,33 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
 
     // v2.1.0 / v2.2.0 header & Google Fonts
     assert.match(html, /gc-free-router v2\.3\.2/);
-    assert.match(html, /Space\+Grotesk/);
-    assert.match(html, /Saira/);
-    assert.match(html, /IBM\+Plex\+Mono/);
 
-    // Authentic Gas City --gc-* Steampunk-Glassmorphic + Burnished-Gold tokens
-    assert.match(html, /--gc-navy-900:\s*#050912/);
-    assert.match(html, /--gc-navy-880:\s*#0a1422/);
-    assert.match(html, /--gc-gold-300:\s*#f2d995/);
-    assert.match(html, /--gc-gold-400:\s*#d7b35d/);
-    assert.match(html, /--gc-gold-600:\s*#a97e37/);
-    assert.match(html, /\.glass-panel\s*\{/);
-    assert.match(html, /backdrop-filter:\s*blur\(14px\)/);
-    assert.match(html, /localStorage\.getItem\(['"]gascity:theme['"]\)/);
+    const cssParts = [];
+    for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","cockpit.css"]) {
+      const r = await fetch(`http://127.0.0.1:${port}/cockpit/${f}`);
+      assert.equal(r.status, 200, `served /cockpit/${f} must be fetchable`);
+      cssParts.push(await r.text());
+    }
+    const css = cssParts.join("\n");
+    assert.match(css, /"Space Grotesk"/);
+    assert.match(css, /Saira/);
+    assert.match(css, /"IBM Plex Mono"/);
+    assert.match(css, /--gc-navy-900:\s*#050912/);
+    assert.match(css, /--gc-navy-880:\s*#0a1422/);
+    assert.match(css, /--gc-gold-300:\s*#f2d995/);
+    assert.match(css, /--gc-gold-400:\s*#d7b35d/);
+    assert.match(css, /--gc-gold-600:\s*#a97e37/);
+    assert.match(css, /\.gc-glass\s*\{/);
+    assert.match(css, /backdrop-filter:\s*blur\(var\(--gc-glass-blur\)\)/);
+
+    const initResp = await fetch(`http://127.0.0.1:${port}/cockpit/theme-init.js`);
+    assert.equal(initResp.status, 200);
+    assert.match(await initResp.text(), /localStorage\.getItem\(['"]gascity:theme['"]\)/);
+
+    const jsResp = await fetch(`http://127.0.0.1:${port}/cockpit/cockpit.js`);
+    assert.equal(jsResp.status, 200);
+    const js = await jsResp.text();
+    const combined = html + js;
 
     // Clickable plain-English jargon tooltip terms + Quality Gate + Plain-English Rationale
     for (const term of [
@@ -1121,7 +1135,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
       "Plain-English Rationale",
       "gc.run_target",
     ]) {
-      assert.ok(html.includes(term), `Cockpit HTML must include '${term}'`);
+      assert.ok(combined.includes(term), `Cockpit assets must include '${term}'`);
     }
   } finally {
     await stopServer(server);
@@ -1346,11 +1360,15 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     const resp = await fetch(`http://127.0.0.1:${port}/`);
     assert.equal(resp.status, 200);
     const html = await resp.text();
-    assert.match(html, /Unknown since reset/);
     assert.ok(!html.includes("Sync Claude Usage"), "must not still say Sync Claude Usage");
 
-    const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-    const rendered = renderDashboardHtml();
+    const { readFileSync: rf } = await import("node:fs");
+    const { resolve: rl } = await import("node:path");
+    const cockpitJs = rf(rl(import.meta.dirname, "../public/cockpit.js"), "utf8");
+    const cockpitCss = rf(rl(import.meta.dirname, "../public/cockpit.css"), "utf8");
+    assert.match(cockpitJs, /Unknown since reset/);
+
+    const rendered = cockpitJs;
 
     // Issue 4: dictionary keys exist and triggers match; no CC-TS
     const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
@@ -1362,7 +1380,10 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
       assert.ok(!String(info.body).includes("CC-TS"), `dictionary body for ${key} must not mention CC-TS`);
     }
-    for (const m of rendered.matchAll(/showJargon\('([^']+)'/g)) {
+    for (const m of html.matchAll(/data-jargon="([^"\']+)"/g)) {
+      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
+    }
+    for (const m of cockpitJs.matchAll(/data-jargon="([^"\']+)"/g)) {
       assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
     }
     // R2: badge output for every gate must carry a data-jargon key that exists in the dictionary
@@ -1376,12 +1397,12 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
       assert.ok(html.includes("data-jargon=\"" + expected + "\""), `badge for ${gate} must carry data-jargon="${expected}"`);
       assert.ok(JARGON_DICTIONARY[expected], `dictionary missing badge key ${expected}`);
     }
-    assert.match(rendered, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
+    assert.match(cockpitCss, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
 
     // Issue 5: no inline JSON-in-handler; copy path is data-snippet
     assert.ok(!/onclick="[^"]*' \+ JSON\.stringify\(/.test(rendered), "inline JSON must not be spliced into onclick");
     assert.match(rendered, /data-snippet=/);
-    assert.match(rendered, /copyRawText\(this\.dataset\.snippet, this\)/);
+    assert.match(rendered, /copyRawText\([^,]*dataset\.snippet[^,]*,[^)]*\)/);
     assert.match(rendered, /execCommand\("copy"\)/);
     const copyHelpers = rendered.slice(rendered.indexOf("function copyRawText"), rendered.indexOf("function copyTextEl"));
     assert.ok(!copyHelpers.includes(".catch(() => {})"), "copy helpers must not swallow errors silently");
@@ -1402,7 +1423,7 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     const badgeEnd = rendered.indexOf("function fmtCountdownMs");
     const badgeSeg = rendered.slice(badgeStart, badgeEnd);
     assert.ok(badgeSeg.length > 0, "renderToleranceBadge must exist");
-    assert.match(badgeSeg, /showJargon\(/);
+    assert.match(badgeSeg, /jargon-term/);
 
     // Issue 3: groupProviders ordering
     const groupMatch = rendered.match(/function groupProviders\(list\)[\s\S]*?\n      \}/);
@@ -1526,21 +1547,41 @@ test("26. formatSubscriptionBucket prints unknown since reset for null figures",
 test("27. Chips group providers in view order with waiting state (B2)", async () => {
   const { renderDashboardHtml } = await import("../src/dashboard.mjs");
   const html = renderDashboardHtml();
-  assert.ok(html.includes("In use"), "chip groups render the In use group");
-  assert.ok(html.includes("Ready but not used"), "chip groups render the Ready group");
-  assert.ok(html.includes("Pending – add a key"), "chip groups render the Pending group");
-  assert.ok(html.includes("WAITING ("), "chips show waiting in plain words");
-  assert.ok(html.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
+  const js = await import("node:fs").then((fs) => fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8"));
+  const combined = html + "\n" + js;
+  assert.ok(combined.includes("In use"), "chip groups render the In use group");
+  assert.ok(combined.includes("Ready but not used"), "chip groups render the Ready group");
+  assert.ok(combined.includes("Pending – add a key"), "chip groups render the Pending group");
+  assert.ok(combined.includes("WAITING ("), "chips show waiting in plain words");
+  assert.ok(combined.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
   assert.ok(!html.includes("aud-filter-project\\').value="), "no inline splice of project names into handlers");
 });
 
-test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors in emitted page)", async () => {
+test("25b. public/gcds matches its manifest.json (no local edits)", async () => {
+  const crypto = await import("node:crypto");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const gcdsDir = new URL("../public/gcds/", import.meta.url);
+  const manifest = JSON.parse(fs.readFileSync(new URL("manifest.json", gcdsDir), "utf8"));
+  for (const [rel, expected] of Object.entries(manifest.files)) {
+    const actual = crypto.createHash("sha256").update(fs.readFileSync(new URL(rel, gcdsDir))).digest("hex");
+    assert.equal(actual, expected, `gcds/${rel} does not match manifest.json`);
+  }
+});
+
+test("25. Served page has no inline scripts or styles and no remote URLs", async () => {
   const { renderDashboardHtml } = await import("../src/dashboard.mjs");
   const html = renderDashboardHtml();
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-  assert.ok(scripts.length >= 1, "expected at least one <script> block");
-  for (const src of scripts) {
-    new Function(src); // throws on syntax error
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), "no inline <script> blocks allowed");
+  assert.ok(!/<style/i.test(html), "no inline <style> blocks allowed");
+  assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(html), "no remote URLs in emitted page");
+  const scriptSrc = [...html.matchAll(/<script[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(scriptSrc.includes("/cockpit/theme-init.js"), "theme-init.js is referenced");
+  assert.ok(scriptSrc.includes("/cockpit/cockpit.js"), "cockpit.js is referenced");
+  for (const src of scriptSrc) {
+    const file = new URL(`../public${src.replace(/^\/cockpit/, "")}`, import.meta.url);
+    const js = await import("node:fs").then((fs) => fs.readFileSync(file, "utf8"));
+    new Function(js); // throws on syntax error
   }
 });
 
