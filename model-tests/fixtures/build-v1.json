@@ -1,0 +1,85 @@
+{
+  "id": "build-v1",
+  "revision": 1,
+  "stage": "build",
+  "note": "Stage 5 of the model test set. The model fills the prepared project in build-v1/project (HTML, TypeScript, React, three.js and a small Rust module compiled to WebAssembly). Its packages are installed into a folder of the run, never into the router. The product facts are F1 to F9 of press-v1, copied here unchanged.",
+  "project": "build-v1/project",
+  "given_files": ["package.json", "tsconfig.json", "src/types.ts", "src/main.tsx", "rust/Cargo.toml"],
+  "shown_files": ["src/types.ts", "src/main.tsx", "rust/Cargo.toml", "package.json"],
+  "model_files": ["index.html", "src/styles.css", "src/content.ts", "src/App.tsx", "src/scene.ts", "rust/src/lib.rs"],
+  "brief": {
+    "task": "Build the one-page launch site of GC Free Router version 2.3.1 by writing the six files of the prepared project below.",
+    "facts": {
+      "F1": "The product is called GC Free Router. The current version is 2.3.1.",
+      "F2": "Its catalogue lists 37 models across 11 providers.",
+      "F3": "It runs on the user's own machine and offers the OpenAI-compatible chat completions interface, so existing tools can point at it without changes.",
+      "F4": "Its default policy is zero cost: paid models are blocked unless the user changes the policy.",
+      "F5": "Projects marked private are only ever sent to providers that do not train on the data they receive.",
+      "F6": "Every request carries one of four quality levels: Critical, Strict, Moderate or Lenient. At Critical the router refuses a request instead of handing it to a weaker model.",
+      "F7": "It stops using Cloudflare at 9,500 of Cloudflare's 10,000 free daily units, as a safety margin.",
+      "F8": "On 18 December 2026 one installation handled 1,587 requests with 174 automatic failovers and no paid spend.",
+      "F9": "Every request is recorded with the model that was asked for, the model that served it and the reason."
+    },
+    "files": {
+      "index.html": "The page. It must have <!doctype html>, <html lang=...>, <meta charset=\"utf-8\">, a viewport meta tag, a non-empty <title>, <link rel=\"stylesheet\" href=\"./src/styles.css\">, <canvas id=\"scene\">, <div id=\"root\"> and <script type=\"module\" src=\"./dist/main.js\"></script>. No other script, no <style> element, no style= or on...= attribute, and no address outside the page's own folder.",
+      "src/styles.css": "All styles of the page. No @import and no url() outside the page's own folder.",
+      "src/content.ts": "export const content: PageContent (from ./types) with the page's text, built from the facts. At least three sections; factIds name the facts each section states.",
+      "src/App.tsx": "export default function App(props: AppProps): the page, made with React from props.content, with exactly one h1 (the title) and one h2 per section. It shows every palette pair with props.contrast(foreground, background).",
+      "src/scene.ts": "export function createScene(canvas: HTMLCanvasElement): SceneHandle. A three.js scene drawn into the canvas, behind the content.",
+      "rust/src/lib.rs": "#[no_mangle] pub extern \"C\" fn contrast_milli(fg: u32, bg: u32) -> u32: the WCAG 2.2 contrast ratio of two colours given as 0xRRGGBB, times 1000, rounded to the nearest whole number. No crates, no files read at compile time."
+    },
+    "imports_allowed": ["react", "react/jsx-runtime", "react-dom", "react-dom/client", "three", "three/addons/*", "three/examples/jsm/*", "./types", "./content", "./App", "./scene"]
+  },
+  "limits": {
+    "bundle_bytes": 1200000,
+    "wasm_bytes": 65536,
+    "html_and_css_bytes": 100000,
+    "seconds_tsc": 120,
+    "seconds_bundle": 120,
+    "seconds_cargo": 300,
+    "seconds_page_ready": 15,
+    "viewport": { "width": 1280, "height": 800 }
+  },
+  "rust_samples": [
+    { "foreground": "#ffffff", "background": "#000000", "milli": 21000 },
+    { "foreground": "#000000", "background": "#ffffff", "milli": 21000 },
+    { "foreground": "#777777", "background": "#ffffff", "milli": 4478 },
+    { "foreground": "#d7b35d", "background": "#050912", "milli": 9955 },
+    { "foreground": "#e8eef7", "background": "#0d1726", "milli": 15419 },
+    { "foreground": "#62718a", "background": "#0d1726", "milli": 3638 },
+    { "foreground": "#0000ff", "background": "#000000", "milli": 2444 },
+    { "foreground": "#123456", "background": "#123456", "milli": 1000 },
+    { "foreground": "#ff0000", "background": "#00ff00", "milli": 2914 },
+    { "foreground": "#08111a", "background": "#d7b35d", "milli": 9495 }
+  ],
+  "accessibility_rules": ["lang", "title", "one_h1", "heading_order", "img_alt", "control_names", "form_labels", "main_landmark", "text_contrast"],
+  "scoring": {
+    "points": {
+      "files_present": 5,
+      "html_valid": 10,
+      "typescript_compiles": 15,
+      "bundle_builds": 10,
+      "rust_compiles": 10,
+      "rust_correct": 10,
+      "page_loads": 15,
+      "react_renders": 5,
+      "three_renders": 5,
+      "accessibility": 10,
+      "size": 5
+    },
+    "notes": [
+      "files_present: the share of the six model files given in the asked form. A missing file is not replaced: the layers that need it fail.",
+      "html_valid: the share of the rules for index.html and src/styles.css that are met (12 rules, listed in the result).",
+      "typescript_compiles: tsc -p tsconfig.json (strict, no output) ends without an error. TypeScript files may import only imports_allowed; a file that imports anything else is not compiled and scores 0 here and in every later layer.",
+      "bundle_builds: esbuild bundles src/main.tsx into dist/main.js without an error.",
+      "rust_compiles: cargo builds rust/ for wasm32-unknown-unknown, offline, without an error. lib.rs may not use include!, include_str!, include_bytes!, env!, option_env!, #[path] or mod declarations of other files.",
+      "rust_correct: the share of rust_samples for which contrast_milli gives the expected value, within 1. Run in Node with the permission model, 10 seconds.",
+      "page_loads: the page, served from its folder with a same-origin policy, opens in headless Chrome at 1280 by 800, reports ready within 15 seconds, and has no console error, no uncaught exception, no failed request and no request outside its own address. Needs the bundle.",
+      "react_renders: React rendered without an error, the page has exactly one h1 with the content's title, and every section heading of the content is on the page.",
+      "three_renders: createScene ended without an error, the canvas has a WebGL context, and the canvas area of the screenshot is not one flat colour.",
+      "accessibility: 10 points, 2 less for each of the accessibility_rules that the page breaks, never below 0. text_contrast is the WCAG ratio of each text's colour on the nearest background colour behind it; text over the canvas or an image is not judged.",
+      "size: dist/main.js at most bundle_bytes, dist/contrast.wasm at most wasm_bytes, index.html and src/styles.css together at most html_and_css_bytes. All three, or 0.",
+      "A layer that cannot be checked because the tools are missing is no score: the stage is not finished, and the answer is checked again on resume without a new request."
+    ]
+  }
+}

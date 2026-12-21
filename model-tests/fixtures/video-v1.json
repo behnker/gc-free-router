@@ -1,0 +1,80 @@
+{
+  "id": "video-v1",
+  "revision": 1,
+  "stage": "video",
+  "note": "Stage 8 of the model test set: a release video with graphics. A storyboard plus animated scenes written as one HTML page; the runner renders it to an MP4 with headless Chrome and ffmpeg. No footage and no voice. The product facts are F1 to F9 of press-v1, copied here unchanged.",
+  "brief": {
+    "task": "Make a release video of 20 to 40 seconds for GC Free Router version 2.3.1: a storyboard and the animated scenes, as one HTML page.",
+    "facts": {
+      "F1": "The product is called GC Free Router. The current version is 2.3.1.",
+      "F2": "Its catalogue lists 37 models across 11 providers.",
+      "F3": "It runs on the user's own machine and offers the OpenAI-compatible chat completions interface, so existing tools can point at it without changes.",
+      "F4": "Its default policy is zero cost: paid models are blocked unless the user changes the policy.",
+      "F5": "Projects marked private are only ever sent to providers that do not train on the data they receive.",
+      "F6": "Every request carries one of four quality levels: Critical, Strict, Moderate or Lenient. At Critical the router refuses a request instead of handing it to a weaker model.",
+      "F7": "It stops using Cloudflare at 9,500 of Cloudflare's 10,000 free daily units, as a safety margin.",
+      "F8": "On 18 December 2026 one installation handled 1,587 requests with 174 automatic failovers and no paid spend.",
+      "F9": "Every request is recorded with the model that was asked for, the model that served it and the reason."
+    }
+  },
+  "files": ["storyboard.json", "video.html"],
+  "frame": { "width": 1280, "height": 720, "fps": 12 },
+  "duration_seconds": { "min": 20, "max": 40 },
+  "render_tolerance_seconds": 0.5,
+  "min_distinct_frames": 12,
+  "text": { "min_px": 28, "contrast": 4.5, "background_share": 0.9 },
+  "storyboard_schema": {
+    "type": "object",
+    "required": ["title", "scenes"],
+    "properties": {
+      "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+      "scenes": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 8,
+        "items": {
+          "type": "object",
+          "required": ["id", "duration_seconds", "on_screen_text", "visual"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+            "duration_seconds": { "type": "number", "minimum": 2, "maximum": 15 },
+            "on_screen_text": { "type": "array", "minItems": 1, "maxItems": 4, "items": { "type": "string", "minLength": 1, "maxLength": 80 } },
+            "visual": { "type": "string", "minLength": 3, "maxLength": 400 }
+          }
+        }
+      }
+    }
+  },
+  "page_contract": [
+    "video.html is one self-contained page: CSS and JavaScript inside it, nothing loaded from anywhere else (no fonts, images or scripts from outside, no network).",
+    "The frame is 1280 by 720 pixels: the page fills exactly that.",
+    "Scenes follow each other in the order and with the durations of the storyboard, starting at 0 seconds. The element that holds a scene has data-scene=\"<the scene's id>\" and shows that scene's on_screen_text, word for word, while the scene runs.",
+    "Time is set from outside: the page defines window.seek = function (seconds) { ... } that shows the frame at that moment, at once and without waiting. CSS animations are allowed too: before each frame they are paused and set to the same moment. Timers and requestAnimationFrame loops are not run.",
+    "Every text on screen uses a solid colour, at least 28 px high, with a contrast of at least 4.5:1 to what is behind it."
+  ],
+  "scoring": {
+    "points": {
+      "storyboard_valid": 10,
+      "duration_in_range": 10,
+      "renders": 15,
+      "animated": 5,
+      "text_shown": 15,
+      "text_size": 15,
+      "text_contrast": 15,
+      "facts_only": 10,
+      "no_errors": 5
+    },
+    "notes": [
+      "storyboard_valid: storyboard.json is one JSON object that is valid against storyboard_schema. 10 points with no error, 4 points less for each error, never below 0. Without a usable list of scenes (every scene with an id and a positive duration) the video is not rendered, and every other item scores 0.",
+      "duration_in_range: the sum of the scene durations is from 20 to 40 seconds.",
+      "renders: the page opens in headless Chrome at 1280 by 720, every frame is taken at 12 frames per second, and ffmpeg makes an MP4 whose length ffprobe reads within 0.5 seconds of the storyboard's.",
+      "animated: the rendered frames contain at least 12 different pictures.",
+      "text_shown: at the middle of each scene, its data-scene element is visible and every on_screen_text of the scene is visible on the page (case, spaces and punctuation ignored). The share of scenes.",
+      "text_size: at the middle of each scene, every visible text is at least 28 px high as drawn (font size times the element's scale). The share of scenes.",
+      "text_contrast: at the middle of each scene, the frame is taken with and without the text. For each visible text, at least 90% of the pixels behind it give a WCAG contrast of 4.5:1 or more with the text colour. A text without a solid colour fails. The share of scenes.",
+      "facts_only: no number on screen (at the scene middles) or in the storyboard's on_screen_text that is not in the facts; numbers are read as in press-v1. Fact ids are not numbers.",
+      "no_errors: no console error, no uncaught exception and no request outside the page while it loads and renders.",
+      "If headless Chrome or ffmpeg is missing or breaks, there is no score: the stage is not finished, and the answer is checked again on resume without a new request."
+    ]
+  }
+}
