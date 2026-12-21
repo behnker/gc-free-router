@@ -662,7 +662,9 @@ export function recommendModels({
         ? (liveModel ? liveModel.cooldownSec > 0 : live.cooldownRemainingSec > 0) ||
           Boolean(live.quotaExhaustedUntilReset)
         : false;
-      const isReadyNow = isConfigured && !isCoolingDown;
+      // A refusal that needs action (wrong permission, paid plan needed...) does not end with a cooldown.
+      const isRefused = Boolean(liveModel?.refusal?.needsAction);
+      const isReadyNow = isConfigured && !isCoolingDown && !isRefused;
 
       const cityProv =
         effectiveTolerance === "critical"

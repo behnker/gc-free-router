@@ -21,6 +21,19 @@ import {
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
+import { REFUSAL_STATUSES, describeRefusal, formatRefusalStep } from "./refusal.mjs";
+
+// Reads at most 4 KB of an error answer, and gives up after a few seconds: the reason is wanted, not a wait.
+async function readErrorBody(resp, controller, ms = 5000) {
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return (await resp.text()).slice(0, 4096);
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function sanitizeHeaderAscii(value) {
   return String(value || "")
@@ -270,8 +283,11 @@ export function buildStatusPayload(
         tierClass: m.tierClass || "standard",
         criticalEligible: Boolean(m.criticalEligible),
         cooldownSec: p.id === "cloudflare" && cfCapReached ? Math.max(cd, utcResetSec) : cd,
+        refusal: ledger.getRefusal(p.id, m.id),
+        excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
       };
     });
+    const providerRefusals = modelStatuses.filter((m) => m.refusal && m.refusal.needsAction);
     const activeCooldownMin =
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
@@ -318,6 +334,9 @@ export function buildStatusPayload(
       cooldownRemainingSec: activeCooldownMin,
       quotaExhaustedUntilReset: p.id === "cloudflare" && cfCapReached,
       lastCooldownReason: pState.lastCooldownReason || null,
+      // Refusals that do not end by themselves: a problem to solve, not a rest.
+      needsAction: providerRefusals.length > 0,
+      refusedModels: providerRefusals.length,
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
@@ -378,6 +397,20 @@ export function buildStatusPayload(
     auditSummary: extras.auditSummary || null,
     discoveryLastSyncedAt: extras.discoveryLastSyncedAt || null,
     providers,
+    problemsToSolve: ledger.listRefusals({ needsActionOnly: true }).map((r) => ({
+      compositeId: r.compositeId,
+      providerId: r.providerId,
+      status: r.status,
+      code: r.code,
+      message: r.message,
+      kind: r.kind,
+      viaGateway: r.viaGateway,
+      excludedFromFreeRings: ledger.isExcludedFromFreeRings(r.providerId, r.modelId, nowMs),
+      hint: r.hint,
+      count: r.count,
+      firstAt: r.firstAt,
+      lastAt: r.lastAt,
+    })),
     recentEvents: ledger.state.recentEvents.slice(-15),
   };
 }
@@ -570,6 +603,14 @@ export async function handleChatCompletions({
       discoveryStore.isRetiredUpstream(provider.id, model.id)
     ) {
       return "skipped(retired-upstream)";
+    }
+    // A model that needs a paid plan has left the free rings; asking for it by name still tries it.
+    if (
+      !isPaid &&
+      resolved.isVirtual &&
+      ledger.isExcludedFromFreeRings(provider.id, model.id, Date.now())
+    ) {
+      return "skipped(paid-plan-required)";
     }
     const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, Date.now());
     if (cdSec > 0) {
@@ -943,8 +984,15 @@ export async function handleChatCompletions({
             (upstreamResp.status === 401 && provider.id !== "cloudflare"))
         ) {
           ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+          const gwRefusal = describeRefusal({
+            status: upstreamResp.status,
+            bodyText: await readErrorBody(upstreamResp, controller),
+            env,
+            providerId: provider.id,
+            viaGateway: true,
+          });
           failoverTrail.push(
-            `${provider.id}/cf-gateway:http-${upstreamResp.status}-fallback-direct`
+            `${provider.id}/cf-gateway:${formatRefusalStep(gwRefusal)}-fallback-direct`
           );
           continue;
         }
@@ -989,21 +1037,29 @@ export async function handleChatCompletions({
           break;
         }
 
-        if (
-          upstreamResp.status >= 500 ||
-          upstreamResp.status === 401 ||
-          upstreamResp.status === 402 ||
-          upstreamResp.status === 403 ||
-          upstreamResp.status === 404
-        ) {
-          const coolSec = upstreamResp.status >= 500 ? 30 : 300;
+        if (upstreamResp.status >= 500) {
+          ledger.markCooldown(provider.id, model.id, 30, `http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          break;
+        }
+
+        if (REFUSAL_STATUSES.has(upstreamResp.status)) {
+          // Keep the provider's own reason (code and a short message, never a key or account id).
+          const refusal = describeRefusal({
+            status: upstreamResp.status,
+            bodyText: await readErrorBody(upstreamResp, controller),
+            env,
+            providerId: provider.id,
+            viaGateway: useGateway,
+          });
+          ledger.recordRefusal(provider.id, model.id, refusal);
           ledger.markCooldown(
             provider.id,
             model.id,
-            coolSec,
-            `http-${upstreamResp.status}`
+            300,
+            `http-${upstreamResp.status}${refusal.code ? `-code-${refusal.code}` : ""}:${refusal.kind}`
           );
-          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:${formatRefusalStep(refusal)}`);
           break;
         }
 

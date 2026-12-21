@@ -203,6 +203,8 @@ async function runStatus() {
     if (p.configured) {
       if (p.quotaExhaustedUntilReset) {
         stateStr = "DAILY CAP HIT";
+      } else if (p.needsAction) {
+        stateStr = `REFUSED ${p.refusedModels}/${p.models.length}`;
       } else if (p.cooldownRemainingSec > 0) {
         stateStr = `COOLDOWN ${p.nextResetHuman}`;
       } else {
@@ -220,6 +222,31 @@ async function runStatus() {
     );
   }
   console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
+  printProblemsToSolve(output.problemsToSolve);
+}
+
+// One block per refused model: what the provider said, and what to do. It does not end by waiting.
+function describeProblem(r) {
+  const code = r.code ? ` code ${r.code}` : "";
+  const via = r.viaGateway ? " via AI Gateway" : "";
+  const msg = r.message ? ` "${r.message}"` : "";
+  return {
+    head: `${r.compositeId}: HTTP ${r.status}${code}${via} (${r.kind})${msg}`,
+    seen: `seen ${r.count}x, last ${r.lastAt}${r.excludedFromFreeRings ? "; left out of the free rings" : ""}`,
+    hint: r.hint,
+  };
+}
+
+function printProblemsToSolve(problems) {
+  if (!Array.isArray(problems) || problems.length === 0) return;
+  console.log("");
+  console.log(`PROBLEMS TO SOLVE (${problems.length} refused model${problems.length === 1 ? "" : "s"}; these do not end by waiting):`);
+  for (const r of problems) {
+    const d = describeProblem(r);
+    console.log(`  ! ${d.head}`);
+    console.log(`      ${d.seen}`);
+    console.log(`      what to do: ${d.hint}`);
+  }
 }
 
 async function runModels() {
@@ -308,6 +335,22 @@ async function runDoctor() {
   });
 
   const daemon = await fetchDaemonStatus(daemonPort);
+  const problems = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)
+    ? daemon.payload.problemsToSolve
+    : buildStatusPayload(env, new QuotaLedger(DEFAULT_LEDGER_FILE)).problemsToSolve;
+  checks.push({
+    name: "provider-refusals",
+    ok: problems.length === 0,
+    detail:
+      problems.length === 0
+        ? "no provider refuses a model (HTTP 401/402/403/404)"
+        : problems
+            .map((r) => {
+              const d = describeProblem(r);
+              return `${d.head}; ${d.seen}; what to do: ${d.hint}`;
+            })
+            .join("\n    "),
+  });
   checks.push({
     name: "local-daemon",
     ok: true,

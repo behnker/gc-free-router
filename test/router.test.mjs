@@ -3449,6 +3449,208 @@ test("96. An internal error after the answer has begun does not end the process"
   await assertStillServing(rig, NV_ULTRA);
 });
 
+// ---- gfr-0yl: a refusal (401/402/403/404) keeps the provider's reason, and one that cannot end by itself is a problem ----
+
+const FAKE_CF_ACCOUNT = "0123456789abcdef0123456789abcdef";
+const cfRefusal = (code, message, status = 403) => ({
+  status,
+  text: JSON.stringify({ success: false, result: null, errors: [{ code, message }], messages: [] }),
+});
+
+test("100. describeRefusal keeps code and a short message, never a key, account id or e-mail", async () => {
+  const { describeRefusal, formatRefusalStep, MAX_MESSAGE_CHARS } = await import("../src/refusal.mjs");
+  const env = { CLOUDFLARE_API_TOKEN: "test-token-123", CLOUDFLARE_ACCOUNT_ID: FAKE_CF_ACCOUNT };
+  const r = describeRefusal({
+    status: 403,
+    env,
+    providerId: "cloudflare",
+    bodyText: JSON.stringify({
+      errors: [
+        {
+          code: 10000,
+          message: `Authentication error: token test-token-123 (Bearer abc.def) on accounts/${FAKE_CF_ACCOUNT} for ops@example.com – Zugriff verweigert ü gsk_${"A".repeat(24)}`,
+        },
+      ],
+    }),
+  });
+  assert.equal(r.code, "10000");
+  assert.equal(r.kind, "permission");
+  assert.equal(r.needsAction, true);
+  assert.equal(r.excludeFromFreeRings, false);
+  for (const leak of ["test-token-123", FAKE_CF_ACCOUNT, "ops@example.com", "abc.def", "gsk_"]) {
+    assert.ok(!r.message.includes(leak), `message leaks ${leak}: ${r.message}`);
+  }
+  assert.match(r.message, /^Authentication error: token \[redacted\] \(\[redacted\]\) on accounts\/\[id\] for \[email\] - Zugriff verweigert \[redacted\]$/);
+  assert.match(r.hint, /Workers AI/);
+  assert.equal(formatRefusalStep(r), `http-403(code=10000 kind=permission "${r.message}")`);
+  assert.match(formatRefusalStep(r), /^[\x20-\x7E]+$/);
+
+  const long = describeRefusal({ status: 403, bodyText: JSON.stringify({ errors: [{ code: 1, message: "word ".repeat(200) }] }) });
+  assert.ok(long.message.length <= MAX_MESSAGE_CHARS && long.message.endsWith("..."));
+
+  const kinds = [
+    [403, { errors: [{ code: 5016, message: "x" }] }, "terms-not-accepted", true, false],
+    [403, { errors: [{ code: 5018, message: "x" }] }, "model-not-available", true, false],
+    [403, { errors: [{ code: 5035, message: "x" }] }, "paid-plan-required", true, true],
+    [403, { errors: [{ code: 7, message: "This model requires a Workers Paid plan" }] }, "paid-plan-required", true, true],
+    [402, { error: { message: "Insufficient credits" } }, "payment-required", true, false],
+    [403, { error: { code: 403, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded" } }, "quota", false, false],
+    [403, [{ error: { code: 403, status: "PERMISSION_DENIED", message: "Method doesn't allow unregistered callers" } }], "permission", true, false],
+    [404, { error: { message: "The model does not exist" } }, "model-not-available", true, false],
+    [401, "plain text", "permission", true, false],
+    [403, { message: "Something odd" }, "refused", true, false],
+  ];
+  for (const [status, body, kind, needsAction, exclude] of kinds) {
+    const d = describeRefusal({ status, bodyText: typeof body === "string" ? body : JSON.stringify(body) });
+    assert.deepEqual([d.kind, d.needsAction, d.excludeFromFreeRings], [kind, needsAction, exclude], JSON.stringify(body));
+  }
+  const google = describeRefusal({ status: 403, bodyText: JSON.stringify([{ error: { code: 403, status: "PERMISSION_DENIED", message: "m" } }]) });
+  assert.equal(google.code, "PERMISSION_DENIED");
+  const html = describeRefusal({ status: 403, bodyText: "<html><head><title>Access denied | Error 1020</title></head><body>x</body></html>" });
+  assert.equal(html.message, "Access denied | Error 1020");
+});
+
+test("101. A Cloudflare 403 keeps its reason in the failover trail, the audit log, the ledger and /v1/status", async (t) => {
+  const { buildStatusPayload } = await import("../src/router.mjs");
+  const rig = await spreadRig(t, {
+    keys: ["cloudflare"],
+    ovh: false,
+    env: { CLOUDFLARE_ACCOUNT_ID: FAKE_CF_ACCOUNT },
+    behave: (provider) =>
+      provider === "cloudflare" ? cfRefusal(10000, `Authentication error (key test-key, account ${FAKE_CF_ACCOUNT})`) : {},
+  });
+  const resp = await rig.ask(CF_DEEPSEEK);
+  assert.notEqual(resp.status, 200);
+  const step = `${CF_DEEPSEEK}:http-403(code=10000 kind=permission "Authentication error (key [redacted], account [redacted])")`;
+  assert.ok(rig.audit().at(-1).failoverTrail.includes(step), JSON.stringify(rig.audit().at(-1).failoverTrail));
+  assert.ok(!fs.readFileSync(rig.ledgerFile, "utf8").includes(FAKE_CF_ACCOUNT));
+  assert.ok(!fs.readFileSync(rig.ledgerFile, "utf8").includes("test-key"));
+
+  const refusal = rig.ledger.getRefusal("cloudflare", CF_DEEPSEEK.slice("cloudflare/".length));
+  assert.equal(refusal.status, 403);
+  assert.equal(refusal.count, 1);
+  assert.equal(rig.ledger.getCooldownRemainingSec("cloudflare", refusal.modelId) > 0, true);
+
+  const status = buildStatusPayload({ CLOUDFLARE_API_TOKEN: "x", CLOUDFLARE_ACCOUNT_ID: FAKE_CF_ACCOUNT }, rig.ledger);
+  const cf = status.providers.find((p) => p.id === "cloudflare");
+  assert.equal(cf.needsAction, true);
+  assert.equal(cf.refusedModels, 1);
+  assert.equal(status.problemsToSolve.length, 1);
+  const [problem] = status.problemsToSolve;
+  assert.deepEqual(
+    [problem.compositeId, problem.status, problem.code, problem.kind, problem.excludedFromFreeRings],
+    [CF_DEEPSEEK, 403, "10000", "permission", false]
+  );
+  assert.match(problem.hint, /save-cloudflare-key/);
+  assert.ok(!JSON.stringify(status.problemsToSolve).includes(FAKE_CF_ACCOUNT));
+
+  // The cooldown ends after 5 minutes, the problem does not: a second refusal is counted on the same entry.
+  rig.clearCooldowns();
+  await rig.ask(CF_DEEPSEEK);
+  assert.equal(rig.ledger.getRefusal("cloudflare", refusal.modelId).count, 2);
+  // An answer solves it.
+  rig.clearCooldowns();
+  rig.behave = () => ({});
+  assert.equal((await rig.ask(CF_DEEPSEEK)).status, 200);
+  assert.equal(rig.ledger.getRefusal("cloudflare", refusal.modelId), null);
+  assert.equal(buildStatusPayload({}, rig.ledger).problemsToSolve.length, 0);
+});
+
+test("102. A model that needs the paid plan leaves the free rings; asking for it by name tries it again", async (t) => {
+  const rig = await spreadRig(t, {
+    keys: ["cloudflare", "nvidia"],
+    ovh: false,
+    behave: (provider) => (provider === "cloudflare" ? cfRefusal(5035, "This model requires a paid plan") : {}),
+  });
+  const cfModel = CF_DEEPSEEK.slice("cloudflare/".length);
+  await rig.ask(CF_DEEPSEEK);
+  assert.equal(rig.ledger.isExcludedFromFreeRings("cloudflare", cfModel), true);
+  assert.equal(rig.audit().at(-1).costUsd, 0);
+
+  rig.clearCooldowns();
+  rig.hits.length = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const r = await rig.ask("gc-free-coding", { agent: `p${i}` });
+    assert.equal(r.status, 200);
+    assert.notEqual(r.served, CF_DEEPSEEK);
+  }
+  assert.ok(!rig.hits.includes(CF_DEEPSEEK), JSON.stringify(rig.hits));
+  assert.ok(
+    rig.audit().some((e) => (e.failoverTrail || []).includes(`${CF_DEEPSEEK}:skipped(paid-plan-required)`)),
+    "the skip is written in the trail"
+  );
+  // Never a paid fallback: nothing cost money.
+  assert.ok(rig.audit().every((e) => e.costUsd === 0));
+
+  // By name it is tried, and once it answers it is back in the rings.
+  rig.behave = () => ({});
+  assert.equal((await rig.ask(CF_DEEPSEEK)).status, 200);
+  assert.equal(rig.ledger.isExcludedFromFreeRings("cloudflare", cfModel), false);
+});
+
+test("103. A refusal that needs action outlives the UTC day; a used-up allowance does not", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-103-"));
+  const file = path.join(tmpDir, "ledger.json");
+  const day1 = Date.UTC(2026, 11, 18, 23, 0, 0);
+  const ledger = new QuotaLedger(file);
+  ledger.ensureCurrentUtcDay(day1);
+  ledger.recordRefusal("cloudflare", "m1", { status: 403, code: "5035", kind: "paid-plan-required", needsAction: true, excludeFromFreeRings: true }, day1);
+  ledger.recordRefusal("google", "g1", { status: 403, code: "RESOURCE_EXHAUSTED", kind: "quota", needsAction: false, excludeFromFreeRings: false }, day1);
+  ledger.markCooldown("cloudflare", "m1", 300, "http-403", day1);
+
+  const day2 = day1 + 2 * 60 * 60 * 1000;
+  ledger.ensureCurrentUtcDay(day2);
+  assert.equal(ledger.getCooldownRemainingSec("cloudflare", "m1", day2), 0);
+  assert.equal(ledger.isExcludedFromFreeRings("cloudflare", "m1", day2), true);
+  assert.equal(ledger.getRefusal("google", "g1"), null);
+
+  // From disk on a later day as well, until it is a week old.
+  const reread = new QuotaLedger(file);
+  reread.reloadFromDisk(day2 + 24 * 60 * 60 * 1000);
+  assert.equal(reread.listRefusals({ needsActionOnly: true }).length, 1);
+  reread.reloadFromDisk(day1 + 8 * 24 * 60 * 60 * 1000);
+  assert.equal(reread.listRefusals().length, 0);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("104. doctor fails and says what to do while a provider refuses a model", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-104-"));
+  const ledgerFile = path.join(tmpDir, "ledger.json");
+  const { describeRefusal } = await import("../src/refusal.mjs");
+  const ledger = new QuotaLedger(ledgerFile);
+  ledger.recordRefusal(
+    "cloudflare",
+    "@cf/zai-org/glm-5.3",
+    describeRefusal({ status: 403, bodyText: JSON.stringify({ errors: [{ code: 5016, message: "Terms not accepted" }] }), providerId: "cloudflare", viaGateway: true })
+  );
+  const closed = http.createServer();
+  const closedPort = await startServer(closed);
+  await stopServer(closed);
+  const run = () => {
+    try {
+      return { code: 0, out: execFileSync(process.execPath, ["src/cli.mjs", "doctor", "--json", "--port", String(closedPort)], {
+        cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), ".."),
+        encoding: "utf8",
+        env: { ...process.env, GC_FREEROUTER_CONFIG_DIR: tmpDir, GC_FREEROUTER_ENV_FILE: path.join(tmpDir, ".env"), GC_FREEROUTER_LEDGER_FILE: ledgerFile },
+      }) };
+    } catch (err) {
+      return { code: err.status, out: err.stdout };
+    }
+  };
+  const failed = run();
+  assert.equal(failed.code, 1);
+  const check = JSON.parse(failed.out).checks.find((c) => c.name === "provider-refusals");
+  assert.equal(check.ok, false);
+  assert.match(check.detail, /cloudflare\/@cf\/zai-org\/glm-5\.3: HTTP 403 code 5016 via AI Gateway \(terms-not-accepted\) "Terms not accepted"/);
+  assert.match(check.detail, /what to do: the model's terms of use were not accepted/);
+
+  ledger.clearRefusal("cloudflare", "@cf/zai-org/glm-5.3");
+  ledger.save();
+  const passed = JSON.parse(run().out).checks.find((c) => c.name === "provider-refusals");
+  assert.equal(passed.ok, true);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
 test("99. No test tried to reach anything but 127.0.0.1", () => {
   assert.deepEqual(outsideCalls, []);
 });
