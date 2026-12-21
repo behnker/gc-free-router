@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Providers · Free Router (mockup)</title>
+<link rel="stylesheet" href="../../../public/gcds/fonts.css">
+<link rel="stylesheet" href="../../../public/gcds/tokens.css">
+<link rel="stylesheet" href="../../../public/gcds/components.css">
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<div class="fr-app">
+  <header class="gc-topbar">
+    <span class="gc-brand"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-freerouter"/></svg>Free Router</span>
+    <div class="fr-topbar-right">
+      <span class="gc-seal">Mockup · GCDS 1.0.0</span>
+      <p class="gc-status-line" data-state="offline"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg><span class="gc-status-line__text">Snapshot, not live · 21 Dec 2026, 23:33 UTC</span></p>
+    </div>
+  </header>
+  <div class="gc-decision-bar" data-state="decisions">
+    <svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg>
+    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: its key needs a permission</span>
+    <a class="gc-decision-bar__open" href="providers.html">Open Providers<svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg></a>
+  </div>
+  <nav class="gc-rail" aria-label="Pages">
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="overview.html" aria-label="Overview"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-city"/></svg><span class="gc-rail__name">Overview</span></a></li>
+        <li><a class="gc-rail__row" href="traffic.html" aria-label="Traffic"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg><span class="gc-rail__name">Traffic</span></a></li>
+        <li><a class="gc-rail__row" href="models.html" aria-label="Models"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg><span class="gc-rail__name">Models</span></a></li>
+        <li><a class="gc-rail__row" href="providers.html" aria-label="Providers" aria-current="page"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><span class="gc-rail__name">Providers</span></a></li>
+    </ul>
+    <p class="gc-rail__label">Other</p>
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="more.html" aria-label="More"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-more"/></svg><span class="gc-rail__name">More</span></a></li>
+        <li><a class="gc-rail__row" href="index.html" aria-label="Page map"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg><span class="gc-rail__name">Page map</span></a></li>
+    </ul>
+    <div class="gc-rail__footer">
+      <p class="gc-status-line" data-state="online"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg><span class="gc-status-line__text">$0.00 spent today</span></p>
+    </div>
+  </nav>
+  <main class="fr-main" id="main">
+    <header class="fr-page-head">
+      <span class="gc-eyebrow">Providers</span>
+      <h1>Which providers can I use, and how much is left?</h1>
+      <p>2 are in use, 2 have a key but are held back by privacy policy, 1 is out of quota, and 6 need a key.</p>
+    </header>
+    <div class="fr-grid">
+      <section class="gc-pane fr-plate fr-span-12" aria-labelledby="h--providers">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h--providers"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg>11 providers</h2><div class="gc-btn-row"><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-refresh"/></svg>Refresh quotas</button><button class="gc-btn gc-btn--primary gc-btn--sm" type="button"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-refresh"/></svg>Sync model lists from 11 providers</button></div></div>
+      <div class="fr-groups">
+        <div>
+        <section class="fr-group" aria-label="In use">
+          <h2><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-online"/></svg>In use<span class="gc-badge gc-badge--success">2</span></h2>
+          <ul class="fr-tiles">
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>NVIDIA</h3><span class="gc-badge gc-badge--success"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-check"/></svg>In use</span></div>
+              <ul class="gc-meta"><li>1,390 today</li><li>Left: not reported</li><li>12 models</li></ul>
+              <p>Limit is per minute (rolling 60 s); no daily figure is sent.</p>
+              <span class="gc-id">nvidia · no training</span>
+            </li>
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>Groq</h3><span class="gc-badge gc-badge--success"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-check"/></svg>In use</span></div>
+              <ul class="gc-meta"><li>1 today</li><li>17 left on gpt-oss-120b</li><li>3 models</li></ul>
+              <p>Count resets at 17:34 UTC. 12,000 tokens a minute is too small for Watcher requests.</p>
+              <span class="gc-id">groq · no training</span>
+            </li>
+          </ul>
+        </section>
+        <section class="fr-group" aria-label="Ready but unused">
+          <h2><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-pause"/></svg>Ready but unused<span class="gc-badge gc-badge--info">2</span></h2>
+          <ul class="fr-tiles">
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>Google</h3><span class="gc-badge gc-badge--info"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-lock"/></svg>Policy</span></div>
+              <ul class="gc-meta"><li>0 today</li><li>Left: not known</li><li>4 models</li></ul>
+              <p>May train on your data, so private projects skip it. Last error: HTTP 503.</p>
+              <span class="gc-id">google · may train</span>
+            </li>
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>OpenRouter</h3><span class="gc-badge gc-badge--info"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-lock"/></svg>Policy</span></div>
+              <ul class="gc-meta"><li>0 today</li><li>Left: not known</li><li>4 models</li></ul>
+              <p>May train on your data, so private projects skip it.</p>
+              <span class="gc-id">openrouter · may train</span>
+            </li>
+          </ul>
+        </section>
+        <section class="fr-group" aria-label="Cooling down or out of quota">
+          <h2><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg>Cooling down or out of quota<span class="gc-badge gc-badge--warning">1</span></h2>
+          <ul class="fr-tiles">
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>OVHcloud</h3><span class="gc-badge gc-badge--warning"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg>Out of quota</span></div>
+              <ul class="gc-meta"><li>0 today</li><li>0 left</li><li>3 models</li></ul>
+              <p>HTTP 429: told to wait 24 h. Next reset 1 Jan 2027.</p>
+              <span class="gc-id">ovhcloud · no training</span>
+            </li>
+          </ul>
+        </section>
+        </div>
+        <div>
+        <section class="fr-group" aria-label="Needs a key">
+          <h2><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-key"/></svg>Needs a key<span class="gc-badge gc-badge--warning">6</span></h2>
+          <ul class="fr-tiles">
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>Cloudflare</h3><span class="gc-badge gc-badge--danger"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-error"/></svg>Key refused</span></div>
+              <ul class="gc-meta"><li>0 today</li><li>29 refused</li><li>5 models</li></ul>
+              <p>HTTP 403 on every call: the key lacks Workers AI permission.</p>
+              <span class="gc-id">cloudflare · no training</span>
+            </li>
+            <li class="fr-tile">
+              <div class="fr-tile-head"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><h3>5 more without a key</h3><span class="gc-badge gc-badge--warning"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-key"/></svg>No key</span></div>
+              <ul class="gc-meta"><li>6 models</li><li>All may train on data</li></ul>
+              <p>Z.AI, Kilo, OpenCode, TokenRouter and BlockRun. Private projects would skip them even with a key.</p>
+              <span class="gc-id">zai · kilo · opencode · tokenrouter · blockrun</span>
+            </li>
+          </ul>
+        </section>
+        <section class="fr-group" aria-label="Turned off">
+          <h2><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-minus"/></svg>Turned off<span class="gc-badge gc-badge--info">0</span></h2>
+          <p class="fr-empty-group">None.</p>
+        </section>
+        </div>
+      </div>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>
