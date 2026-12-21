@@ -14,6 +14,6 @@
   "scripts": {
     "start": "node src/server.mjs",
     "benchmark": "node scripts/benchmark-selector.mjs",
-    "test": "node --test test/router.test.mjs test/model-test.test.mjs"
+    "test": "node --test test/router.test.mjs test/model-test.test.mjs test/model-test.part2.test.mjs"
   }
 }
