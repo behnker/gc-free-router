@@ -322,7 +322,9 @@ export class Runner {
       try {
         resp = await post(sent, { "x-gc-project": "gc-free-router", "x-gc-job": "model-test" });
       } catch (err) {
-        if (err.code === "ECONNREFUSED") {
+        // No connection was made: refused, or no reply at all (a firewall drops it, ETIMEDOUT).
+        // After a connection the system call is another one, and the request counts as sent.
+        if (err.syscall === "connect") {
           fs.unlinkSync(file); // nothing was sent
           this.used.requests -= 1;
           throw new RouterNotReachable();

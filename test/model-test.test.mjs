@@ -401,6 +401,13 @@ const answerRight = (res, body, opts = {}) => {
 };
 
 const listen = (server) => new Promise((resolve) => { server.listen(0, "127.0.0.1", () => resolve(server.address().port)); });
+// A port that refuses at once. A fixed one, such as 9, may drop the connection without a reply (WSL2).
+const closedPort = async () => {
+  const server = http.createServer();
+  const port = await listen(server);
+  await new Promise((r) => { server.close(r); });
+  return port;
+};
 async function withPort(port, fn) {
   const before = process.env.GC_FREEROUTER_PORT;
   process.env.GC_FREEROUTER_PORT = String(port);
@@ -782,10 +789,7 @@ test("research without sources is a failed stage and sends nothing", async () =>
 });
 
 test("no router: the run stops, nothing counts as sent", async () => {
-  const server = http.createServer();
-  const port = await listen(server);
-  await new Promise((r) => { server.close(r); });
-  await withPort(port, async () => {
+  await withPort(await closedPort(), async () => {
     const dir = tmp("norouter");
     await assert.rejects(go(dir, ["analyse", "press"]), RouterNotReachable);
     assert.equal(sentFiles(dir).length, 0);
@@ -1105,9 +1109,28 @@ test("command: help, plan first, run, resume and report", async () => {
 });
 
 test("command: without a router it says so and fails", async () => {
-  const r = await cli(["run", "--models", M, "--stages", "press", "--out", tmp("cli")]);
+  const r = await cli(["run", "--models", M, "--stages", "press", "--out", tmp("cli")], await closedPort());
   assert.equal(r.code, 1);
   assert.match(r.err, /the router does not answer/);
+});
+
+test("command: a connection that is never answered is no router, one that times out later is a sent request", async () => {
+  const out = tmp("cli");
+  for (const [syscall, code, requests] of [["connect", 1, 0], ["read", 0, 1]]) {
+    // stands in for the two minutes until the system gives up
+    const file = path.join(out, `${syscall}.mjs`);
+    fs.writeFileSync(file, `import net from "node:net";
+net.Socket.prototype.connect = function () {
+  this.connecting = true;
+  setImmediate(() => this.destroy(Object.assign(new Error("${syscall} ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "${syscall}" })));
+  return this;
+};
+`);
+    const r = await cli(["run", "--models", M, "--stages", "press", "--out", out, "--resume", syscall], await closedPort(), os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
+    assert.equal(r.code, code, r.err);
+    assert.equal(/the router does not answer/.test(r.err), code === 1, r.err);
+    assert.equal(sentFiles(path.join(out, syscall)).length, requests);
+  }
 });
 
 // ---------- cases from the third review, and more of the same kind ----------
