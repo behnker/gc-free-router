@@ -2,7 +2,7 @@
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
 import { AccountsTelemetryCache, formatSubscriptionBucket, saveSubscriptionCalibration } from "./accounts.mjs";
 import { VERSION } from "./version.mjs";
-import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
+import { AuditStore, DEFAULT_AUDIT_FILE, parseAuditWindow } from "./audit.mjs";
 import {
   PROVIDERS,
   VIRTUAL_MODELS,
@@ -365,7 +365,15 @@ async function runAudit() {
     return eq ? eq.split("=")[1] : "";
   };
   const store = new AuditStore(DEFAULT_AUDIT_FILE);
+  let sinceMs;
+  try {
+    sinceMs = parseAuditWindow({ since: getFlag("--since"), hours: getFlag("--hours") });
+  } catch (err) {
+    console.error(err.message);
+    process.exit(2);
+  }
   const report = store.query({
+    sinceMs,
     project: getFlag("--project"),
     job: getFlag("--job"),
     provider: getFlag("--provider"),
@@ -381,6 +389,7 @@ async function runAudit() {
   }
 
   console.log(`=== freerouter audit (${report.totalMatched} matched records) ===`);
+  if (report.coverage && report.coverage.note) console.log(report.coverage.note);
   if (report.byProject.length > 0) {
     console.log("\nPER-PROJECT ROLLUP:");
     for (const p of report.byProject) {

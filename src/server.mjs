@@ -12,6 +12,7 @@ import {
   DEFAULT_AUDIT_FILE,
   InflightTracker,
   extractRequestRoutingPath,
+  parseAuditWindow,
 } from "./audit.mjs";
 import { ACTIVITY_PACKS, getActivityPack } from "./collections.mjs";
 import { renderDashboardHtml } from "./dashboard.mjs";
@@ -183,7 +184,12 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "GET" && pathname === "/v1/audit") {
+        const sinceMs = parseAuditWindow({
+          since: url.searchParams.get("since"),
+          hours: url.searchParams.get("hours"),
+        });
         const report = auditStore.query({
+          sinceMs,
           project: url.searchParams.get("project") || "",
           job: url.searchParams.get("job") || "",
           provider: url.searchParams.get("provider") || "",
