@@ -52,7 +52,7 @@ gc freerouter add-key nvidia
 | 2 | **Groq** | `GROQ_API_KEY` | `private-safe` | `coding`, `patrol` | `x-ratelimit-remaining-*` & `Retry-After` |
 | 3 | **Google AI Studio** | `GEMINI_API_KEY` | `oss-only` | `coding`, `patrol` | Skipped automatically on `gc-free-private` |
 | 4 | **NVIDIA NIM** | `NVIDIA_API_KEY` | `private-safe` | `coding`, `patrol` | ~40 RPM developer pacing |
-| 5 | **Z.AI (Zhipu GLM)** | `ZAI_API_KEY` | `oss-only` | `coding`, `patrol` | `maxConcurrency = 1` overflow lock |
+| 5 | **Z.AI (Zhipu GLM)** | `ZAI_API_KEY` | `oss-only` | `coding`, `patrol` | `maxConcurrency = 1` overflow lock; only the free `glm-4.7-flash` (Z.AI bills `glm-5.3-flash`) |
 | 6 | **Kilo AI** | `KILO_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `:free` `$0` allowlist |
 | 7 | **OpenCode Console** | `OPENCODE_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `$0` catalog models |
 | 8 | **TokenRouter** | `TOKENROUTER_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `-free` `$0` models |

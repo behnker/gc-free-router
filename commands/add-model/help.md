@@ -19,3 +19,5 @@ freerouter add-model nvidia https://build.nvidia.com/z-ai/glm-5-3-flash
 freerouter add-model nvidia moonshotai/kimi-k3.1-pro --critical
 freerouter add-model groq qwen/qwen3.8-27b
 ```
+
+Every model added here is counted as `$0`. A model its provider is known to bill (`BILLED_MODELS` in `src/catalog.mjs`, for example `zai glm-5.3-flash`) is refused and nothing is saved.

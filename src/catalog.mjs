@@ -36,6 +36,8 @@ export const PROVIDERS = {
       const gw = (env.CLOUDFLARE_AI_GATEWAY_ID || "gas-city-gw").trim();
       return `https://gateway.ai.cloudflare.com/v1/${acct}/${gw}/workers-ai/v1`;
     },
+    // Neuron rates: https://developers.cloudflare.com/workers-ai/platform/pricing/ (read 2026-12-22), which lists
+    // them per 1M tokens. A rate that is too low makes the daily stop come too late (gfr-8mq).
     models: [
       {
         // Retired upstream as of the 2026-12-16 Cloudflare sync (not present in the live list).
@@ -47,8 +49,8 @@ export const PROVIDERS = {
         contextWindow: 128000,
         inputCostUsd: 0,
         outputCostUsd: 0,
-        neuronsPer1kIn: 4.1,
-        neuronsPer1kOut: 34.8,
+        neuronsPer1kIn: 4.119, // listed as llama-3.1-8b-instruct-fp8-fast
+        neuronsPer1kOut: 34.868,
       },
       {
         id: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
@@ -59,8 +61,8 @@ export const PROVIDERS = {
         contextWindow: 128000,
         inputCostUsd: 0,
         outputCostUsd: 0,
-        neuronsPer1kIn: 22.0,
-        neuronsPer1kOut: 75.0,
+        neuronsPer1kIn: 27.273,
+        neuronsPer1kOut: 109.091,
       },
       {
         id: "@cf/zai-org/glm-5.3",
@@ -71,8 +73,8 @@ export const PROVIDERS = {
         contextWindow: 128000,
         inputCostUsd: 0,
         outputCostUsd: 0,
-        neuronsPer1kIn: 30.0,
-        neuronsPer1kOut: 95.0,
+        neuronsPer1kIn: 127.273,
+        neuronsPer1kOut: 400.0,
       },
       {
         id: "@cf/qwen/qwen2.5-coder-32b-instruct",
@@ -84,7 +86,7 @@ export const PROVIDERS = {
         inputCostUsd: 0,
         outputCostUsd: 0,
         neuronsPer1kIn: 60.0,
-        neuronsPer1kOut: 90.9,
+        neuronsPer1kOut: 90.909,
       },
       {
         id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -95,8 +97,8 @@ export const PROVIDERS = {
         contextWindow: 24000,
         inputCostUsd: 0,
         outputCostUsd: 0,
-        neuronsPer1kIn: 26.6,
-        neuronsPer1kOut: 204.8,
+        neuronsPer1kIn: 26.668,
+        neuronsPer1kOut: 204.805,
       },
     ],
   },
@@ -391,23 +393,13 @@ export const PROVIDERS = {
     trainsOnDataBadge: "YES (Free Tier)",
     dataPolicyNote: "Free flash tier may retain prompts (auto-blocked on gc-free-private)",
     maxConcurrency: 1, // Strict free-tier concurrency guardrail
-    freeQuotaSummary: "Free GLM Flash models (concurrency=1 guardrail enforced)",
+    freeQuotaSummary: "Free GLM-4.7-Flash (concurrency=1 guardrail enforced)",
     resetPolicy: { type: "concurrency", label: "Instant (1 inflight) / Daily 00:00 UTC" },
     supportsCfGateway: false,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_ZAI_BASE_URL || "https://api.z.ai/api/paas/v4";
     },
     models: [
-      {
-        id: "glm-5.3-flash",
-        label: "GLM-5.3-Flash ($0 Starter/Flash Tier)",
-        rings: ["coding", "patrol"],
-        tierClass: "standard",
-        criticalEligible: false,
-        contextWindow: 128000,
-        inputCostUsd: 0,
-        outputCostUsd: 0,
-      },
       {
         id: "glm-4.7-flash",
         label: "GLM-4.7-Flash ($0 Tier)",
@@ -669,6 +661,26 @@ export const PROVIDERS = {
   },
 };
 
+// Models a provider of the free rings bills for, with the published price. They are never called: they are not
+// in PROVIDERS, and add-model and the custom models file, which count every model as $0, do not take them (gfr-8mq).
+// Another provider's free offer of the same model is not affected.
+export const BILLED_MODELS = [
+  {
+    providerId: "zai",
+    id: "glm-5.3-flash",
+    inputCostPer1MUsd: 0.15,
+    outputCostPer1MUsd: 0.5,
+    source: "https://docs.z.ai/guides/overview/pricing",
+    checkedOn: "2026-12-22",
+  },
+];
+
+// The BILLED_MODELS entry for this model, or null. Case and the separators . _ - do not matter.
+export function findBilledModel(providerId, modelId) {
+  const norm = (id) => String(id || "").toLowerCase().replace(/[._-]+/g, "-");
+  return BILLED_MODELS.find((m) => m.providerId === providerId && norm(m.id) === norm(modelId)) || null;
+}
+
 // Opt-in paid OpenRouter models (ONLY unlocked when GC_PAID_DAILY_CAP_USD > 0)
 export const PAID_OPENROUTER_MODELS = [
   {
@@ -791,7 +803,6 @@ export const RING_PRIORITIES = {
     ["groq", "openai/gpt-oss-20b"],
     ["nvidia", "moonshotai/kimi-k3.1-pro"],
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
-    ["zai", "glm-5.3-flash"],
     ["openrouter", "z-ai/glm-5.3:free"],
   ],
 };
@@ -836,7 +847,7 @@ export function syncCustomModelsIntoCatalog() {
     if (!Array.isArray(parsed.models)) return;
     for (const item of parsed.models) {
       const prov = PROVIDERS[item.providerId];
-      if (!prov || !item.id) continue;
+      if (!prov || !item.id || findBilledModel(prov.id, item.id)) continue;
       if (!prov.models.some((m) => m.id === item.id)) {
         prov.models.unshift({
           id: item.id,

@@ -6,6 +6,7 @@ import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
   PROVIDERS,
   VIRTUAL_MODELS,
+  findBilledModel,
   listAllAllowlistedModels,
   providerApiKey,
   unusedKeyNote,
@@ -676,6 +677,14 @@ async function runAddModel() {
       }
     }
   } catch {}
+
+  const billed = findBilledModel(providerId, resolvedId);
+  if (billed) {
+    console.error(
+      `ERROR: ${provider.name} bills '${billed.id}': $${billed.inputCostPer1MUsd} in / $${billed.outputCostPer1MUsd} out per 1M tokens (${billed.source}, ${billed.checkedOn}). Nothing saved.`
+    );
+    process.exit(1);
+  }
 
   const ringIdx = rest.indexOf("--ring");
   const ring = ringIdx >= 0 && rest[ringIdx + 1] ? rest[ringIdx + 1] : "coding";
