@@ -154,7 +154,8 @@ function redactPieces(text, value) {
 
 // Providers often name a key by its last characters ("key ending in StUv"). The last 4 to 7 characters of a known
 // value of 12 or more go when they stand alone. An end that looks like a word or a number only goes when the text
-// says that it is an end: "test" or "5018" may be an ordinary part of the message.
+// says that it is an end: "test" or "5018" may be an ordinary part of the message. Any other also goes behind a
+// hyphen or an underscore ("key-9xYz").
 function redactEnds(text, value) {
   let out = text;
   for (let n = Math.min(PIECE - 1, value.length - PIECE); n >= 4; n -= 1) {
@@ -162,7 +163,8 @@ function redactEnds(text, value) {
     if (!/^[A-Za-z0-9]+$/.test(end)) continue;
     const ordinary = /^(?:\d+|[A-Z]?[a-z]+|[A-Z]+)$/.test(end);
     const before = ordinary ? "\\b(?:end(?:s|ing)?|last)\\b[^.]{0,25}?" : "";
-    out = out.replace(new RegExp(`(${before})(?<![\\w-])${end}(?![\\w-])`, "g"), "$1[redacted]");
+    const alone = ordinary ? "(?<![\\w-])" : "(?<![A-Za-z0-9])";
+    out = out.replace(new RegExp(`(${before})${alone}${end}(?![\\w-])`, "g"), "$1[redacted]");
   }
   return out;
 }
@@ -188,11 +190,11 @@ function redactKnownValues(text, env) {
 const isPlainWords = (s) => /^(?:[a-z]+(?:[_-][a-z]+)+|[A-Z]+(?:[_-][A-Z]+)+)$/.test(s);
 
 // What follows a word that announces an id or a key: "account_id=...", "API key provided: ...", "tenant '...'".
-// In "@cf/zai-org/glm-5.3" the word is part of a model's name and announces nothing.
+// In "@cf/zai-org/glm-5.3" and "zai-org/glm-5.3" the word is part of a model's name and announces nothing.
 const OWNER = "accounts?|acct|tenant|org|organi[sz]ation|users?|projects?|team|workspace|customer";
 const announced = (words, value) =>
   new RegExp(
-    `(?<![A-Za-z]|@(?:cf|hf)/[\\w.-]{0,40})((?:${words})(?:[\\s_-]?id)?` +
+    `(?<![A-Za-z]|@(?:cf|hf)/[\\w.-]{0,40}|\\bzai-(?=org/))((?:${words})(?:[\\s_-]?id)?` +
       "(?:\\s+(?:is|was|with|id|number|no\\.?|named|provided|given|used|value))*" +
       `[\\s:=#/"'\`(\\[_-]{1,4})(${value})`,
     "gi"
@@ -440,7 +442,9 @@ const NAMES_A_TIME = new RegExp(
   [
     "\\b(?:resets?|tomorrow|daily|hourly|midnight|24 hours|temporar(?:y|ily))\\b",
     "\\b(?:try again|retry) (?:later|shortly|soon)\\b",
-    "\\b(?:in|after) (?:an?|a few|\\d+(?:\\.\\d+)?) ?(?:s|m|h|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|moments?)\\b",
+    "\\b(?:in|after) (?:an?|a few|\\d+(?:\\.\\d+)?) ?(?:ms|s|m|h|milliseconds?|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|moments?)\\b",
+    "\\b(?:in|after) (?:\\d+(?:\\.\\d+)?(?:d|h|ms|m|s)){2,}\\b", // "5h12m3s", "2m59.56s"
+    "\\bretry[-_ ]after\\b\\W{0,4}\\d", // "Retry-After: 60"
   ].join("|"),
   "i"
 );

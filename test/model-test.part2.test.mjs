@@ -22,7 +22,7 @@ import { decodePng, solidPng } from "../src/model-test/png.mjs";
 import { validate } from "../src/model-test/schema.mjs";
 import { numbersOutside } from "../src/model-test/scoring.mjs";
 import { STAGE_LIMITS, loadFixture } from "../src/model-test/stages.mjs";
-import { CHAINED_STAGES, PART2_STAGES, STAGES, RECHECK_ORDER, formatPlan, planRun, recheckAnswers, runAllStages } from "../src/model-test/stages-runner.mjs";
+import { CHAINED_STAGES, PART2_STAGES, STAGES, RECHECK_ORDER, formatPlan, planRun, putBackFiles, recheckAnswers, runAllStages } from "../src/model-test/stages-runner.mjs";
 import { buildTestPrompt, checkTestStage, runOneTest, scoreTestStage } from "../src/model-test/testing.mjs";
 import { findCargo, findChrome, findFfmpeg, missingTools } from "../src/model-test/tools.mjs";
 import { stageResultPath } from "../src/model-test/runner.mjs";
@@ -669,16 +669,17 @@ test("runner: a busy host costs no points: a render or a test run that was cut o
   });
 });
 
-test("runner: a page too slow in every check is scored once the known-good sample is rendered in time on the same host", async () => {
+test("runner: a page too slow in every check is scored only once the host was free and rendered the known-good sample at its normal speed", async () => {
   await withRouter(async (seen) => {
     const dir = tmp("heavy-page");
     const renders = [];
-    let hostBusy = true;
+    let host = {};
     const render = async (folderOf, ...a) => {
       const control = folderOf.includes("known-good");
       renders.push(control ? "known-good" : "answer");
       const fine = await goodRender()(folderOf, ...a);
-      return control && !hostBusy ? fine : { ...fine, mp4: null, loadError: "while rendering frame 3: too slow", tooSlow: "frame 3 took more than the 5 s a frame may take, 3 times" };
+      if (control) return { ...fine, others: 0.02, tookMs: 33_000, ...host.sample };
+      return { ...fine, mp4: null, loadError: "while rendering frame 3: too slow", tooSlow: "frame 3 took more than the 5 s a frame may take, 3 times", hostFree: host.free };
     };
     const once = () => go(dir, ["video"], mockOpts({ render }));
     for (const n of [1, 2]) {
@@ -689,16 +690,34 @@ test("runner: a page too slow in every check is scored once the known-good sampl
     // missing tools in between do not start the count again
     await go(dir, ["video"], mockOpts({ found: {} }));
     assert.equal(resultOf(dir, "video").slow_checks, 2);
-    await once();
-    assert.deepEqual([resultOf(dir, "video").status, resultOf(dir, "video").slow_checks], ["not finished", 3], "the host is slow for the sample too");
-    hostBusy = false;
+    // a busy host, or one whose load is not known, is no proof, however fast the sample is
+    for (const free of [false, undefined]) {
+      host = { free };
+      await once();
+      assert.equal(resultOf(dir, "video").status, "not finished");
+      assert.match(resultOf(dir, "video").reason, /the host was too busy/);
+    }
+    assert.deepEqual(renders.slice(2), ["answer", "answer"], "then the sample is not rendered at all");
+    // free while the page was slow, but not in the sample; or the sample itself is slow
+    for (const sample of [{ others: 0.5 }, { tookMs: 77_000 }, { tooSlow: "frame 1", mp4: null }]) {
+      host = { free: true, sample };
+      await once();
+      assert.equal(resultOf(dir, "video").status, "not finished", JSON.stringify(sample));
+      assert.match(resultOf(dir, "video").reason, /too slow, and not yet clear why/);
+    }
+    assert.equal(resultOf(dir, "video").slow_checks, 7);
+    renders.length = 2;
+    host = { free: true };
     await once();
     const r = resultOf(dir, "video");
     assert.equal(r.status, "ok", r.reason);
     assert.ok(r.score < 100);
     assert.equal(r.items.find((i) => i.item === "renders").points, 0);
-    assert.match(r.checks.slow_page, /too slow in 4 checks, while the known-good sample was rendered in time/);
-    assert.deepEqual(renders.slice(2), ["answer", "known-good", "answer", "known-good"]);
+    assert.match(r.checks.slow_page, /^too slow in 8 checks, in the last one on a free host that rendered the known-good sample at its normal speed: frame 3 took more/);
+    assert.deepEqual(renders.slice(2), ["answer", "known-good"]);
+    const md = writeSummary(dir, buildResultsJson(dir));
+    assert.match(md, /Release video: scored as slow: too slow in 8 checks/);
+    assert.match(md, /Release video: checked again\n/);
     assert.equal(seen.length, 1);
   });
 });
@@ -735,11 +754,21 @@ test("recheck: saved answers get today's score without a request; the promo firs
   const rows = await again();
   assert.deepEqual(rows.map((r) => r.stage), ["promo", "selfguide", "press", "design", "build", "test", "video", "showcase"]);
   assert.equal(RECHECK_ORDER[0], "promo");
-  assert.deepEqual(rendered, ["promo", "video"]);
+  assert.deepEqual(rendered, ["promo.new", "video.new"], "beside the old files");
   assert.deepEqual(rows.filter((r) => r.before === 55).map((r) => [r.stage, r.now, r.asked_revision, r.revision]), [["promo", 100, 1, 4], ["design", 100, 1, 2], ["video", 100, 1, 4]]);
   assert.ok(rows.every((r) => r.now !== null && !r.kept), JSON.stringify(rows));
   const v = resultOf(dir, "video");
   assert.deepEqual([v.status, v.score, v.checked_again, v.asked_revision, v.fixture_revision], ["ok", 100, true, 1, 4]);
+  // the score it had is kept, with its revision and its day, and shown in the report
+  assert.deepEqual(v.earlier_scores, [{ score: 55, fixture_revision: 1, scored_at: asked.recorded_at }]);
+  assert.equal(resultOf(dir, "press").earlier_scores, undefined, "the same score is no earlier one");
+  const day = v.checked_at.slice(0, 10);
+  const notes = writeSummary(dir, buildResultsJson(dir));
+  assert.ok(notes.includes(`Release video: checked again on ${day}; 100 now, before 55 (revision 1 of the fixture); asked with revision 1 of the fixture, checked with revision 4 of the fixture\n`), notes);
+  assert.ok(notes.includes(`Press release: checked again on ${day}\n`), notes);
+  // the files were made in a folder beside it: no path of that folder is left anywhere
+  assert.ok(!JSON.stringify(v).includes("video.new"));
+  assert.deepEqual(fs.readdirSync(path.join(dir, "runs", folder(M))).filter((f) => /\.(?:new|before)$/.test(f)), []);
   // the figures and the time of the answer stay
   for (const key of ["requests", "retries", "tokens", "tokens_in", "recorded_at", "answer_text"]) assert.deepEqual(v[key], asked[key], key);
   assert.deepEqual(fs.readdirSync(path.join(dir, "requests")), requestsBefore);
@@ -759,6 +788,64 @@ test("recheck: saved answers get today's score without a request; the promo firs
   };
   await again({ render: showsSent }, ["promo"]);
   assert.equal(itemOf(resultOf(dir, "promo"), "facts_only").points, itemOf(resultOf(dir, "promo"), "facts_only").max);
+
+  // each score that is replaced is added, the oldest first
+  await again({ render: goodRender({ distinct: 1 }) }, ["video"]);
+  const lower = resultOf(dir, "video").score;
+  assert.ok(lower < 100);
+  await again({}, ["video"]);
+  assert.deepEqual(resultOf(dir, "video").earlier_scores.map((e) => [e.score, e.fixture_revision]), [[55, 1], [100, 4], [lower, 4]]);
+  assert.match(writeSummary(dir, buildResultsJson(dir)), new RegExp(`100 now, before 55 \\(revision 1 of the fixture\\), then 100 \\(revision 4 of the fixture\\), then ${lower} \\(`));
+
+  // without the record of its request nobody knows what the promo was given: its score stays
+  fs.rmSync(record);
+  const stands = fs.readFileSync(stageResultPath(dir, M, "promo"), "utf8");
+  const [row] = await again({ render: showsSent }, ["promo"]);
+  assert.deepEqual([row.kept, row.before, row.now], [true, 100, null]);
+  assert.match(row.reason, /the record of its request is gone, so the figures it was given are not known/);
+  assert.equal(fs.readFileSync(stageResultPath(dir, M, "promo"), "utf8"), stands);
+  // one that has no score yet gets one, and the report says on what
+  change("promo", (r) => { Object.assign(r, { status: "not finished", recheck: true }); delete r.score; });
+  assert.deepEqual((await again({}, ["promo"])).map((r) => [r.before, r.now]), [[null, 100]]);
+  assert.match(writeSummary(dir, buildResultsJson(dir)), /Promo video: judged on the scores of the day of the check, because the record of its request is gone/);
+});
+
+test("recheck: broken off at any moment, the score that stands keeps its files; run and report put them back too", async () => {
+  const dir = tmp("again-stopped");
+  await withRouter(async () => { await go(dir, ["video"], mockOpts()); });
+  const work = path.join(dir, "runs", folder(M), "video");
+  const mp4 = path.join(work, "video.mp4");
+  fs.writeFileSync(mp4, "the old video");
+  const old = fs.readFileSync(stageResultPath(dir, M, "video"), "utf8");
+  const again = (render) => recheckAnswers({ dir, model: M, catalogLabel: LABEL, stages: ["video"], opts: mockOpts({ render }) });
+  // while the new video is made, the old one is where it was
+  let half;
+  const reached = new Promise((resolve) => {
+    half = again(async (d, s, f, { outFile }) => { fs.writeFileSync(outFile, "half a video"); resolve(outFile); return new Promise(() => {}); });
+  });
+  const outFile = await reached;
+  assert.ok(half instanceof Promise && outFile !== mp4);
+  assert.equal(fs.readFileSync(mp4, "utf8"), "the old video");
+  assert.equal(fs.readFileSync(stageResultPath(dir, M, "video"), "utf8"), old);
+  // the next one starts afresh and leaves nothing beside the new files
+  const [row] = await again(async (d, s, f, o) => {
+    assert.ok(!fs.existsSync(o.outFile), "nothing is left of the half video");
+    fs.writeFileSync(o.outFile, "the new video");
+    return goodRender({ distinct: 1, mp4: o.outFile })(d, s, f);
+  });
+  assert.ok(row.now < 100);
+  assert.equal(fs.readFileSync(mp4, "utf8"), "the new video");
+  assert.equal(resultOf(dir, "video").checks.render.mp4, mp4);
+  assert.deepEqual(fs.readdirSync(path.dirname(work)).filter((f) => f.startsWith("video")).sort(), ["video", "video.result.json"]);
+  // files that a recheck left aside are put back by a resumed run and by the report
+  const aside = () => { fs.renameSync(work, `${work}.before`); fs.mkdirSync(work); fs.writeFileSync(mp4, "half a video"); };
+  aside();
+  await go(dir, ["video"], mockOpts());
+  assert.equal(fs.readFileSync(mp4, "utf8"), "the new video");
+  aside();
+  putBackFiles(dir, M);
+  assert.equal(fs.readFileSync(mp4, "utf8"), "the new video");
+  assert.ok(!fs.existsSync(`${work}.before`));
 });
 
 test("recheck: a score stays, with its files, when the new check cannot be made; a waiting answer goes on waiting", async () => {
