@@ -270,7 +270,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 1000000, // model card: "up to 1M"; "deployment recipes may use a smaller" one
+        contextWindow: 262144, // the page's specifications; its text says "up to 1M", but that is the model (gfr-aa2)
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -351,7 +351,7 @@ export const PROVIDERS = {
         rings: ["patrol", "coding"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 1000000, // model card: "up to 1,000,000", usable length depends on the deployment
+        contextWindow: 262144, // the page's specifications; its text says "up to 1,000,000" (gfr-aa2)
         inputCostUsd: 0,
         outputCostUsd: 0,
       },

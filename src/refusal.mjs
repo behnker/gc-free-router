@@ -452,6 +452,17 @@ export function saysModelLimit(status, bodyText, hasMedia = false) {
   return hasMedia && /\bmust be a string\b|\bcontent\b/i.test(text);
 }
 
+const MAY_BE_THE_SIZE = /token|context|length|\blong|large|\bbig\b|\bsize|exceed|limit|maximum/i;
+const SAYS_NOTHING = /^\W*(?:(?:http |error )?4\d\d\W*)?(?:bad request|invalid request|unprocessable(?: entity| content)?|error)?\W*$/i;
+
+// True when the answer names a fault that is neither the size of the request nor a limit of this model.
+export function saysOtherFault(status, bodyText, hasMedia = false) {
+  if (saysModelLimit(status, bodyText, hasMedia)) return false;
+  const { message } = extractProviderError(bodyText, status);
+  const text = message.slice(0, MAX_TEXT_CHARS);
+  return !SAYS_NOTHING.test(text) && !MAY_BE_THE_SIZE.test(text);
+}
+
 // ---- What the refusal means ----
 
 // A limit that ends by itself: the text names a time or a used-up amount. "Try again", "retry" or "today" alone

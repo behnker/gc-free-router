@@ -51,6 +51,7 @@ import {
   readErrorBody,
   requestQuoteTest,
   saysModelLimit,
+  saysOtherFault,
   saysOutOfService,
   trailForHeader,
 } from "./refusal.mjs";
@@ -127,16 +128,29 @@ export const CF_DEFAULT_MAX_TOKENS = 4096;
 const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
 const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
 
-// The most a request can use at Cloudflare. The 9,500 stop holds only if this much is reserved before the call,
-// so it counts the whole body (also a field that is left out: too much is safe) and the whole output limit, once per
-// choice (gfr-8mq, gfr-30a).
-function cloudflareTokenBudget(body) {
+// The size of the whole request (also of a field that is left out: too much is safe) and its whole output limit, once
+// per choice (gfr-8mq, gfr-30a).
+function wholeRequestSize(body) {
   const limits = OUTPUT_LIMIT_FIELDS.map((f) => body[f]).filter(isOutputLimit).map(Number);
   const choices = isOutputLimit(body.n) ? Math.max(1, Number(body.n)) : 1;
+  const bytes = Buffer.byteLength(JSON.stringify(body));
   return {
-    tokensIn: Math.max(16, Math.ceil(Buffer.byteLength(JSON.stringify(body)) / 4)),
+    bytes,
+    tokensIn: Math.max(16, Math.ceil(bytes / 4)), // ordinary text
     tokensOut: (limits.length > 0 ? Math.max(...limits) : CF_DEFAULT_MAX_TOKENS) * choices,
   };
+}
+
+// What a model's chat template may add to the text of a request, such as its own system prompt and tool instructions.
+const CF_TEMPLATE_TOKENS = 256;
+
+// The most input tokens a request can be at Cloudflare. The 9,500 stop holds for any text only if this much is
+// reserved: a token is at least one byte, and dense text comes close to that (Qwen takes one token for every digit).
+// What was not used is given back after the answer. Cloudflare turns down what is above the model's context limit, so
+// no request takes more; a model added by hand has no published limit, and no known rate either (gfr-aa2).
+function mostCloudflareTokensIn(model, bytes) {
+  const most = bytes + CF_TEMPLATE_TOKENS;
+  return model.neuronsPer1kIn && model.contextWindow ? Math.min(most, model.contextWindow) : most;
 }
 
 // Makes sure that the output limit that was reserved is also the one Cloudflare gets.
@@ -579,9 +593,9 @@ export async function handleChatCompletions({
   const headerPrivacy = String(reqHeaders["x-gc-privacy"] || "").toLowerCase();
   const headerRing = String(reqHeaders["x-gc-ring"] || "").toLowerCase();
 
-  let audited = false;
-  const recordAudit = (fields) => {
-    audited = true;
+  let audited = false; // the request has its last line; a line about one attempt is not that
+  const recordAudit = (fields, { last = true } = {}) => {
+    if (last) audited = true;
     if (!auditStore) return;
     auditStore.append({
       atMs: Date.now(),
@@ -700,12 +714,13 @@ export async function handleChatCompletions({
 
   const estInTokens = estimateInputTokens(body.messages);
   const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
-  const cfBudget = cloudflareTokenBudget(body);
-  const cfNeuronsToReserve = (model) => estimateCloudflareNeurons(model, cfBudget.tokensIn, cfBudget.tokensOut);
+  const wholeSize = wholeRequestSize(body);
+  const cfNeuronsToReserve = (model) =>
+    estimateCloudflareNeurons(model, mostCloudflareTokensIn(model, wholeSize.bytes), wholeSize.tokensOut);
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
   const everDropped = new Set(); // fields that at least one provider did not get
-  let errorCostUsd = 0; // what error answers of free models named as their cost
+  let errorCostUsd = 0; // what failed attempts cost: named by a free model's error answer, or a paid one out of time
   const errorHeaders = (dropped) => ({
     "x-gc-cost-usd": errorCostUsd.toFixed(6),
     ...(dropped.length > 0 ? { "x-gc-dropped-fields": dropped.join(", ").slice(0, 512) } : {}),
@@ -847,6 +862,7 @@ export async function handleChatCompletions({
   const aboveProvenContext = estInTokens + estOutTokens > PROVEN_CONTEXT_TOKENS;
 
   const rejections = []; // HTTP 400, 413 and 422 answers of a ring's models to this request
+  const overLimitFaults = []; // the same for a request above a limit, when the reason given is not its size
   let othersMayAnswer = false; // a model of the ring was busy or failed for a reason of its own
 
   // A model that turned down a request which another one answered rests. If nobody answered it, nobody rests: then the
@@ -857,15 +873,15 @@ export async function handleChatCompletions({
     }
   };
   // Passes on what the first provider said that turned the request down.
-  const answerRejected = () => {
-    const r = rejections.find((x) => !x.modelLimit) || rejections[0];
+  const answerRejected = (against = rejections) => {
+    const r = against.find((x) => !x.modelLimit) || against[0];
     let text = r.text;
     try {
       JSON.parse(text);
     } catch {
       text = JSON.stringify({ error: { message: text.slice(0, 2000) || `HTTP ${r.status}`, type: "invalid_request_error" } });
     }
-    const models = `${rejections.length} model${rejections.length === 1 ? "" : "s"}`;
+    const models = `${against.length} model${against.length === 1 ? "" : "s"}`;
     recordAudit({
       status: "error",
       errorCode: "REQUEST_REJECTED",
@@ -934,6 +950,11 @@ export async function handleChatCompletions({
       }
     }
     const nowMs = Date.now();
+    // Providers that let requests run into the time limit a moment ago go behind everybody else, as they did in the
+    // request that found out (see noteTimeout). When nobody else is ready, the order is the usual one.
+    const isSilent = (c) => spreadState.isSilent(c.provider.id, nowMs);
+    const answering = eligible.filter((c) => !isSilent(c));
+    const silent = answering.length > 0 ? candidateList.filter(isSilent) : [];
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
         const estNeurons = cfNeuronsToReserve(model);
@@ -948,8 +969,8 @@ export async function handleChatCompletions({
       return true;
     };
     const spreadResult = orderForSpread({
-      eligible,
-      skipped,
+      eligible: silent.length > 0 ? answering : eligible,
+      skipped: skipped.filter((c) => !silent.includes(c)),
       allowTraining: false,
       sameTierOnly: false,
       state: spreadState,
@@ -961,8 +982,11 @@ export async function handleChatCompletions({
       strict: effectiveTolerance === "strict",
       inflight: Object.fromEntries(ledger.inflight),
     });
-    candidateList = spreadResult.ordered;
+    candidateList = [...spreadResult.ordered, ...silent];
     selection = spreadResult.selection;
+    for (const id of new Set(silent.filter((c) => eligible.includes(c)).map((c) => c.provider.id))) {
+      failoverTrail.push(`${id}/all-models:postponed(silent-a-moment-ago)`);
+    }
     if (selection.peers.length > 0) {
       for (const e of selection.excluded) failoverTrail.push(`${e.composite}:${e.reason}`);
     }
@@ -1015,6 +1039,7 @@ export async function handleChatCompletions({
     const { id } = candidate.provider;
     timeouts.set(id, (timeouts.get(id) || 0) + 1);
     if (!spreadAllowed || timeouts.get(id) !== TIMEOUTS_BEFORE_OTHERS) return;
+    spreadState.noteSilent(id);
     const rest = candidateList.splice(candidateList.indexOf(candidate) + 1);
     const others = rest.filter((c) => c.provider.id !== id);
     const same = rest.filter((c) => c.provider.id === id);
@@ -1069,11 +1094,9 @@ export async function handleChatCompletions({
           failoverTrail,
           rationale: `Blocked by daily paid USD cap: ${capMsg}`,
         });
-        throw new PolicyError(
-          capMsg,
-          "PAID_BUDGET_CAP_REACHED",
-          402
-        );
+        const err = new PolicyError(capMsg, "PAID_BUDGET_CAP_REACHED", 402);
+        err.costUsd = errorCostUsd; // for x-gc-cost-usd: an earlier model of this request may have run out of time
+        throw err;
       }
     }
 
@@ -1121,10 +1144,12 @@ export async function handleChatCompletions({
       // OpenRouter finishes a request that is not streamed, and bills all of it, also when nobody waits for the answer
       // (https://openrouter.ai/docs/api/reference/streaming). What it wrote is not known: count the output limit.
       const billedInFull = isPaid && !isStream && mayHaveWorked;
-      const tokensIn = reported?.tokensIn || (isCf || billedInFull ? cfBudget.tokensIn : estInTokens);
-      let tokensOut = billedInFull ? cfBudget.tokensOut : meter?.tokensOut ?? 0;
+      const tokensIn =
+        reported?.tokensIn ||
+        (isCf ? mostCloudflareTokensIn(model, wholeSize.bytes) : billedInFull ? wholeSize.tokensIn : estInTokens);
+      let tokensOut = billedInFull ? wholeSize.tokensOut : meter?.tokensOut ?? 0;
       // Cloudflare stops at the output limit, so a count of the text above it is an overcount.
-      if (isCf && !reported) tokensOut = Math.min(tokensOut, cfBudget.tokensOut);
+      if (isCf && !reported) tokensOut = Math.min(tokensOut, wholeSize.tokensOut);
       return {
         tokensIn,
         tokensOut,
@@ -1162,7 +1187,33 @@ export async function handleChatCompletions({
         failoverTrail,
         droppedFields: dropped,
         rationale: `${actualComposite} answered with an error${stopIfCharged(chargedUsd, answeredBy)}`,
-      });
+      }, { last: false });
+    };
+
+    // A paid request that ran out of time: the provider may finish it all the same, and then bills it. It is booked
+    // like one that the client abandoned, before the next model is asked (gfr-aa2). Returns a note for the trail.
+    const bookUnfinishedPaid = () => {
+      if (!isPaid || !mayHaveWorked) return "";
+      const { tokensIn, tokensOut, costUsd } = streamUse(null);
+      errorCostUsd += costUsd;
+      ledger.recordPartialUse({ costUsd });
+      recordAudit({
+        status: "error",
+        errorCode: "UPSTREAM_UNFINISHED",
+        providerId: provider.id,
+        modelId: model.id,
+        tier: "paid-api",
+        trainsOnData: false,
+        attempts: networkAttempts,
+        tokensIn,
+        tokensOut,
+        costUsd,
+        failoverTrail,
+        rationale: `${actualComposite} did not answer in time. Booked at ${
+          isStream ? "the price of its input" : "the most it may cost"
+        }, because the provider may bill it all the same.`,
+      }, { last: false });
+      return `(unfinished-$${costUsd}-booked)`;
     };
 
     // Books what an answer that broke off has used, and writes it down.
@@ -1391,9 +1442,8 @@ export async function handleChatCompletions({
             30,
             `network:${netErr.name || "error"}`
           );
-          failoverTrail.push(
-            `${provider.id}/${model.id}:network-error${cfUseUnknown ? `(unfinished-${cfReservation}-neurons-booked)` : ""}`
-          );
+          const booked = cfUseUnknown ? `(unfinished-${cfReservation}-neurons-booked)` : bookUnfinishedPaid();
+          failoverTrail.push(`${provider.id}/${model.id}:network-error${booked}`);
           if (controller.signal.aborted) noteTimeout(candidate);
           break;
         }
@@ -1402,6 +1452,7 @@ export async function handleChatCompletions({
           mayHaveWorked = false;
           cfUseUnknown = false;
         }
+        const paidNote = upstreamResp.ok ? "" : bookUnfinishedPaid();
 
         ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers, Date.now(), model.id);
 
@@ -1466,7 +1517,7 @@ export async function handleChatCompletions({
         if (upstreamResp.status >= 500) {
           if (!isPaid) noteErrorCost(await readFaultText(upstreamResp, controller), useGateway);
           ledger.markCooldown(provider.id, model.id, 30, `http-${upstreamResp.status}`);
-          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}${paidNote}`);
           break;
         }
 
@@ -1531,6 +1582,14 @@ export async function handleChatCompletions({
               failoverTrail.push(
                 `${provider.id}/${model.id}:http-${upstreamResp.status}-over-context-limit`
               );
+              // Three providers that name another fault than the size: more tries will not help (gfr-aa2).
+              if (saysOtherFault(upstreamResp.status, errText, hasMedia)) {
+                overLimitFaults.push({ providerId: provider.id, modelId: model.id, status: upstreamResp.status, text: errText, dropped });
+              }
+              if (!clientGone && new Set(overLimitFaults.map((r) => r.providerId)).size >= 3) {
+                answerRejected(overLimitFaults);
+                return;
+              }
               break;
             }
             rejected = true;
@@ -1742,8 +1801,8 @@ export async function handleChatCompletions({
         if (rawText === null) return;
         bodyArrived = true;
         // Without usage figures Cloudflare is booked at what was reserved.
-        let tokensIn = provider.id === "cloudflare" ? cfBudget.tokensIn : estInTokens;
-        let tokensOut = provider.id === "cloudflare" ? cfBudget.tokensOut : estOutTokens;
+        let tokensIn = provider.id === "cloudflare" ? mostCloudflareTokensIn(model, wholeSize.bytes) : estInTokens;
+        let tokensOut = provider.id === "cloudflare" ? wholeSize.tokensOut : estOutTokens;
         let reportedCostUsd = null;
         let chargedUsd = 0;
         let answeredBy = null;
