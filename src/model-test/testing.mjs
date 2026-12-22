@@ -143,7 +143,7 @@ function notChecked(runs) {
   // a fix that never ends is the answer's own fault, so its runs are not looked at here
   const known = ref.passed ? Object.keys(runs).filter((k) => k.startsWith("on_") && k !== "on_own_fix") : ["on_reference"];
   const cut = known.map((k) => runs[k]).flatMap((r) => r.tries).find(cutOff);
-  return cut ? `the tests ran on the reference version, but a run (${cut.name}) ${cut.timedOut ? "was stopped after the time limit" : "was ended from outside"} without a report` : null;
+  return cut ? `the tests ran on the reference version, but a run (${cut.name}) ${cut.timedOut ? "was stopped after the time limit" : "was ended from outside"} without a complete report` : null;
 }
 
 // Every run that the score needs. `runTest` and `order` can be replaced in tests.

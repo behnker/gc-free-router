@@ -645,8 +645,9 @@ const onFaults = (change) => (version, n) => (version.startsWith("fault") ? (typ
 test("test stage: a run on a fault version that was cut off or never started is no caught fault, and the answer is set aside", async () => {
   assert.equal((await staged(onFaults(FAIL))).r.score, 100, "the control");
   for (const [why, change, reason] of [
-    ["time limit", CUT, /ran on the reference version, but a run \(model-tests-on-fault\d\) was stopped after the time limit without a report/],
-    ["killed", { ...NO_REPORT, code: 137 }, /was ended from outside without a report/],
+    ["time limit", CUT, /ran on the reference version, but a run \(model-tests-on-fault\d\) was stopped after the time limit without a complete report/],
+    ["time limit after the report", { ...FAIL, code: null, timedOut: true }, /was stopped after the time limit/],
+    ["killed", { ...NO_REPORT, code: 137 }, /was ended from outside without a complete report/],
     ["no box", { ...NO_REPORT, code: 1, boxMissing: true }, /the sandbox of a run did not start \(model-tests-on-fault\d\)/],
   ]) {
     const { checks, r } = await staged(onFaults(change));
@@ -666,6 +667,8 @@ test("test stage: what the answer itself does wrong is scored, not set aside", a
   const crash = await staged(onFaults({ ...NO_REPORT, code: 7 }));
   assert.equal(testToolProblem(crash.checks), null);
   assert.equal(crash.r.score, 70);
+  // a complete report in which nothing failed, whatever the exit code
+  assert.equal((await staged(onFaults({ code: 1 }))).r.score, 70);
   // tests that never end, on the right module too: they are not run on every version
   const endless = await staged((v) => (v.startsWith("hidden") ? {} : CUT), { order: (list) => [...list].sort((a, b) => (b === "on_reference") - (a === "on_reference")) });
   assert.equal(testToolProblem(endless.checks), null);
@@ -979,7 +982,6 @@ test("real Chrome: Chrome and its helpers end when the runner is killed, however
     const temp = path.join(dir, signal);
     fs.mkdirSync(temp);
     const runner = spawn(process.execPath, [path.join(dir, "runner.mjs"), chrome], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, TMPDIR: temp } });
-    const ended = new Promise((r) => runner.once("exit", (code, by) => r(by)));
     let out = "";
     runner.stdout.on("data", (c) => { out += c; });
     let pid;
@@ -988,7 +990,8 @@ test("real Chrome: Chrome and its helpers end when the runner is killed, however
       pid = Number(/pid (\d+)/.exec(out)[1]);
       assert.ok(inGroup(pid).length > 1, "with its helpers");
       runner.kill(signal);
-      assert.equal(await ended, signal, "the signal still ends the runner");
+      await until(() => runner.exitCode !== null || runner.signalCode !== null, 15_000);
+      assert.equal(runner.signalCode, signal, "the signal still ends the runner");
       assert.ok(await until(() => inGroup(pid).length === 0, 10_000), `still there after ${signal}: ${inGroup(pid)}`);
       // after SIGKILL nobody is left to remove the profile: removeStaleProfiles does, later
       if (signal !== "SIGKILL") assert.deepEqual(fs.readdirSync(temp).filter((n) => n.startsWith(PROFILE_PREFIX)), [], `profile left after ${signal}`);
