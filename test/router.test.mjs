@@ -7527,6 +7527,17 @@ test("174. R1: a paid request that runs out of time is booked like an abandoned 
   const streamed = await run({ silent: true }, { stream: true });
   assert.ok(streamed.cost > 0 && streamed.cost < full / 2, "a stream is stopped: its input");
 
+  // A 408 whose body breaks off is still booked once.
+  const cutBody = (res) => {
+    res.write('{"err');
+    setTimeout(() => res.destroy(), 20);
+  };
+  rig.behave = () => ({ status: 408, raw: cutBody });
+  rig.clearCooldowns();
+  rig.ledger.state.paidCostUsdToday = 0;
+  await askRaw(rig, paidModel, { messages: [{ role: "user", content: "x".repeat(4000) }], max_tokens: 8000 }).catch((e) => e);
+  assert.ok(spent() >= full && spent() < full * 1.05, `408, body cut: ${spent()} booked, ${full} in full`);
+
   // Refused, failed or never sent: nothing is booked. A free request that runs out of time costs nothing.
   for (const status of [400, 402, 429, 500, 503]) assert.equal((await run({ status })).cost, 0, String(status));
   assert.equal((await run({ silent: true }, { model: "openrouter/google/gemma-4-31b-it:free" })).cost, 0, "free");

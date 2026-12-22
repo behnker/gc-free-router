@@ -1281,6 +1281,7 @@ export async function handleChatCompletions({
     const bookUnfinishedPaid = () => {
       if (!isPaid || !mayHaveWorked) return "";
       const { tokensIn, tokensOut, costUsd } = streamUse(null);
+      mayHaveWorked = false; // booked now: a cut body or a client that leaves must not book it again
       errorCostUsd += costUsd;
       ledger.recordPartialUse({ costUsd });
       recordAudit({
