@@ -4261,13 +4261,13 @@ test("86. A request above every catalogue limit is served by a no-train model, n
   ];
   const rig = await spreadRig(t, { keys: ["cloudflare", "google", "nvidia", "openrouter"] });
   for (const model of ["gc-free-private", "gc-free-private-patrol", "gc-free-dgk", "gc-free-coding", "gc-free-patrol"]) {
-    for (const tokens of [130000, 300000]) {
+    for (const tokens of [130000, 300000, 1048000]) { // 4 MB, the most the router takes, is just above 1,048,576 with the answer
       for (const extra of [[], tools]) {
         assert.equal((await rig.ask(model, { tokens, extra, agent: `${model}${tokens}${extra.length}` })).status, 200);
       }
     }
   }
-  assert.equal(rig.hits.length, 20);
+  assert.equal(rig.hits.length, 30);
   assert.deepEqual(rig.hits.filter((h) => TRAINERS.test(h)), []);
 });
 
@@ -4278,7 +4278,7 @@ test("87. A rejection as too long moves on to the next model without cooldown or
   });
   for (const [model, status] of [["gc-free-private-patrol", 503], ["gc-free-patrol", 200]]) {
     rig.hits.length = 0;
-    assert.equal((await rig.ask(model, { tokens: 130000 })).status, status);
+    assert.equal((await rig.ask(model, { tokens: 1048000 })).status, status);
     const noTrain = [...new Set(RING_PRIORITIES.patrol.filter(([p]) => p === "nvidia" || p === "ovhcloud").map((c) => c.join("/")))];
     assert.deepEqual(rig.hits, status === 200 ? [...noTrain, "google/gemini-3.1-flash-lite"] : noTrain, "each once, in ring order");
     assert.deepEqual(rig.ledger.state.modelCooldowns, {});
@@ -4287,6 +4287,67 @@ test("87. A rejection as too long moves on to the next model without cooldown or
   // A rejected request that did fit may be at fault itself: the client gets the 400, and nobody rests (gfr-5ac).
   assert.equal((await rig.ask("gc-free-private-patrol")).status, 400);
   assert.deepEqual(rig.ledger.state.modelCooldowns, {});
+});
+
+test("150. The catalogue holds the published context limits", () => {
+  const limits = (p) => Object.fromEntries(PROVIDERS[p].models.map((m) => [m.id, m.contextWindow]));
+  assert.deepEqual(limits("nvidia"), {
+    "nvidia/nemotron-3-ultra-550b-a55b": 1000000,
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": 1000000,
+    "qwen/qwen4-35b-a3b": 1048576,
+    "nvidia/nemotron-3.5-lightning-30b-a3b": 1000000,
+    "thinkingmachines/inkling-2-small": 1000000,
+    "thinkingmachines/inkling-2-mini": 1000000,
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 256000,
+    "z-ai/glm-5.3-flash": 1048576,
+    "moonshotai/kimi-k3.1-pro": 1048576,
+    "minimaxai/minimax-m3.1-flash": 1000000,
+    "qwen/qwen2.5-coder-32b-instruct": 32768,
+    "meta/llama-3.3-70b-instruct": 128000,
+  });
+  assert.deepEqual(limits("ovhcloud"), {
+    "DeepSeek-V4.1-Flash-1017": 1024000,
+    "Mistral-Small-3.2-24B-Instruct-2506": 128000,
+    "Meta-Llama-3_3-70B-Instruct": 131000,
+  });
+  assert.deepEqual(new Set(Object.values(limits("groq"))), new Set([131072]));
+});
+
+test("151. A request above 128k goes to the models that publish room for it first", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], behave: () => ({ status: 500 }) });
+  for (const [tokens, small] of [
+    [200000, /llama-3|Llama-3|Mistral|qwen2\.5/],
+    [300000, /llama-3|Llama-3|Mistral|qwen2\.5|nano-omni/],
+  ]) {
+    rig.hits.length = 0;
+    rig.ledger.state.modelCooldowns = {};
+    await rig.ask("gc-free-private", { tokens });
+    const tooSmall = rig.hits.map((h) => small.test(h));
+    assert.ok(tooSmall.includes(true) && tooSmall.includes(false));
+    assert.deepEqual(tooSmall, [...tooSmall].sort(), `${tokens}: ${rig.hits.join(" ")}`);
+  }
+});
+
+test("152. No model is rested for rejecting a request larger than any endpoint has proven to take", async (t) => {
+  // Every endpoint really stops at 128k here, whatever its page says.
+  const rig = await spreadRig(t, {
+    keys: ["nvidia"],
+    behave: (_p, _m, b) => (JSON.stringify(b.messages).length / 4 > 128000 ? { status: 400 } : {}),
+  });
+  assert.equal((await rig.ask("gc-free-private", { tokens: 200000 })).status, 503);
+  assert.ok(rig.hits.length >= 14);
+  assert.ok(rig.audit().at(-1).failoverTrail.includes(`${NV_ULTRA}:http-400-over-context-limit`));
+  assert.deepEqual(rig.ledger.state.modelCooldowns, {});
+  assert.equal(rig.ledger.state.providers.nvidia.errorsToday, 0);
+  assert.equal((await rig.ask("gc-free-private", { agent: "next" })).status, 200, "the next request finds every model ready");
+  // The expected answer counts: 127,000 in and 2,048 out is above 128,000 too; without the answer it is not.
+  rig.behave = () => (rig.hits.length > 1 ? {} : { status: 400 }); // another model answers, or none would rest (gfr-5ac)
+  rig.hits.length = 0;
+  await rig.ask("gc-free-private", { agent: "edge", tokens: 127000, body: { max_tokens: 4000 } });
+  assert.deepEqual(rig.ledger.state.modelCooldowns, {});
+  rig.hits.length = 0;
+  await rig.ask("gc-free-private", { agent: "below", tokens: 125000 });
+  assert.ok(rig.ledger.state.modelCooldowns[rig.hits[0]], "up to 128,000 a rejection is a fault, as before");
 });
 
 test("88. Models over their limit come after those that fit, and expected output counts towards the size", async (t) => {
