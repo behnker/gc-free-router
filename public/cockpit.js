@@ -107,7 +107,7 @@
   function stat(iconName, label, value) {
     return '<div class="fr-stat"><span class="gc-eyebrow">' + icon(iconName, true) + esc(label) + '</span><span class="fr-num">' + esc(value) + "</span></div>";
   }
-  const money = (usd) => "$" + Number(usd || 0).toFixed(usd > 0 && usd < 0.01 ? 4 : 2);
+  const money = (usd) => (usd > 0 && usd < 0.0001 ? "less than $0.0001" : "$" + Number(usd || 0).toFixed(usd > 0 && usd < 0.01 ? 4 : 2));
 
   function overviewPage() {
     const d = state.data;
@@ -124,7 +124,6 @@
     const windowBlock = (w) => '<div class="fr-window"><h3>' + esc(w.label) + "</h3>" + shareBar(w) + (coverageNote(w) ? note("info", coverageNote(w)) : "") + "</div>";
     // The same requests are not drawn twice.
     const sameWeek = week.coverage.complete ? "The last 7 days hold the same requests, so they have no bar of their own."
-      : day.coverage.complete ? "No bar for the last 7 days: requests from before " + esc(clock(week.coverage.countedFrom)) + " are no longer in the log the router reads."
       : "The last 7 days have no bar of their own for the same reason.";
     const traffic = windowBlock(day) + (d.weekAddsNothing ? (week.requests ? note("info", sameWeek) : "") : windowBlock(week)) +
       '<div class="fr-stats" aria-label="Last 24 hours">' +
@@ -154,6 +153,7 @@
     const q = new URLSearchParams();
     ["role", "model", "provider"].forEach((k) => { if (a[k]) q.set(k, a[k]); });
     if (a.unanswered) q.set("unanswered", "1");
+    if (a.offered) q.set("offered", "1");
     const s = q.toString();
     return "#" + a.page + (s ? "?" + s : "");
   }
@@ -259,19 +259,25 @@
   // Settles the job and the offered model once. After that only the operator changes them; a refresh may only take back
   // an offer that is no longer a recommendation, and never puts another one in its place.
   function settleJob(rows) {
-    const shown = rows.find((r) => r.id === state.shownFor && r.id === state.role);
-    if (shown) {
-      if (state.model && !state.picked && !state.done && !shown.options.some((o) => o.model === state.model && o.recommended)) {
-        state.withdrawn = shown.current && shown.current.model === state.model ? null : state.model;
-        state.model = null;
-      }
-      return;
+    let row = rows.find((r) => r.id === state.shownFor && r.id === state.role);
+    if (!row) {
+      row = rows.find((r) => r.id === state.role) || rows.find((r) => r.better) || rows.find((r) => r.requests > 0) || rows[0];
+      if (row.id !== state.role || !state.model) { state.model = row.better; state.picked = false; }
+      state.role = row.id;
+      state.shownFor = row.id;
     }
-    const row = rows.find((r) => r.id === state.role) || rows.find((r) => r.better) || rows.find((r) => r.requests > 0) || rows[0];
-    if (row.id !== state.role || !state.model) state.model = row.better;
-    state.role = row.id;
-    state.shownFor = row.id;
+    if (state.model && !state.picked && !state.done && !row.options.some((o) => o.model === state.model && o.recommended)) {
+      state.withdrawn = row.current && row.current.model === state.model ? null : state.model;
+      state.model = null;
+    }
   }
+
+  // The record of a free model that the router stopped because an answer cost money, or null.
+  function stopOf(compositeId) {
+    for (const p of state.data.providers) for (const s of p.stopped) if (s.compositeId === compositeId) return s;
+    return null;
+  }
+  const costText = (s) => (s.count === 1 ? "an answer" : num(s.count) + " answers") + " cost " + money(s.costUsd);
 
   function side(label, m, cls, empty, compared) {
     if (!m) return '<div class="fr-side' + (cls || "") + '"><span class="gc-eyebrow">' + label + "</span><p>" + empty + "</p></div>";
@@ -310,13 +316,16 @@
       '</select></label><label class="gc-field"><span class="gc-label">Free model to use</span><select class="gc-select" id="pick-model" data-pick="model"><option value=""' + (after && !done ? "" : " selected") + ">Pick a model</option>" +
       row.options.map((o) => '<option value="' + esc(o.model) + '"' + (after && !done && o.model === after.model ? " selected" : "") + ">" + esc(shortModel(o.modelId) + " · " + o.providerName + (o.model === row.better ? " · scored better" : o.jobScore ? " · tested for this job" : "") + (o.restSec ? " · resting" : "")) + "</option>").join("") + "</select></label></div>";
     const warn = after ? changeWarnings(row, before, after, compared) : [];
+    const stop = cur && stopOf(cur.model);
+    if (stop) warn.unshift(shortModel(cur.modelId) + (cur.chosen ? ", your choice for this job," : "") + " is stopped: " + costText(stop) + ". The router uses its other models until you clear it. Providers says how.");
     const busy = state.busy === "role" ? ' aria-disabled="true" aria-busy="true"' : "";
     const send = !after ? ""
       : done
         ? '<button class="gc-btn" type="button" id="role-apply" aria-disabled="true">' + "Sent " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>"
         : '<button class="gc-btn' + (after.trainsOnData ? "" : " gc-btn--primary") + '" type="button" id="role-apply" data-act="apply-role" data-role="' + row.id + '" data-model="' + esc(after.model) + '"' + busy + ">Send " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>";
     const undo = cur && cur.chosen ? '<div class="gc-btn-row"><button class="gc-btn gc-btn--ghost" type="button" id="role-clear" data-act="clear-role" data-role="' + row.id + '"' + busy + ">Let the router choose again</button></div>" : "";
-    const pickOne = gone ? esc(shortModel(state.model)) + " can't be chosen now. Pick another model above." : state.withdrawn ? esc(shortModel(state.withdrawn)) + " is no longer recommended for this job. Pick a model above to compare it." : row.better ? "Pick a model above to compare it." : "No model is recommended for this job. Pick one above to compare it.";
+    const blocked = stopOf(state.withdrawn || (gone ? state.model : null));
+    const pickOne = blocked ? esc(shortModel(blocked.model)) + " is stopped: " + esc(costText(blocked)) + ". Pick another model above." : gone ? esc(shortModel(state.model)) + " can't be chosen now. Pick another model above." : state.withdrawn ? esc(shortModel(state.withdrawn)) + " is no longer recommended for this job. Pick a model above to compare it." : row.better ? "Pick a model above to compare it." : "No model is recommended for this job. Pick one above to compare it.";
     return select + '<div class="fr-change">' + side("Before", before, "", "The router chooses for each request. No recent requests to compare with.", compared && { points: compared.currentScore, stages: compared.stages }) + icon("arrow-right") +
       side("After", after, " fr-side--after", pickOne, compared && { points: compared.score, stages: compared.stages }) + "</div>" +
       note("info", "This applies to requests that let the router choose. If the model is resting or refuses, the router goes on with its usual order.") +
@@ -332,11 +341,14 @@
   // The model that does the work, and the operator's choice when that is another one.
   function usesNow(c) {
     const use = c.use;
+    if (stopOf(c.model) && !(c.chosen && use.answered && use.mostUsed !== c.model)) {
+      return '<span class="fr-model">' + esc(shortModel(c.modelId)) + '</span><br><span class="fr-small fr-cell-icon">' + icon("error", true) + "Stopped: it cost money" + (c.chosen ? " · your choice" : "") + "</span>";
+    }
     if (!c.chosen) return '<span class="fr-model">' + esc(shortModel(c.modelId)) + '</span><br><span class="fr-small fr-muted">' + esc(c.providerName) + " · chosen by the router</span>";
     if (!use.answered || use.mostUsed === c.model) {
       return '<span class="fr-model">' + esc(shortModel(c.modelId)) + '</span><br><span class="fr-small fr-muted">' + esc(c.providerName) + " · your choice" + (use.answered ? "" : ", no answer since") + "</span>";
     }
-    return '<span class="fr-model">' + esc(shortModel(use.mostUsed)) + '</span><br><span class="fr-small fr-muted">Your choice, ' + esc(shortModel(c.modelId)) + ", gave " + num(use.byChoice) + " of " + count(use.answered, "answer") + " since you chose it</span>";
+    return '<span class="fr-model">' + esc(shortModel(use.mostUsed)) + '</span><br><span class="fr-small fr-muted">Your choice, ' + esc(shortModel(c.modelId)) + ", gave " + num(use.byChoice) + " of " + count(use.answered, "answer") + " since you chose it" + (stopOf(c.model) ? "; it is stopped, because it cost money" : "") + "</span>";
   }
 
   function betterText(r) {
@@ -373,7 +385,7 @@
       ? '<ul class="fr-tested">' + d.testedModels.map((m) => {
           const ok = m.stages.length > 0;
           return '<li><span class="fr-cell-icon"><span class="gc-dot gc-dot--' + (ok ? "success" : "warning") + '"></span><span class="fr-model">' + esc(shortModel(m.model)) + '</span></span><span class="fr-small fr-muted">' + esc(ok ? stagesText(m.stages) : "No score yet: " + (m.unfinished || "not finished")) + "</span></li>";
-        }).join("") + "</ul>" + (d.testedModels.some((m) => m.stages.some((s) => s.provisional)) ? note("warning", "Provisional: measured before the scoring of that test was corrected. It counts once it is measured again.") : "")
+        }).join("") + "</ul>" + (d.testedModels.some((m) => m.stages.some((s) => s.provisional)) ? note("warning", "Provisional: measured before the scoring of that test was corrected. It counts once it is measured or checked again.") : "")
       : '<div class="gc-empty"><p class="gc-empty__title">No model was tested on this machine</p></div>';
     return head("Models", "Which model should do which job?", answer) + '<div class="fr-grid">' +
       plate(12, "chip", "Jobs and their models", table) +
@@ -386,6 +398,7 @@
   const GROUPS = [
     ["in-use", "In use", "online", "success", "check", "In use"],
     ["unused", "Ready but unused", "pause", "info", "pause", "Ready"],
+    ["stopped", "Stopped after a cost", "error", "danger", "error", "Stopped"],
     ["attention", "Refusing requests", "warning", "danger", "error", "Refuses"],
     ["waiting", "Cooling down or out of quota", "clock", "warning", "clock", "Waiting"],
     ["needs-key", "Needs a key", "key", "warning", "key", "No key"],
@@ -426,13 +439,27 @@
       (w.outOfService ? "is out of service at the provider. The router asks again in " + duration(w.sec) + "." : "rests for another " + duration(w.sec) + (w.why ? ": " + esc(w.why) : "") + ".") + "</span></li>").join("") +
       (more > 0 ? "<li>" + icon("more", true) + "<span>" + num(more) + " more " + (more === 1 ? "rests" : "rest") + ", see the list below.</span></li>" : "") + "</ul>";
   }
+  // Each model that cost money although it is free: how much, when, and how to bring it back.
+  function stopLines(p) {
+    if (!p.stopped.length) return "";
+    return '<ul class="fr-waits fr-stops">' + p.stopped.map((s) =>
+      "<li>" + icon("error", true) + '<span><span class="fr-model">' + esc(shortModel(s.model)) + "</span> is stopped: it is free, but " + esc(costText(s)) + (s.count === 1 ? " (" : " (last: ") + esc(clock(s.lastAt)) +
+      (s.answeredBy ? ", answered by " + esc(s.answeredBy) : "") + "). Check the bill at " + esc(p.name) + '. To use it again: <code class="gc-code">gc freerouter clear-refusals ' + esc(s.compositeId) + "</code></span></li>").join("") + "</ul>";
+  }
   function modelState(m) {
+    if (m.stopped) return " (stopped: it cost money)";
     if (m.retired) return " (retired)";
     if (m.refused) return " (refused)";
     if (m.notFree) return " (needs a paid plan)";
     if (m.outOfService) return " · out of service, asked again in " + duration(m.coolingSec);
     if (m.coolingSec) return " · rests " + duration(m.coolingSec) + (m.coolingWhy ? ": " + m.coolingWhy : "") + (m.providerSaysAt ? "; the provider says until " + clock(m.providerSaysAt) + ", the router asks sooner" : "");
     return "";
+  }
+
+  function notUsable(p) {
+    const stopped = p.models.filter((m) => m.stopped && !m.retired).length;
+    const retired = p.models.length - p.usableModels - stopped;
+    return (stopped ? ", " + num(stopped) + " stopped" : "") + (retired ? ", " + num(retired) + " retired" : "");
   }
 
   function tile(p, tone, badgeIcon, badgeText) {
@@ -442,7 +469,7 @@
     if (p.configured) meta.push(num(p.requestsToday) + " today");
     if (left) meta.push(esc(left));
     return '<li class="fr-tile' + (state.provider === p.id ? " fr-tile--focus" : "") + '" id="provider-' + p.id + '" tabindex="-1"><div class="fr-tile-head">' + icon("cloud") + "<h3>" + esc(p.name) + "</h3>" + badge(tone, badgeIcon, badgeText) + '</div><ul class="gc-meta">' +
-      meta.map((m) => "<li>" + m + "</li>").join("") + "</ul>" + (why ? "<p>" + esc(why) + "</p>" : "") + waitLines(p) + '<details class="fr-details" id="models-of-' + p.id + '"><summary>' + count(p.usableModels, "usable model") + (p.models.length > p.usableModels ? ", " + num(p.models.length - p.usableModels) + " retired" : "") + "</summary><ul>" +
+      meta.map((m) => "<li>" + m + "</li>").join("") + "</ul>" + (why ? "<p>" + esc(why) + "</p>" : "") + stopLines(p) + waitLines(p) + '<details class="fr-details" id="models-of-' + p.id + '"><summary>' + count(p.usableModels, "usable model") + notUsable(p) + "</summary><ul>" +
       p.models.map((m) => '<li class="fr-model">' + esc(shortModel(m.id) + modelState(m)) + "</li>").join("") + "</ul>" + (p.quotaRule ? '<p>Quota: ' + esc(p.quotaRule) + "</p>" : "") + "</details>" +
       (!p.configured && p.signupUrl ? '<a class="fr-small" href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Get a key from ' + esc(p.name) + "</a>" : "") +
       '<span class="gc-id">' + icon(p.trainsOnData ? "warning" : "shield", true) + " " + (p.trainsOnData ? "May train on your data" : "Doesn't train on your data") + "</span></li>";
@@ -454,7 +481,7 @@
     const says = GROUPS.map(([id, label]) => [by(id).length, id === "needs-key" ? "without a key" : label.toLowerCase()]).filter(([n]) => n).map(([n, label]) => n + " " + label);
     const group = ([id, label, iconName, tone, bIcon, bText]) => {
       const items = by(id);
-      if (!items.length && id === "attention") return "";
+      if (!items.length && ["stopped", "attention"].includes(id)) return "";
       return '<section class="fr-group" aria-label="' + label + '"><h2>' + icon(iconName) + label + '<span class="gc-badge gc-badge--' + tone + '">' + items.length + "</span></h2>" +
         (items.length ? '<ul class="fr-tiles">' + items.map((p) => tile(p, tone, bIcon, bText)).join("") + "</ul>" : '<p class="fr-empty-group">None.</p>') + "</section>";
     };
@@ -463,7 +490,7 @@
     const synced = state.data.modelListsSyncedAt;
     const buttons = '<div class="gc-btn-row"><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" id="refresh-btn" data-act="refresh-quotas"' + (state.busy === "refresh" ? ' aria-disabled="true" aria-busy="true"' : "") + ">" + (state.busy === "refresh" ? "" : icon("refresh", true)) + 'Refresh quotas</button><button class="gc-btn gc-btn--primary gc-btn--sm" type="button" id="sync-models-btn" data-act="sync-models"' + (state.busy === "sync" ? ' aria-disabled="true" aria-busy="true"' : "") + ">" + (state.busy === "sync" ? "" : icon("refresh", true)) + "Sync model lists from " + count(ready, "provider") + "</button></div>";
     return head("Providers", "Which providers can I use, and how much is left?", esc(list(says)) + ".") + '<div class="fr-grid">' +
-      plate(12, "cloud", all.length + " providers", noticeHtml() + '<div class="fr-groups"><div>' + pick(["in-use", "unused"]) + "</div><div>" + pick(["attention", "waiting", "needs-key", "off"]) + "</div></div>" +
+      plate(12, "cloud", all.length + " providers", noticeHtml() + '<div class="fr-groups"><div>' + pick(["in-use", "unused"]) + "</div><div>" + pick(["stopped", "attention", "waiting", "needs-key", "off"]) + "</div></div>" +
         note("info", (synced ? "Model lists were last synced " + esc(clock(synced)) + ". " : "Model lists were never synced. ") + "Requests today are counted from 00:00 UTC. A provider that doesn't report what is left shows “not known”."), buttons) + "</div>";
   }
 
@@ -543,7 +570,15 @@
 
     const bar = document.getElementById("decision-bar");
     const refused = d ? d.providers.filter((p) => p.group === "attention") : [];
-    if (refused.length) {
+    const paid = d ? d.providers.filter((p) => p.stopped.length) : [];
+    if (paid.length) {
+      const all = paid.flatMap((p) => p.stopped);
+      const text = all.length === 1
+        ? shortModel(all[0].model) + " is stopped: it is free, but " + costText(all[0]) + ". Check the bill at " + paid[0].name + "."
+        : num(all.length) + " free models are stopped: their answers cost " + money(all.reduce((sum, s) => sum + s.costUsd, 0)) + ". Check the bill at " + list(paid.map((p) => p.name)) + ".";
+      bar.dataset.state = "decisions";
+      bar.innerHTML = icon("error", true) + '<span class="gc-decision-bar__text">' + esc(text) + '</span><a class="gc-decision-bar__open" href="#providers?provider=' + paid[0].id + '">Open Providers' + icon("arrow-right", true) + "</a>";
+    } else if (refused.length) {
       const p = refused[0];
       const why = p.refusal.message ? "“" + p.refusal.message + "”" : "the router did not record why";
       bar.dataset.state = "decisions";
@@ -562,7 +597,7 @@
     state.page = Object.prototype.hasOwnProperty.call(PAGES, page) ? page : "overview";
     state.sub = sub || "";
     if (moved) showJob(null, null);
-    if (state.page === "models" && (q.get("role") || q.get("model"))) showJob(q.get("role"), q.get("model"), Boolean(q.get("model")));
+    if (state.page === "models" && (q.get("role") || q.get("model"))) showJob(q.get("role"), q.get("model"), Boolean(q.get("model")) && q.get("offered") !== "1");
     if (state.page === "traffic") state.unanswered = q.get("unanswered") === "1";
     state.provider = state.page === "providers" ? q.get("provider") : null;
     return moved;

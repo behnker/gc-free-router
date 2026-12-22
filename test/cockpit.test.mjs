@@ -87,6 +87,8 @@ test("cockpit: every kind of trail step the router writes gets a plain reason", 
     ["cloudflare/@cf/x:skipped(headroom)", "cloudflare", "@cf/x", "skipped", "quota"],
     ["nvidia/a/b:skipped(downtier-fast-below-strict)", "nvidia", "a/b", "skipped", "weaker"],
     ["cloudflare/@cf/x:skipped(paid-plan-required)", "cloudflare", "@cf/x", "skipped", "not-free"],
+    ["openrouter/z-ai/glm-5.3:free:skipped(charged-money)", "openrouter", "z-ai/glm-5.3:free", "skipped", "charged"],
+    ["kilo/kilo/auto:free:skipped(file-may-cost-money)", "kilo", "kilo/auto:free", "skipped", "file-cost"],
     ["nvidia/a/b:skipped(something-new)", "nvidia", "a/b", "skipped", "other"],
     ["groq/m:http-429(cooldown-60s)", "groq", "m", "tried", "limited"],
     ['cloudflare/@cf/x:http-403(code=5018 kind=model-not-available "a: b")', "cloudflare", "@cf/x", "tried", "refused"],
@@ -306,9 +308,10 @@ function cardWith(providerId, models, over = {}) {
 const idsOf = (providerId) => catalogue.filter((m) => m.providerId === providerId).map((m) => m.id);
 
 test("cockpit: every resting model has its own wait and reason, out of service first", () => {
-  const [a, b, c, d] = idsOf("nvidia");
+  const [a, b, c, d, e] = idsOf("nvidia");
   const card = cardWith("nvidia", {
     [a]: 7200,
+    [e]: 60,
     [b]: { cooldownSec: 30, cooldown: { reason: "network-error", untilMs: NOW + 30000 } },
     [c]: { cooldownSec: 590, cooldown: { reason: "http-400-out-of-service", untilMs: NOW + 590000 }, outOfServiceUntilMs: NOW + 590000 },
     [d]: { cooldownSec: 60, cooldown: { reason: "http-403", untilMs: NOW + 60000 }, refusal: { needsAction: true } },
@@ -316,9 +319,12 @@ test("cockpit: every resting model has its own wait and reason, out of service f
   assert.equal(card.group, "unused", "one resting model does not make the provider wait");
   assert.deepEqual(card.waits, [
     { model: c, sec: 590, why: "taken out of service by the provider", outOfService: true },
-    { model: b, sec: 30, why: "no connection, or no answer in time", outOfService: false },
+    { model: e, sec: 60, why: "over its limit (HTTP 429)", outOfService: false },
     { model: a, sec: 7200, why: "over its limit (HTTP 429)", outOfService: false },
-  ], "a refusal does not end by waiting, so it is not a wait");
+  ], "a refusal does not end by waiting, so it is not a wait; a rest under a minute would hide the long ones");
+  const short = card.models.find((m) => m.id === b);
+  assert.deepEqual([short.coolingSec, short.coolingWhy], [30, "no connection, or no answer in time"], "the model list still has it");
+  assert.equal(cardWith("nvidia", { [c]: { cooldownSec: 20, outOfServiceUntilMs: NOW + 20000 } }).waits.length, 1, "out of service is always said");
   assert.equal(cardWith("nvidia", { [c]: { cooldownSec: 0, outOfServiceUntilMs: NOW } }).models.find((m) => m.id === c).outOfService, false);
   // Without a key nothing waits, and a used-up daily allowance is one wait for all.
   assert.deepEqual(cardWith("nvidia", { [a]: 60 }, { configured: false }).waits, []);
@@ -374,6 +380,23 @@ test("cockpit: scores made before a test's scoring was corrected are provisional
   assert.deepEqual(jobScore(only, ["build", "test", "analyse"]).stages, ["Analyse"]);
   const again = mergeScores([early, run("later", "2026-12-23", INKLING, { build: ok(60) })])[INKLING].stages.build;
   assert.deepEqual([again.score, again.runs, again.high, again.provisional], [60, 1, 60, false]);
+});
+
+test("cockpit: a stage measured or checked again in the same run is settled once the corrected scoring did it", () => {
+  const RUN = "run-2026-12-21T23-53-19-331Z";
+  const build = (over) => mergeScores([run(RUN, "2026-12-30T00:00:00Z", INKLING, { build: { status: "ok", score: 80, ...over }, test: { status: "ok", score: 70, recorded_at: "2026-12-22T00:08:08.063Z" } })])[INKLING].stages;
+  const old = "2026-12-22T00:07:56.412Z";
+  for (const [name, over, provisional] of [
+    ["the first measurement", { recorded_at: old }, true],
+    ["measured again before the correction", { recorded_at: "2026-12-22T12:32:35Z" }, true],
+    ["measured again after it (--resume)", { recorded_at: "2026-12-22T12:32:36Z" }, false],
+    ["the saved answer checked again after it (recheck)", { recorded_at: old, checked_at: "2026-12-23T09:00:00Z" }, false],
+    ["no date: the run's own date says nothing about the stage", {}, true],
+    ["a damaged date", { recorded_at: "soon" }, true],
+  ]) {
+    assert.equal(build(over).build.provisional, provisional, name);
+    assert.equal(build(over).test.provisional, true, `${name}: the other stages stay as they are`);
+  }
 });
 
 test("cockpit: two models are compared only on tests both took, and one lucky run decides nothing", () => {
@@ -432,6 +455,76 @@ test("cockpit: nothing is called better than an untested model, or when it score
   assert.ok(retired.better === null && !retired.options.some((o) => o.model === INKLING));
 });
 
+// ---------------------------------------------------------------- a free model that cost money
+
+const charge = (compositeId, over = {}) => ({ compositeId, providerId: split(compositeId)[0], modelId: split(compositeId)[1], costUsd: 0.02, count: 1, answeredBy: "openai/gpt-5", firstAt: new Date(NOW - 9e6).toISOString(), lastAt: new Date(NOW - 6e6).toISOString(), ...over });
+const charged = (ids, over = {}) => status({ ...over, top: { unexpectedCharges: ids.map((id) => charge(id)) } });
+
+test("cockpit: a model stopped because it cost money is never recommended, offered or called free room", () => {
+  const records = Array.from({ length: 10 }, () => record());
+  const scores = mergeScores([run("a", "1", INKLING, graded(95)), run("b", "1", LIGHTNING, graded(60))]);
+  assert.equal(bootOf({ records, scores }).better, INKLING);
+  const stopped = build({ records, scores, st: charged([INKLING]) });
+  const boot = stopped.roles.find((r) => r.id === "boot");
+  assert.equal(boot.better, null);
+  assert.ok(stopped.roles.every((r) => !r.options.some((o) => o.model === INKLING)), "not in any job's list either");
+  assert.ok(!stopped.opportunities.some((o) => o.action.model === INKLING));
+  // The next best takes its place in the data.
+  const more = mergeScores([run("a", "1", INKLING, graded(95)), run("b", "1", LIGHTNING, graded(60)), run("c", "1", GROQ.compositeId, graded(80))]);
+  assert.equal(bootOf({ records, scores: more, st: charged([INKLING]) }).better, GROQ.compositeId);
+  // Room for more free use.
+  const over = { groq: { remainingRequestsHeader: "26" } };
+  const ledgerProviders = { groq: { remainingRequestsModel: GROQ.id, resetRequestsAtMs: NOW + 3600e3 } };
+  const room = (st) => build({ records, st, ledgerProviders }).opportunities.some((o) => o.id === "room-groq");
+  assert.deepEqual([room(status(over)), room(charged([GROQ.compositeId], over))], [true, false]);
+});
+
+test("cockpit: when the model in use is the stopped one, the sentence does not say it is used now", () => {
+  const scores = mergeScores([run("a", "1", INKLING, graded(95)), run("b", "1", LIGHTNING, graded(60))]);
+  const text = build({ records: [record()], scores, st: charged([LIGHTNING]) }).opportunities.find((o) => o.id === "better-boot").text;
+  assert.match(text, /lightning.*, used until it was stopped, 60\.$/);
+});
+
+test("cockpit: a provider says which of its models cost money, and is not Off because its only model is stopped", () => {
+  const cardsOf = (st, isRetired = () => false) => {
+    const window = summarizeWindow([], { id: "24h", label: "", sinceMs: 0, coverage: {} });
+    return Object.fromEntries(providerCards({ status: st, window, catalogue, isRetired, nowMs: NOW }).map((c) => [c.id, c]));
+  };
+  const [first, ...others] = idsOf("groq");
+  const all = idsOf("groq").map((id) => `groq/${id}`);
+  const one = cardsOf(charged([all[0]])).groq;
+  assert.deepEqual([one.group, one.usableModels], ["unused", others.length]);
+  assert.deepEqual(one.stopped, [{ compositeId: all[0], model: first, costUsd: 0.02, count: 1, lastAt: new Date(NOW - 6e6).toISOString(), answeredBy: "openai/gpt-5" }]);
+  assert.deepEqual(one.models.filter((m) => m.stopped).map((m) => m.id), [first]);
+  assert.equal(cardsOf(charged(all)).groq.group, "stopped");
+  assert.equal(cardsOf(charged([all[0]]), (p, m) => p === "groq" && m !== first).groq.group, "stopped", "its only model that is left");
+  assert.equal(cardsOf(status(), (p) => p === "groq").groq.group, "off");
+  assert.equal(cardsOf(charged([all[0]]), (p) => p === "groq").groq.group, "off", "retired: clearing it would bring nothing back");
+  assert.equal(cardsOf(charged(all, { groq: { configured: false } })).groq.group, "needs-key");
+  // A resting model that is stopped does not end by waiting, and does not make the provider wait or ready.
+  const resting = cardsOf(charged([all[0]], { groq: { models: [{ id: first, cooldownSec: 900 }] } })).groq;
+  assert.deepEqual([resting.waits, resting.restSec], [[], 0]);
+  // A model that has left the catalogue has still cost money.
+  assert.equal(cardsOf(charged(["groq/gone"])).groq.stopped[0].model, "gone");
+  assert.deepEqual(cardsOf(status()).groq.stopped, []);
+});
+
+test("cockpit: a provider whose other models are all refused refuses, whatever its stopped model does", () => {
+  const [first, ...others] = idsOf("groq").map((id) => `groq/${id}`);
+  assert.ok(others.length > 0);
+  const records = others.map((m) => record({ failoverTrail: [`${m}:http-404`] }));
+  const group = (st) => build({ records, st }).providers.find((p) => p.id === "groq").group;
+  assert.deepEqual([group(status()), group(charged([first]))], ["unused", "attention"]);
+});
+
+test("cockpit: what is left on a stopped model is not offered as free quota", () => {
+  const over = { openrouter: { remainingRequestsHeader: "40" } };
+  const ledgerProviders = { openrouter: { remainingRequestsModel: "z-ai/glm-5.3:free", resetRequestsAtMs: NOW + 1000 } };
+  const text = (st) => build({ records: [record()], st, ledgerProviders }).opportunities.find((o) => o.id === "held-back").text;
+  assert.match(text(status(over)), /OpenRouter has 40 requests left/);
+  assert.doesNotMatch(text(charged(["openrouter/z-ai/glm-5.3:free"], over)), /OpenRouter has 40/);
+});
+
 test("cockpit: only models that a ring uses are offered", () => {
   const out = catalogue.filter((m) => !isInGeneralRing(m.providerId, m.id)).map((m) => m.compositeId);
   assert.ok(out.length > 0);
@@ -474,7 +567,7 @@ async function rig(t, behave = () => 200) {
   const env = { CF_GATEWAY_ENABLED: "0", NVIDIA_API_KEY: "test-key", GEMINI_API_KEY: "test-key", GROQ_API_KEY: "" };
   for (const k of ["CLOUDFLARE_API_TOKEN", "ZAI_API_KEY", "KILO_API_KEY", "OPENCODE_API_KEY", "TOKENROUTER_API_KEY", "BLOCKRUN_API_KEY", "OPENROUTER_API_KEY", "OVHCLOUD_API_KEY"]) env[k] = "";
   for (const id of PROVIDER_IDS) env[`GC_MOCK_${id.toUpperCase()}_BASE_URL`] = `http://127.0.0.1:${mockPort}/${id}`;
-  const { server } = createRouterServer({ envFilePath: path.join(dir, ".env"), ledgerFilePath: path.join(dir, "ledger.json"), accountsCache: null, envOverrides: env });
+  const { server, ledger } = createRouterServer({ envFilePath: path.join(dir, ".env"), ledgerFilePath: path.join(dir, "ledger.json"), accountsCache: null, envOverrides: env });
   const port = await listen(server);
   t.after(async () => {
     for (const s of [server, mock]) { s.closeAllConnections(); await new Promise((r) => s.close(r)); }
@@ -482,7 +575,7 @@ async function rig(t, behave = () => 200) {
   });
   const base = `http://127.0.0.1:${port}`;
   return {
-    hits, base,
+    hits, base, ledger,
     choose: (role, model, headers = {}) => fetch(`${base}/v1/role-models`, { method: "POST", headers: { "content-type": "application/json", ...LOCAL, ...headers }, body: JSON.stringify({ role, model }) }),
     ask: async (model, agent, headers = {}, content = "hi") => {
       const r = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json", "x-gc-agent": agent, ...headers }, body: JSON.stringify({ model, messages: [{ role: "user", content }] }) });
@@ -526,6 +619,25 @@ test("role model: when the chosen model fails, the usual order answers", async (
   const b = await r.ask("gc-free-patrol", "gastown.boot");
   assert.equal(b.status, 200);
   assert.equal(r.hits.filter((h) => h === INKLING).length, 1, "a resting model is not asked again");
+});
+
+test("role model: a chosen model that cost money is not asked again until it is cleared", async (t) => {
+  const r = await rig(t);
+  await r.choose("boot", INKLING);
+  r.ledger.recordUnexpectedCharge(...split(INKLING), { costUsd: 0.02 });
+  const a = await r.ask("gc-free-patrol", "gastown.boot");
+  assert.equal(a.status, 200);
+  assert.ok(!r.hits.includes(INKLING), r.hits.join());
+  assert.notEqual(a.selection, "role-choice");
+  // The real status reaches the page: the choice stays, the model is marked and no job is offered it.
+  const d = await (await fetch(`${r.base}/v1/cockpit`)).json();
+  assert.deepEqual(d.providers.flatMap((p) => p.stopped).map((s) => [s.compositeId, s.costUsd]), [[INKLING, 0.02]]);
+  assert.equal(d.windows["24h"].skips.groups.find((g) => g.id === "charged").count, 1);
+  assert.equal(d.roles.find((x) => x.id === "boot").current.model, INKLING);
+  assert.ok(d.roles.every((x) => !x.options.some((o) => o.model === INKLING)));
+  const [providerId, modelId] = split(INKLING);
+  r.ledger.clearRefusals({ providerId, modelId });
+  assert.equal((await r.ask("gc-free-patrol", "gastown.boot")).served, INKLING);
 });
 
 test("role model: a choice never sends private work to a provider that may train on it", async (t) => {

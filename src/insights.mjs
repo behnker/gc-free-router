@@ -35,6 +35,8 @@ export const SKIP_GROUPS = {
   weaker: { label: "Not strong enough for this job", icon: "shield", why: "The job asks for a stronger class of model." },
   busy: { label: "Busy with other requests", icon: "queue", why: "The provider already had as many requests running as it takes." },
   "not-free": { label: "Not on the free plan", icon: "coin", why: "The provider wants a paid plan for this model." },
+  charged: { label: "Stopped after an answer cost money", icon: "error", why: "The model is free, but an answer named a cost. It stays stopped until you clear it; Providers says how." },
+  "file-cost": { label: "Reading the attached file may cost money", icon: "coin", why: "The provider may charge for reading a file, so a request with a file is not sent there." },
   other: { label: "Another reason", icon: "info", why: "A reason this page doesn't know yet." },
 };
 
@@ -79,6 +81,8 @@ export function classifyStep(reason) {
     if (/^downtier-|^ineligible-critical/.test(why)) return { kind: "skipped", group: "weaker" };
     if (/^concurrency-cap/.test(why)) return { kind: "skipped", group: "busy" };
     if (why === "paid-plan-required") return { kind: "skipped", group: "not-free" };
+    if (why === "charged-money") return { kind: "skipped", group: "charged" };
+    if (why === "file-may-cost-money") return { kind: "skipped", group: "file-cost" };
     return { kind: "skipped", group: "other" };
   }
   if (/fallback-direct/.test(r)) return { kind: "note", group: "gateway" }; // same provider, asked directly next
@@ -420,6 +424,8 @@ function refusalOf(provider, status, window, offered, nowMs) {
 }
 
 export function providerCards({ status, window, catalogue, isRetired = () => false, ledgerProviders = {}, nowMs = Date.now() }) {
+  // Free models whose answer named a cost. The router uses none of them until a person clears it.
+  const charges = status.unexpectedCharges || [];
   return status.providers.map((p) => {
     const headroom = headroomOf(p, { ledgerState: ledgerProviders[p.id], cloudflare: status.cloudflare, nowMs });
     const models = catalogue
@@ -433,6 +439,7 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
           retired: Boolean(isRetired(p.id, m.id)),
           refused: Boolean(live.refusal && live.refusal.needsAction),
           notFree: Boolean(live.excludedFromFreeRings),
+          stopped: charges.some((c) => c.compositeId === m.compositeId),
           coolingSec: live.cooldownSec || 0,
           coolingWhy: live.cooldown ? plainCooldownReason(live.cooldown.reason) : null,
           // The provider named a later time than the router waits.
@@ -440,8 +447,12 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
           outOfService: live.outOfServiceUntilMs > nowMs,
         };
       });
-    const usable = models.filter((m) => !m.retired && !m.notFree);
-    const refusal = refusalOf(p, status, window, models.filter((m) => !m.retired), nowMs);
+    const usable = models.filter((m) => !m.retired && !m.notFree && !m.stopped);
+    // From the ledger, not from the models above: a model that left the catalogue has still cost money.
+    const stopped = charges
+      .filter((c) => c.providerId === p.id)
+      .map(({ compositeId, modelId, costUsd, count, lastAt, answeredBy }) => ({ compositeId, model: modelId, costUsd, count, lastAt, answeredBy: answeredBy || null }));
+    const refusal = refusalOf(p, status, window, models.filter((m) => !m.retired && !m.stopped), nowMs);
     const answered = (window.byProvider.find((x) => x.id === p.id) || {}).requests || 0;
     // Resting: every model that could answer is resting.
     const restSec = usable.length ? Math.min(...usable.map((m) => m.coolingSec)) : 0;
@@ -453,7 +464,7 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
     let group;
     if (!p.configured) group = "needs-key";
     else if (refusal) group = "attention";
-    else if (usable.length === 0) group = "off";
+    else if (usable.length === 0) group = models.some((m) => m.stopped && !m.retired) ? "stopped" : "off";
     else if (outOfQuota || restSec > 0) group = "waiting";
     else if (p.requestsToday > 0 || answered > 0) group = "in-use";
     else group = "unused";
@@ -478,11 +489,13 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
       topSkip: skips.length ? { ...SKIP_GROUPS[skips[0][0]], id: skips[0][0], count: skips[0][1] } : null,
       models,
       usableModels: usable.length,
+      stopped,
       // Each resting model with its own wait. A used-up daily allowance is one wait for all, and a refusal doesn't end by waiting.
+      // A rest under a minute is over before it is read, and would push the long ones out of sight: only the model list has it.
       waits: !p.configured || p.quotaExhaustedUntilReset
         ? []
         : usable
-            .filter((m) => m.coolingSec > 0 && !m.refused)
+            .filter((m) => m.coolingSec > 0 && !m.refused && (m.coolingSec >= 60 || m.outOfService))
             .map((m) => ({ model: m.id, sec: m.coolingSec, why: m.coolingWhy, outOfService: m.outOfService }))
             .sort((a, b) => b.outOfService - a.outOfService || a.sec - b.sec),
       // A limit the provider reported for one model, while that model can still be used. Under a minute it is over before it is read.
@@ -534,7 +547,7 @@ export function roleRows({ window, longWindow, catalogue, scores, cards, choices
     const card = cards.find((c) => c.id === m.providerId);
     if (!card || !["in-use", "unused"].includes(card.group)) return false;
     const mine = card.models.find((x) => x.id === m.id);
-    return Boolean(mine) && !mine.retired && !mine.refused && !mine.notFree && isInGeneralRing(m.providerId, m.id);
+    return Boolean(mine) && !mine.retired && !mine.refused && !mine.notFree && !mine.stopped && isInGeneralRing(m.providerId, m.id);
   };
   const restOf = (m) => cards.find((c) => c.id === m.providerId).models.find((x) => x.id === m.id).coolingSec;
   return CREW.map((role) => {
@@ -602,6 +615,7 @@ const listOf = (names) => (names.length < 2 ? names.join("") : `${names.slice(0,
 // Where more free use is possible, best first. Every sentence is made from counted requests.
 export function findOpportunities({ window, cards, catalogue, roles }) {
   const out = [];
+  const isStopped = (compositeId) => cards.some((c) => c.stopped.some((s) => s.compositeId === compositeId));
 
   // 1. Free quota that is known, unused, and that real jobs would have fitted.
   for (const card of cards) {
@@ -611,7 +625,7 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
     let best = null;
     for (const model of catalogue.filter((m) => m.providerId === card.id && isInGeneralRing(m.providerId, m.id))) {
       const mine = card.models.find((x) => x.id === model.id);
-      if (!mine || mine.retired || mine.refused || mine.notFree || mine.coolingSec > 0) continue;
+      if (!mine || mine.retired || mine.refused || mine.notFree || mine.stopped || mine.coolingSec > 0) continue;
       if (card.headroom.unit === "requests" && card.headroom.model !== model.id) continue; // nothing known about this one
       for (const role of window.roles) {
         const crew = crewRole(role.id);
@@ -652,8 +666,9 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
       kind: "better",
       icon: "chip",
       title: `${crew.label} could use a model that scored better`,
-      text: `On the ${o.compared.stages.length === 1 ? "one test" : `${o.compared.stages.length} tests`} for this job that both took (${listOf(o.compared.stages)}), ${lastPart(o.modelId)} scored ${o.compared.score} of 100 and ${lastPart(r.current.modelId)}, used now, ${o.compared.currentScore}.`,
-      action: { label: `Compare ${lastPart(o.modelId)} for ${crew.jobs}`, page: "models", role: r.id, model: r.better },
+      text: `On the ${o.compared.stages.length === 1 ? "one test" : `${o.compared.stages.length} tests`} for this job that both took (${listOf(o.compared.stages)}), ${lastPart(o.modelId)} scored ${o.compared.score} of 100 and ${lastPart(r.current.modelId)}, ${isStopped(r.current.model) ? "used until it was stopped" : "used now"}, ${o.compared.currentScore}.`,
+      // offered: the page proposes this model, the operator did not pick it. The Models page takes it back when the recommendation goes.
+      action: { label: `Compare ${lastPart(o.modelId)} for ${crew.jobs}`, page: "models", role: r.id, model: r.better, offered: true },
     });
   }
 
@@ -697,8 +712,10 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
 }
 
 function quotaLeftText(cards) {
-  const told = cards.filter((c) => c.headroom.left !== null);
-  const silent = cards.filter((c) => c.headroom.left === null);
+  // What is left on a stopped model is no use to anyone.
+  const isKnown = (c) => c.headroom.left !== null && !c.stopped.some((s) => s.model === c.headroom.model);
+  const told = cards.filter(isKnown);
+  const silent = cards.filter((c) => !isKnown(c));
   const parts = told.map((c) => `${c.name} has ${plural(c.headroom.left, "request")} left on ${lastPart(c.headroom.model)}.`);
   if (silent.length > 0) parts.push(`How much free quota is left${told.length ? ` at ${listOf(silent.map((c) => c.name))}` : ""} is not known.`);
   return parts.join(" ");

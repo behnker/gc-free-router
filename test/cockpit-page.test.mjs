@@ -31,12 +31,12 @@ function record(over = {}) {
 const graded = (runId, model, score) => ({ run_id: runId, generated_at: runId, models: [{ model, stageResults: { analyse: { status: "ok", score } } }] });
 const SCORES = [graded("1", LIGHTNING, 50), graded("1", ULTRA, 90), graded("1", INKLING, 80), graded("1", GEMINI, 99)];
 
-function payload({ records = [record()], runs = SCORES, choices = {}, provider = {}, inflight = [], oldestMs = NOW - 9 * 86400e3, wholeLog = true } = {}) {
+function payload({ records = [record()], runs = SCORES, choices = {}, provider = {}, inflight = [], oldestMs = NOW - 9 * 86400e3, wholeLog = true, charges = [] } = {}) {
   const providers = [...new Set(catalogue.map((m) => m.providerId))].map((p) => ({
     id: p, name: p, configured: true, authMode: "key", trainsOnData: ["google", "openrouter", "zai", "kilo", "opencode", "tokenrouter", "blockrun"].includes(p),
     requestsToday: 0, quotaExhaustedUntilReset: false, remainingRequestsHeader: null, lastCooldownReason: null, models: [], ...(provider[p] || {}),
   }));
-  const status = { policy: { utcDate: "2026-12-22" }, totalsToday: { requests: 0, costUsd: 0 }, paidBudget: { enabled: false }, cloudflare: { neuronsUsedToday: 0, neuronWatermarkCap: 9500, resetsAtMs: NOW + 1000 }, providers };
+  const status = { policy: { utcDate: "2026-12-22" }, totalsToday: { requests: 0, costUsd: 0 }, paidBudget: { enabled: false }, cloudflare: { neuronsUsedToday: 0, neuronWatermarkCap: 9500, resetsAtMs: NOW + 1000 }, providers, unexpectedCharges: charges };
   const data = buildCockpitPayload({ status, ledgerProviders: {}, audit: { records, oldestMs, wholeLog }, choices, scores: mergeScores(runs), isRetired: () => false, inflight, nowMs: NOW });
   return JSON.parse(JSON.stringify(data));
 }
@@ -46,17 +46,19 @@ async function open(hash, answer, { onPost } = {}) {
   const elements = new Map();
   const element = (name) => {
     if (!elements.has(name)) {
-      elements.set(name, { id: name, innerHTML: "", dataset: {}, hidden: false, value: "", setAttribute() {}, removeAttribute() {}, contains: () => false, querySelectorAll: () => [], focus() {}, scrollIntoView() {}, getBoundingClientRect: () => ({ top: 0 }) });
+      elements.set(name, { id: name, innerHTML: "", dataset: {}, hidden: false, value: "", setAttribute() {}, removeAttribute() {}, contains: (el) => Boolean(el) && isDrawn(el.id), querySelectorAll: () => [], focus() { document.activeElement = this; }, scrollIntoView() {}, getBoundingClientRect: () => ({ top: 0 }) });
     }
     return elements.get(name);
   };
+  const SHELL = ["page", "live-line", "spent-line", "decision-bar", "theme-toggle-btn"];
+  const isDrawn = (name) => elements.has("page") && elements.get("page").innerHTML.includes(`id="${name}"`);
   const listeners = {};
   const timers = [];
   const sent = [];
   const on = (type, fn) => { (listeners[type] ||= []).push(fn); };
   const document = {
     title: "", hidden: false, activeElement: null, body: {}, documentElement: { getAttribute: () => "dark", setAttribute() {} },
-    getElementById: element, querySelector: () => null, querySelectorAll: () => [], addEventListener: on, dispatchEvent() {},
+    getElementById: (name) => (SHELL.includes(name) || isDrawn(name) ? element(name) : null), querySelector: () => null, querySelectorAll: () => [], addEventListener: on, dispatchEvent() {},
   };
   const location = { hash, search: "" };
   const window = { addEventListener: on, scrollTo() {}, scrollBy() {} };
@@ -75,6 +77,8 @@ async function open(hash, answer, { onPost } = {}) {
   return {
     html, sent, settle,
     bar: () => element("decision-bar").innerHTML,
+    focus: (name) => { assert.ok(isDrawn(name), name); element(name).focus(); },
+    focused: () => document.activeElement && document.activeElement.id,
     text: () => html().replace(/<[^>]+>/g, " ").replace(/\s+/g, " "),
     button: (act) => (html().match(new RegExp(`<button[^>]*data-act="${act}"[^>]*>.*?</button>`)) || [null])[0],
     // Presses the button that is on the page now, like a browser would; a press where none is does nothing.
@@ -280,12 +284,111 @@ test("page: 24 hours and 7 days are drawn once when they hold the same requests"
   assert.match(same.text(), /The last 7 days hold the same requests/);
   assert.equal(bars((await open("#overview", () => payload({ records: [record({ atMs: NOW - 3 * 86400e3 }), record()] }))).html()), 2);
   // Older requests are no longer read: nobody knows that the week holds nothing else, so the page doesn't say so.
-  for (const [hours, says] of [[3, /older requests of this period are no longer in the log.*The last 7 days have no bar of their own for the same reason/], [30, /No bar for the last 7 days: requests from before .+ are no longer in the log the router reads/]]) {
-    const cut = await open("#overview", () => payload({ oldestMs: NOW - hours * 3600e3, wholeLog: false }));
-    assert.equal(bars(cut.html()), 1);
-    assert.match(cut.text(), says);
-    assert.doesNotMatch(cut.text(), /hold the same requests/);
-  }
+  const cut = await open("#overview", () => payload({ oldestMs: NOW - 3 * 3600e3, wholeLog: false }));
+  assert.equal(bars(cut.html()), 1);
+  assert.match(cut.text(), /older requests of this period are no longer in the log.*The last 7 days have no bar of their own for the same reason/);
+  assert.doesNotMatch(cut.text(), /hold the same requests/);
+});
+
+// ---------------------------------------------------------------- a free model that cost money
+
+const charge = (model, over = {}) => ({ compositeId: model, providerId: model.slice(0, model.indexOf("/")), modelId: model.slice(model.indexOf("/") + 1), costUsd: 0.02, count: 1, answeredBy: "openai/gpt-5", lastAt: new Date(NOW).toISOString(), ...over });
+
+test("page: a model stopped because it cost money loses its gold button, and the page says why", async () => {
+  let charges = [];
+  const page = await open("#models", () => payload({ charges }));
+  assert.match(page.button("apply-role"), new RegExp(`gc-btn--primary.*${short(ULTRA)}`));
+  assert.equal(page.bar(), "");
+  charges = [charge(ULTRA)];
+  await page.refresh();
+  assert.equal(page.button("apply-role"), null);
+  assert.ok(golds(page.html()).every((n) => n === 0));
+  assert.match(page.text(), new RegExp(`${short(ULTRA)} is stopped: an answer cost \\$0\\.02\\. Pick another model above\\.`));
+  assert.ok(!page.html().includes(`<option value="${ULTRA}"`), "it can't be picked");
+  // Opened afresh, the next best is recommended; a link to the stopped one gives no button.
+  assert.match((await open("#models", () => payload({ charges }))).button("apply-role"), new RegExp(short(INKLING)));
+  const linked = await open(`#models?role=builders&model=${encodeURIComponent(ULTRA)}`, () => payload({ charges }));
+  assert.equal(linked.button("apply-role"), null);
+  assert.match(linked.text(), new RegExp(`${short(ULTRA)} is stopped: an answer cost`));
+});
+
+test("page: a job whose model is stopped says so, chosen or not", async () => {
+  const charges = [charge(LIGHTNING, { count: 3, costUsd: 0.06 })];
+  const page = await open("#models", () => payload({ charges }));
+  assert.match(page.text(), new RegExp(`${short(LIGHTNING)} Stopped: it cost money 50 of 100`));
+  assert.match(page.text(), new RegExp(`${short(LIGHTNING)} is stopped: 3 answers cost \\$0\\.06\\. The router uses its other models until you clear it\\.`));
+  const choices = { builders: { model: LIGHTNING, setAt: new Date(NOW - 3600e3).toISOString() } };
+  const chosen = await open("#models?role=builders", () => payload({ charges, choices, records: [record({ model: INKLING })] }));
+  assert.match(chosen.text(), new RegExp(`Your choice, ${short(LIGHTNING)}, gave 0 of 1 answer since you chose it; it is stopped, because it cost money`));
+  assert.match(chosen.text(), new RegExp(`${short(LIGHTNING)}, your choice for this job, is stopped`));
+  assert.ok(chosen.button("clear-role"), "the choice can be taken back");
+  assert.match((await open("#models", () => payload({ charges, choices }))).text(), /Stopped: it cost money · your choice/);
+  assert.doesNotMatch((await open("#models", () => payload())).text(), /stopped/i);
+});
+
+test("page: Providers and the top bar say what a stopped model cost, when, and how to bring it back", async () => {
+  const GLM = "openrouter/z-ai/glm-5.3:free";
+  const tileOf = (html, id) => html.slice(html.indexOf(`id="provider-${id}"`)).split('<li class="fr-tile')[0];
+  const words = (html) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const one = await open("#providers", () => payload({ charges: [charge(GLM)] }));
+  const tile = tileOf(one.html(), "openrouter");
+  assert.match(words(tile), /glm-5\.3:free is stopped: it is free, but an answer cost \$0\.02 \([^()]*\d\d:\d\d[^()]*, answered by openai\/gpt-5\)\. Check the bill at OpenRouter\. To use it again: gc freerouter clear-refusals openrouter\/z-ai\/glm-5\.3:free /);
+  const twice = await open("#providers", () => payload({ charges: [charge(GLM, { count: 2, answeredBy: null })] }));
+  assert.match(words(tileOf(twice.html(), "openrouter")), /2 answers cost \$0\.02 \(last: [^()]*\d\d:\d\d[^()]*\)\. Check/);
+  assert.match(words(tile), /usable models?, 1 stopped(,| z| <|$| )/);
+  assert.match(words(tile), /glm-5\.3:free \(stopped: it cost money\)/);
+  assert.match(words(one.bar()), /glm-5\.3:free is stopped: it is free, but an answer cost \$0\.02\. Check the bill at OpenRouter\. Open Providers/);
+  assert.match(one.bar(), /href="#providers\?provider=openrouter"/);
+  // Money comes before a refusal, and a tiny cost is not shown as $0.
+  const refusing = { records: [record({ failoverTrail: ["groq/openai/gpt-oss-20b:http-401"] })] };
+  assert.match((await open("#overview", () => payload(refusing))).bar(), /Groq refuses requests/);
+  assert.match((await open("#overview", () => payload({ ...refusing, charges: [charge(GLM, { costUsd: 0.000003 })] }))).bar(), /an answer cost less than \$0\.0001/);
+  assert.match((await open("#overview", () => payload({ charges: [charge(GLM), charge(ULTRA, { count: 2, costUsd: 0.03 })] }))).bar(), /2 free models are stopped: their answers cost \$0\.05\. Check the bill at NVIDIA and OpenRouter\./);
+  // Its only model is stopped: a group of its own, not Off.
+  const all = catalogue.filter((m) => m.providerId === "openrouter").map((m) => charge(m.compositeId));
+  const html = (await open("#providers", () => payload({ charges: all }))).html();
+  const group = html.slice(html.indexOf('aria-label="Stopped after a cost"')).split("</section>")[0];
+  assert.match(group, /id="provider-openrouter"/);
+  assert.doesNotMatch(words(html), /no longer offers any of the listed models for free/);
+  assert.doesNotMatch((await open("#providers", () => payload())).html(), /Stopped after a cost/);
+  // The answering model's name comes from the provider.
+  const evil = await open("#providers", () => payload({ charges: [charge(GLM, { modelId: "<img src=x>", compositeId: "openrouter/<img src=x>", answeredBy: "<img src=x>" })] }));
+  assert.ok(!/<img/i.test(evil.html() + evil.bar()));
+});
+
+// ---------------------------------------------------------------- the offer that Overview links to
+
+test("page: the gold link on Overview is the page's offer: its button goes with the recommendation", async () => {
+  const link = payload().opportunities.find((o) => o.kind === "better");
+  assert.ok(link);
+  const href = ((await open("#overview", () => payload())).html().match(/href="(#models[^"]*offered=1[^"]*)"/) || [])[1].replace(/&amp;/g, "&");
+  let now = {};
+  const page = await open(href, () => payload(now));
+  assert.match(page.button("apply-role"), new RegExp(`gc-btn--primary.*data-model="${ULTRA}"`));
+  now = { provider: { nvidia: { models: [{ id: ULTRA.slice(7), cooldownSec: 600 }] } } };
+  await page.refresh();
+  assert.equal(page.button("apply-role"), null);
+  assert.match(page.text(), new RegExp(`${short(ULTRA)} is no longer recommended for this job`));
+  // Also when it was no longer recommended before the page was open, and never another one in its place.
+  const late = await open(href, () => payload(now));
+  assert.equal(late.button("apply-role"), null);
+  assert.match(late.text(), new RegExp(`${short(ULTRA)} is no longer recommended for this job`));
+  // Picked by hand after all, it stays.
+  late.pick("model", ULTRA);
+  await late.refresh();
+  assert.match(late.button("apply-role"), new RegExp(short(ULTRA)));
+});
+
+test("page: when the offered button goes, the keyboard moves to the model list", async () => {
+  let provider = {};
+  const page = await open("#models", () => payload({ provider }));
+  page.focus("role-apply");
+  await page.refresh();
+  assert.equal(page.focused(), "role-apply", "nothing changed");
+  provider = { nvidia: { models: [{ id: ULTRA.slice(7), cooldownSec: 600 }] } };
+  await page.refresh();
+  assert.equal(page.button("apply-role"), null);
+  assert.equal(page.focused(), "pick-model");
 });
 
 test("page: Providers says which model rests, how long and why, and which is out of service", async () => {
