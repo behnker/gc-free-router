@@ -2,18 +2,20 @@
 // of the Test stage and the wasm check, tsc, esbuild and cargo. It needs no root.
 //
 // - its own user, PID, mount and network namespace (unshare): it can signal no process
-//   outside it, it has no network at all, and when the runner kills it, every process
-//   in it dies with it;
-// - the user's files are hidden: /home, /tmp, /var/tmp, /run/user, /dev/shm, /root and
-//   /mnt are empty in the box, and only the folders it is given are put back, the
-//   project read-write and the toolchain read-only;
+//   outside it, it has no network at all, and when the runner kills it, or is killed
+//   itself (--pdeathsig), every process in it dies with it;
+// - the user's files are hidden: /home, /tmp, /var/tmp, /dev/shm, /root and /mnt are
+//   empty in the box, and only the folders it is given are put back, the project
+//   read-write and the toolchain read-only;
+// - /run is empty too: the sockets of the host's services (D-Bus, snapd, WSL) are there,
+//   and a network namespace does not keep a program from a socket that is a file;
 // - no capability (setpriv), so it cannot undo those mounts, and no new privileges;
 // - limits (prlimit) on memory, CPU time, processes, file size and open files;
 // - the environment is only what the caller passes: no token, no key, no GC_* variable.
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 
-const HIDE = ["/home", "/tmp", "/var/tmp", "/run/user", "/dev/shm", "/root", "/srv", "/media"];
+const HIDE = ["/home", "/tmp", "/var/tmp", "/run", "/dev/shm", "/root", "/srv", "/media"];
 
 // Runs in the new namespaces as root of that user namespace. Arguments: the folder to
 // start in, the number of kept folders, then for each its path and ro|rw, then the
@@ -51,7 +53,8 @@ export function boxAvailable() {
   if (available === undefined) {
     if (process.env.GC_MODEL_TEST_NO_BOX === "1") available = false;
     else {
-      const r = spawnSync("unshare", boxArgs(["/bin/true"], { keep: [], cwd: "/" }).slice(1), { stdio: "ignore", timeout: 20_000, env: { PATH: "/usr/bin:/bin" } });
+      const [cmd, ...args] = boxArgs(["/bin/true"], { keep: [], cwd: "/" });
+      const r = spawnSync(cmd, args, { stdio: "ignore", timeout: 20_000, env: { PATH: "/usr/bin:/bin" } });
       available = r.status === 0;
     }
   }
@@ -75,6 +78,9 @@ export function boxArgs(command, { keep = [], cwd, limits = {} } = {}) {
     if (!kept.some((x) => x.path === real)) kept.push({ path: real, write: Boolean(k.write) });
   }
   return [
+    // the kernel kills unshare when the runner is gone, however it ended; --kill-child
+    // then takes the whole PID namespace with it
+    "setpriv", "--pdeathsig", "SIGKILL", "--",
     "unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount", "--mount-proc", "--net", "--",
     "/bin/sh", "-c", SETUP, "gcbox", cwd || "/", String(kept.length), ...kept.flatMap((k) => [k.path, k.write ? "rw" : "ro"]),
     "setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--",

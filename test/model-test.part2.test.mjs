@@ -57,9 +57,9 @@ const pointsOf = (r, item) => itemOf(r, item).points;
 
 // ---------- fixtures ----------
 
-const REVISION = { design: 2, build: 2, test: 2, video: 3, showcase: 2, promo: 3 };
+const REVISION = { design: 2, build: 2, test: 3, video: 3, showcase: 2, promo: 3 };
 
-test("fixtures of part 2: points add up to 100, revisions (design 2, build 2, test 2, video 3), the facts of the press release", () => {
+test("fixtures of part 2: points add up to 100, revisions (design 2, build 2, test 3, video 3), the facts of the press release", () => {
   const press = fx("press").facts;
   for (const name of ["design", "build", "test", "video"]) {
     const f = fx(name);
@@ -86,7 +86,7 @@ test("fixture test-v1: each hidden test fails on its own fault only, and the giv
   const read = (rel) => fs.readFileSync(path.join(ROOT, "model-tests", "fixtures", f.program.folder, rel), "utf8");
   const hidden = { ...Object.fromEntries(Object.entries(f.faults).map(([id, x]) => [id, x.hidden_test])), unchanged: f.unchanged_test };
   const versions = { reference: f.reference, given: f.program.source, ...Object.fromEntries(Object.entries(f.faults).map(([id, x]) => [id, x.variant])) };
-  const passes = async (version, testName) => (await runOneTest({ workDir: dir, name: `${version}-${testName}`, moduleText: read(versions[version]), testText: read(hidden[testName]), modulePath: f.program.module_path, testPath: f.program.tests_path, timeoutMs: 30_000 })).passed;
+  const passes = async (version, testName) => (await runOneTest({ workDir: dir, name: `${version}-${testName}`, moduleText: read(versions[version]), testText: read(hidden[testName]), modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: 30_000 })).passed;
   for (const t of Object.keys(hidden)) assert.equal(await passes("reference", t), true, `reference, ${t}`);
   for (const id of Object.keys(f.faults)) {
     for (const t of Object.keys(hidden)) assert.equal(await passes(id, t), t !== id, `version with ${id}, test ${t}`);
@@ -256,7 +256,7 @@ test("test stage: fewer than three tests is no test run, and the model's code ca
     `try { await fetch("http://127.0.0.1:${await closedPort()}/v1/models"); } catch (e) { throw new Error(String(e.cause?.code)); }`,
     `new Function("return 1")();`,
   ]) {
-    const run = await runOneTest({ workDir: tmp("sandbox"), name: "x", moduleText: fixedModule(), testText: escape(code), modulePath: "src/allowance.mjs", testPath: "test/allowance.test.mjs", timeoutMs: 30_000 });
+    const run = await runOneTest({ workDir: tmp("sandbox"), name: "x", moduleText: fixedModule(), testText: escape(code), modulePath: "src/allowance.mjs", testPath: "test/allowance.test.mjs", moduleExports: fx("test").program.exports, timeoutMs: 30_000 });
     assert.equal(run.passed, false, code);
     // refused by the sandbox, not failed for another reason
     assert.match(run.output, /ERR_ACCESS_DENIED|Code generation from strings disallowed/, code);
@@ -706,7 +706,7 @@ test("report: the new stages in results.json and the summary; chained outputs ap
     const results = buildResultsJson(dir);
     const m = results.models[0];
     for (const stage of [...PART2_STAGES, ...CHAINED_STAGES]) assert.equal(m.stageResults[stage].status, "ok", stage);
-    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [2, 2, 2, 3]);
+    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [2, 2, 3, 3]);
     const md = writeSummary(dir, results);
     assert.match(md, /\| Design \| Build \| Test \| Release video \|/);
     assert.match(md, /## Made from its own answers \(not scored\)/);

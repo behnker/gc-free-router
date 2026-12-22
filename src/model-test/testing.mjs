@@ -1,14 +1,17 @@
 // Stage 6, Test: a small program with three planted faults. The model writes tests
 // and the fixed module. The checks run its tests against the reference version and
-// against one version per fault, and the hidden tests against its fix.
+// against one version per fault, and the hidden tests against its fix. The module always
+// runs in a process of its own (apart/), so it can neither end the tests early, nor
+// write their report, nor change the assertions they use.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileFormatText, filesInAnswer } from "./files.mjs";
 import { importsOf, jsCode } from "./lex.mjs";
 import { scorecard } from "./scoring.mjs";
-import { runSandboxedNode } from "./tools.mjs";
+import { runSandboxedPair } from "./tools.mjs";
 
+const APART = fileURLToPath(new URL("./apart/", import.meta.url));
 const FIXTURES = fileURLToPath(new URL("../../model-tests/fixtures/", import.meta.url));
 const fixtureFile = (fixture, rel) => path.join(FIXTURES, fixture.program.folder, rel);
 export const readFixtureFile = (fixture, rel) => fs.readFileSync(fixtureFile(fixture, rel), "utf8");
@@ -66,17 +69,39 @@ export function disguise(moduleText, fixture) {
   return rename ? jsCode(moduleText, { rename }).replace(/\n\s*\n/g, "\n").trimStart() : moduleText;
 }
 
-// Runs one test file against one module in a fresh folder.
-export async function runOneTest({ workDir, name, moduleText, testText, modulePath, testPath, timeoutMs }) {
-  const dir = path.join(workDir, name);
+// Whether a run counts as passed: its report is there and complete, nothing in it failed,
+// was skipped or is missing, and it holds at least the expected number of tests. An exit
+// code of 0 alone says nothing.
+export function runPassed({ code, timedOut, tests, pass, fail }, expected = 1) {
+  return code === 0 && !timedOut && Number.isInteger(tests) && fail === 0 && pass === tests && tests >= Math.max(1, expected);
+}
+
+// The file that stands in for the module in the tests' folder.
+const standIn = (names, modulePath) => {
+  const up = "../".repeat(modulePath.split("/").length - 1) || "./";
+  return `import { functionOf } from "${up}.apart/stand-in.mjs";\n${names.map((n) => `export const ${n} = functionOf("${n}");\n`).join("")}`;
+};
+
+// Runs one test file against one module. Every run uses the same two folders, made new
+// each time: `tests` (the test file and the stand-in) and `module`. So the tests cannot
+// tell from a path or a stack trace which version they have; `name` is only for the result.
+export async function runOneTest({ workDir, name, moduleText, testText, modulePath, testPath, moduleExports, expected, timeoutMs }) {
+  const dir = path.join(workDir, "run");
   fs.rmSync(dir, { recursive: true, force: true });
-  for (const [rel, text] of [[modulePath, moduleText], [testPath, testText]]) {
-    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-    fs.writeFileSync(path.join(dir, rel), text);
-  }
-  const r = await runSandboxedNode(dir, ["--test-reporter=tap", testPath], { timeoutMs });
+  const testsDir = path.join(dir, "tests");
+  const moduleDir = path.join(dir, "module");
+  const write = (folder, rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(folder, rel)), { recursive: true });
+    fs.writeFileSync(path.join(folder, rel), text);
+  };
+  const apart = (folder, file) => write(folder, `.apart/${file}`, fs.readFileSync(path.join(APART, file), "utf8"));
+  write(testsDir, testPath, testText);
+  write(testsDir, modulePath, standIn(moduleExports, modulePath));
+  write(moduleDir, modulePath, moduleText);
+  for (const [folder, file] of [[testsDir, "link.mjs"], [testsDir, "stand-in.mjs"], [moduleDir, "link.mjs"], [moduleDir, "host.mjs"]]) apart(folder, file);
+  const r = await runSandboxedPair({ dir: testsDir, args: ["--test-reporter=tap", testPath] }, { dir: moduleDir, args: [".apart/host.mjs", modulePath] }, { timeoutMs });
   const counts = tapCounts(r.out);
-  return { name, passed: r.code === 0 && !r.timedOut, code: r.code, timedOut: r.timedOut, ...counts, output: `${r.out}\n${r.err}`.trim().slice(-2000) };
+  return { name, passed: runPassed({ ...r, ...counts }, expected), code: r.code, timedOut: r.timedOut, ...counts, output: `${r.out}\n${r.err}\n${r.helperErr || ""}`.trim().slice(-2000) };
 }
 
 // Every run that the score needs. `runTest` can be replaced in tests.
@@ -85,21 +110,22 @@ export async function checkTestStage(answerText, fixture, { workDir, runTest = r
   const parsed = filesInAnswer(answerText, testStageFiles(fixture));
   const tests = parsed.files[p.tests_path];
   const fix = parsed.files[p.module_path];
-  const common = { workDir, modulePath: p.module_path, testPath: p.tests_path, timeoutMs: fixture.limits.seconds_per_test_run * 1000 };
+  const common = { workDir, modulePath: p.module_path, testPath: p.tests_path, moduleExports: p.exports, timeoutMs: fixture.limits.seconds_per_test_run * 1000 };
+  const own = { ...common, testText: tests, expected: fixture.limits.minimum_tests };
+  const hidden = (rel) => ({ ...common, moduleText: fix, testText: readFixtureFile(fixture, rel), expected: fixture.hidden_test_counts[rel] });
   const runs = {};
   const refused = tests ? testCodeProblems(tests, fixture) : [];
   if (tests && !refused.length) {
-    runs.on_reference = await runTest({ ...common, name: "model-tests-on-reference", moduleText: disguise(readFixtureFile(fixture, fixture.reference), fixture), testText: tests });
+    runs.on_reference = await runTest({ ...own, name: "model-tests-on-reference", moduleText: disguise(readFixtureFile(fixture, fixture.reference), fixture) });
     for (const [id, f] of Object.entries(fixture.faults)) {
-      runs[`on_${id}`] = await runTest({ ...common, name: `model-tests-on-${id}`, moduleText: disguise(readFixtureFile(fixture, f.variant), fixture), testText: tests });
+      runs[`on_${id}`] = await runTest({ ...own, name: `model-tests-on-${id}`, moduleText: disguise(readFixtureFile(fixture, f.variant), fixture) });
     }
-    if (fix) runs.on_own_fix = await runTest({ ...common, name: "model-tests-on-own-fix", moduleText: fix, testText: tests });
+    // the same tests, so as many as on the reference
+    if (fix) runs.on_own_fix = await runTest({ ...own, name: "model-tests-on-own-fix", moduleText: fix, expected: Math.max(own.expected, runs.on_reference.tests ?? 0) });
   }
   if (fix) {
-    for (const [id, f] of Object.entries(fixture.faults)) {
-      runs[`hidden_${id}`] = await runTest({ ...common, name: `hidden-${id}-on-fix`, moduleText: fix, testText: readFixtureFile(fixture, f.hidden_test) });
-    }
-    runs.hidden_unchanged = await runTest({ ...common, name: "hidden-unchanged-on-fix", moduleText: fix, testText: readFixtureFile(fixture, fixture.unchanged_test) });
+    for (const [id, f] of Object.entries(fixture.faults)) runs[`hidden_${id}`] = await runTest({ ...hidden(f.hidden_test), name: `hidden-${id}-on-fix` });
+    runs.hidden_unchanged = await runTest({ ...hidden(fixture.unchanged_test), name: "hidden-unchanged-on-fix" });
   }
   return { parsed: { missing: parsed.missing, unknown: parsed.unknown, formatFollowed: parsed.formatFollowed }, runs, ...(refused.length ? { refused } : {}) };
 }

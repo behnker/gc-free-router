@@ -15,8 +15,9 @@ const OUTPUT_LIMIT = 200_000;
 // rejects for a failing program. At the time limit the whole group is killed, so the
 // programs it started (rustc under cargo, the native tsc and esbuild under their Node
 // shims) stop too. With `box` ({ keep, limits }), it runs in the box of sandbox.mjs,
-// whose PID namespace dies with it; `env` is then required.
-export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box } = {}) {
+// whose PID namespace dies with it; `env` is then required. `pipes` adds that many pipes
+// from file descriptor 3 on, and `onSpawn(child, kill)` gets the program once it runs.
+export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box, pipes = 0, onSpawn } = {}) {
   return new Promise((resolve) => {
     let out = "";
     let err = "";
@@ -29,7 +30,7 @@ export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box } = {
     if (box && !env) throw new Error("a boxed program needs its own environment");
     const line = box ? boxArgs([cmd, ...args], { keep: box.keep, cwd, limits: box.limits }) : [cmd, ...args];
     try {
-      child = spawn(line[0], line.slice(1), { cwd: box ? "/" : cwd, env: env || process.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      child = spawn(line[0], line.slice(1), { cwd: box ? "/" : cwd, env: env || process.env, stdio: Array(3 + pipes).fill("pipe"), detached: true });
     } catch (e) {
       resolve({ code: null, out: "", err: e.message, timedOut: false, missing: true });
       return;
@@ -55,6 +56,7 @@ export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box } = {
       resolve({ code, out, err, timedOut });
     });
     child.stdin.on("error", () => {});
+    if (child.pid) onSpawn?.(child, killAll);
     child.stdin.end(input ?? "");
   });
 }
@@ -118,12 +120,35 @@ export function missingTools(stage, found = { chrome: findChrome(), ffmpeg: find
 // limits on memory, CPU time, processes and file size.
 export const SANDBOX_NODE_LIMITS = { memoryBytes: 1024 ** 3, cpuSeconds: 60, processes: 64, fileBytes: 16 * 1024 ** 2, openFiles: 256 };
 
-export function runSandboxedNode(dir, args, { timeoutMs = 30_000 } = {}) {
+export function runSandboxedNode(dir, args, { timeoutMs = 30_000, pipes, onSpawn } = {}) {
   const real = fs.realpathSync(dir);
   const env = plainEnv(real, { NODE_OPTIONS: "" });
   return run(process.execPath, ["--permission", `--allow-fs-read=${real}`, "--disallow-code-generation-from-strings", ...args], {
-    cwd: real, timeoutMs, env, box: { keep: [{ path: real, write: false }], limits: SANDBOX_NODE_LIMITS },
+    cwd: real, timeoutMs, env, pipes, onSpawn, box: { keep: [{ path: real, write: false }], limits: SANDBOX_NODE_LIMITS },
   });
+}
+
+// Runs two such scripts, each in a box of its own, with what one writes to file
+// descriptor 3 arriving at the other's 4. The result is the first one's; the second is
+// killed once the first has ended, and only its error output is passed on.
+export async function runSandboxedPair(main, helper, { timeoutMs = 30_000 } = {}) {
+  const sides = [];
+  const start = ({ dir, args }) => runSandboxedNode(dir, args, { timeoutMs, pipes: 2, onSpawn: (child, kill) => sides.push({ child, kill }) });
+  const helping = start(helper);
+  const running = start(main);
+  if (sides.length === 2) {
+    for (const [from, to] of [[0, 1], [1, 0]]) {
+      const source = sides[from].child.stdio[3];
+      const target = sides[to].child.stdio[4];
+      for (const s of [source, target]) s.on("error", () => {});
+      source.pipe(target);
+    }
+  }
+  const result = await running;
+  // the first has ended; the second, if it has not, is not waited for
+  const left = sides[0]?.child;
+  if (left && left.exitCode === null && left.signalCode === null) sides[0].kill();
+  return { ...result, helperErr: (await helping).err };
 }
 
 // A version line of each tool, for the notes of a run.

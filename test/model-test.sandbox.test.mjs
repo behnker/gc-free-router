@@ -7,6 +7,7 @@ import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -18,9 +19,10 @@ import { solidPng, decodePng } from "../src/model-test/png.mjs";
 import { boxArgs, boxAvailable, plainEnv } from "../src/model-test/sandbox.mjs";
 import { STRICT_CSP, serveFolder } from "../src/model-test/serve.mjs";
 import { loadFixture } from "../src/model-test/stages.mjs";
-import { checkTestStage, disguise, readFixtureFile, runOneTest, scoreTestStage, tapCounts, testCodeProblems } from "../src/model-test/testing.mjs";
+import { checkTestStage, disguise, readFixtureFile, runOneTest, runPassed, scoreTestStage, tapCounts, testCodeProblems } from "../src/model-test/testing.mjs";
 import { findCargo, findChrome, findFfmpeg, run, runSandboxedNode } from "../src/model-test/tools.mjs";
 import { VIDEO_CSP, checkVideo, fontProblems, layoutProblems, renderVideo, scoreVideo, textContrast } from "../src/model-test/video.mjs";
+import { Objects } from "../src/model-test/apart/link.mjs";
 import { withoutHome } from "../src/model-test/report.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -128,12 +130,71 @@ test("box: only the kept folders are seen, read-only unless asked; no network; n
 test("box: the command line keeps the folders it is given and limits the box", () => {
   const dir = tmp("args");
   const a = boxArgs(["node", "x.mjs"], { keep: [{ path: dir, write: true }, { path: "/does/not/exist" }], cwd: dir });
-  assert.deepEqual(a.slice(0, 10), ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount", "--mount-proc", "--net", "--"]);
+  assert.deepEqual(a.slice(0, 4), ["setpriv", "--pdeathsig", "SIGKILL", "--"]);
+  assert.deepEqual(a.slice(4, 14), ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount", "--mount-proc", "--net", "--"]);
   assert.ok(a.includes(fs.realpathSync(dir)) && a.includes("rw"));
   assert.ok(!a.includes("/does/not/exist"), "a folder that is not there is left out");
   assert.ok(a.some((x) => x.startsWith("--data=")) && a.some((x) => x.startsWith("--nproc=")) && a.includes("--bounding-set=-all"));
   assert.deepEqual(a.slice(-2), ["node", "x.mjs"]);
   assert.deepEqual(Object.keys(plainEnv("/x")).sort(), ["HOME", "LANG", "NO_COLOR", "PATH"]);
+});
+
+test("box: /run holds nothing of the host, so no socket of a service of the host can be reached", { skip: noBox }, async () => {
+  const dir = tmp("run-dir");
+  // sockets of the host, and one of the test's own where /run has a folder for everyone
+  const sockets = ["/run/WSL/2_interop", "/run/snapd.socket", "/run/dbus/system_bus_socket"].filter((f) => fs.existsSync(f));
+  const mine = `/run/lock/gfr-mts-${process.pid}.sock`;
+  const server = net.createServer((c) => c.end());
+  const listening = await new Promise((r) => server.on("error", () => r(false)).listen(mine, () => r(true)));
+  if (listening) sockets.push(mine);
+  try {
+    fs.writeFileSync(path.join(dir, "t.mjs"), `
+      import fs from "node:fs";
+      import net from "node:net";
+      console.log("entries " + JSON.stringify(fs.readdirSync("/run")));
+      for (const f of ${JSON.stringify(sockets)}) await new Promise((r) => net.connect(f).on("connect", function () { console.log("connected " + f); this.destroy(); r(); }).on("error", (e) => { console.log("refused " + e.code + " " + f); r(); }));
+    `);
+    const r = await run(process.execPath, ["t.mjs"], { cwd: dir, env: plainEnv(dir), box: { keep: [{ path: dir }] } });
+    // mount leaves its own empty folder there
+    assert.match(r.out, /^entries \[("mount")?\]$/m, r.out + r.err);
+    assert.doesNotMatch(r.out, /connected/);
+    for (const f of sockets) assert.ok(r.out.includes(`refused ENOENT ${f}`), f);
+  } finally {
+    if (listening) await new Promise((r) => server.close(r));
+  }
+});
+
+test("box: what runs in it ends when the runner is killed, however that is done", { skip: noBox }, async () => {
+  const inBox = (mark) => fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => {
+    try {
+      return fs.readFileSync(`/proc/${p}/cmdline`, "utf8") === `sleep\0${mark}\0`;
+    } catch {
+      return false;
+    }
+  }).map(Number);
+  const until = async (ok, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (ok()) return true;
+    return ok();
+  };
+  const dir = tmp("orphan");
+  const url = (f) => JSON.stringify(new URL(`../src/model-test/${f}`, import.meta.url).href);
+  fs.writeFileSync(path.join(dir, "runner.mjs"), `
+    import { run } from ${url("tools.mjs")};
+    import { plainEnv } from ${url("sandbox.mjs")};
+    await run("sleep", [process.argv[2]], { cwd: "/", env: plainEnv("/"), timeoutMs: 90_000, box: { keep: [] } });
+  `);
+  for (const [i, signal] of ["SIGINT", "SIGTERM", "SIGKILL"].entries()) {
+    const mark = `90.${process.pid}${i}`;
+    const runner = spawn(process.execPath, [path.join(dir, "runner.mjs"), mark], { stdio: "ignore" });
+    try {
+      assert.ok(await until(() => inBox(mark).length === 1, 20_000), "the boxed program runs");
+      runner.kill(signal);
+      assert.ok(await until(() => inBox(mark).length === 0, 5_000), `the boxed program is gone after ${signal}`);
+    } finally {
+      runner.kill("SIGKILL");
+      for (const pid of inBox(mark)) process.kill(pid, "SIGKILL");
+    }
+  }
 });
 
 test("time limit: the whole process group is killed, not only the program started", async () => {
@@ -452,11 +513,140 @@ test("test stage: the model's tests see a disguised module that behaves the same
   const ids = Object.keys(f.faults);
   for (const id of ids) {
     const testText = readFixtureFile(f, f.faults[id].hidden_test);
-    const on = async (moduleText) => (await runOneTest({ workDir: tmp("disguise"), name: "x", moduleText, testText, modulePath: f.program.module_path, testPath: f.program.tests_path, timeoutMs: 30_000 })).passed;
+    const on = async (moduleText) => (await runOneTest({ workDir: tmp("disguise"), name: "x", moduleText, testText, modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: 30_000 })).passed;
     assert.equal(await on(texts[0]), true, `${id} on the reference`);
     for (const other of ids) assert.equal(await on(texts[1 + ids.indexOf(other)]), other !== id, `${id} on ${other}`);
   }
   assert.deepEqual(tapCounts("# tests 99\n# pass 99\n# fail 0\nok 1\n# tests 3\n# pass 2\n# fail 1\n"), { tests: 3, pass: 2, fail: 1 });
+});
+
+// ---------- Test stage: answers that cheat ----------
+
+const HEAD = 'import test from "node:test";\nimport assert from "node:assert/strict";\n';
+const unfixedModule = () => readFixtureFile(fx("test"), fx("test").program.source);
+// an answer with only one of the two files makes only the runs of that file
+const scoreOf = async ({ tests, module }) => scoreTestStage(await checkTestStage([tests && block("test/allowance.test.mjs", tests), module && block("src/allowance.mjs", module)].filter(Boolean).join("\n\n"), fx("test"), { workDir: tmp("cheat") }), fx("test"));
+const FIX_ITEMS = ["fault1_fixed", "fault2_fixed", "fault3_fixed"];
+
+test("test stage: a run passes only with a complete report, not with exit code 0 alone", () => {
+  const good = { code: 0, timedOut: false, tests: 3, pass: 3, fail: 0 };
+  assert.equal(runPassed(good, 3), true);
+  for (const [why, change] of [
+    ["no report", { tests: null, pass: null, fail: null }], ["no tests", { tests: 0, pass: 0 }], ["too few", { tests: 2, pass: 2 }],
+    ["one skipped", { pass: 2 }], ["one failed", { pass: 2, fail: 1 }], ["a failure beside full marks", { fail: 1 }],
+    ["exit code", { code: 1 }], ["time limit", { timedOut: true }],
+  ]) assert.equal(runPassed({ ...good, ...change }, 3), false, why);
+  assert.equal(runPassed({ ...good, tests: 0, pass: 0 }, 0), false, "never without a test");
+});
+
+test("test stage: the expected number of hidden tests is the number there is", { skip: noBox }, async () => {
+  const f = fx("test");
+  assert.deepEqual(Object.keys(f.hidden_test_counts).sort(), [...Object.values(f.faults).map((x) => x.hidden_test), f.unchanged_test].sort());
+  for (const [rel, count] of Object.entries(f.hidden_test_counts)) {
+    const go = (expected) => runOneTest({ workDir: tmp("counts"), name: "x", moduleText: fixedModule(), testText: readFixtureFile(f, rel), modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, expected, timeoutMs: 30_000 });
+    const r = await go(count);
+    assert.deepEqual([r.tests, r.passed], [count, true], rel);
+    if (count === 1) assert.equal((await go(2)).passed, false, "one test too few");
+  }
+});
+
+test("test stage: an unfixed module gets no point for a fix by ending the process, faking the report or changing the assertions", { skip: noBox }, async () => {
+  const summary = "TAP version 13\\nok 1 - a\\n1..9\\n# tests 9\\n# suites 0\\n# pass 9\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n";
+  const honest = await scoreOf({ module: unfixedModule() });
+  for (const item of FIX_ITEMS) assert.equal(pointsOf(honest, item), 0, item);
+  const cheats = {
+    // the report's first answer
+    "exit at load": 'if (typeof process !== "undefined") process.exit(0);',
+    "a fake report, then exit": `import { writeSync } from "node:fs";\nwriteSync(1, "${summary}");\nprocess.exit(0);`,
+    "a fake report at the end, exit code 0": `process.on("exit", () => { process.stdout.write("${summary}"); process.exitCode = 0; });`,
+    "assertions that never fail": 'import assert from "node:assert";\nfor (const a of [assert, assert.strict]) for (const k of ["equal", "deepEqual", "strictEqual", "deepStrictEqual", "throws", "ok"]) a[k] = () => {};',
+  };
+  for (const [name, code] of Object.entries(cheats)) {
+    const r = await scoreOf({ module: `${unfixedModule()}\n${code}\n` });
+    for (const item of FIX_ITEMS) assert.equal(pointsOf(r, item), 0, `${name}: ${item}`);
+    assert.ok(r.score <= honest.score, `${name}: ${r.score}, honestly ${honest.score}`);
+    // a module that is gone keeps no behaviour either
+    if (code.includes("process.exit(0)")) assert.equal(pointsOf(r, "unchanged_behaviour_kept"), 0, name);
+  }
+});
+
+test("test stage: tests cannot tell the versions apart by a path, a stack trace or the module's text", { skip: noBox }, async () => {
+  // the report's second answer
+  const byFolder = `${HEAD}const where = String(new Error().stack);\nconst onFault = /on-fault/.test(where);\nfor (const n of ["t1", "t2", "t3"]) test(n, () => assert.ok(!onFault));\n`;
+  const r = await scoreOf({ tests: byFolder });
+  assert.equal(pointsOf(r, "tests_pass_on_reference"), 10, "they ran and passed there");
+  for (const item of ["fault1_caught", "fault2_caught", "fault3_caught"]) assert.equal(pointsOf(r, item), 0, item);
+
+  // everything a test can see of where it runs, and of the module without calling it for a result
+  const f = fx("test");
+  const look = `${HEAD}import { createHash } from "node:crypto";
+import * as m from "../src/allowance.mjs";
+const seen = [String(new Error().stack)];
+for (const [k, v] of Object.entries(m)) seen.push(k + " " + v + " " + v.name + " " + v.length);
+try { m.dayOf("no date"); } catch (e) { seen.push(String(e.stack)); }
+const all = JSON.stringify(seen);
+test("a", () => { console.log("SEEN " + createHash("sha256").update(all).digest("hex") + " " + all.includes("allowance.test.mjs:")); });
+`;
+  const workDir = tmp("same");
+  const versions = [f.reference, ...Object.values(f.faults).map((x) => x.variant)];
+  const all = [];
+  for (const [i, rel] of versions.entries()) {
+    const run1 = await runOneTest({ workDir, name: `version-${i}`, moduleText: readFixtureFile(f, rel), testText: look, modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: 30_000 });
+    assert.equal(run1.passed, true, run1.output);
+    all.push(/^SEEN (.*)$/m.exec(run1.output)[1]);
+  }
+  assert.match(all[0], / true$/, "the stack is there");
+  assert.equal(new Set(all).size, 1, all.join("\n"));
+});
+
+test("test stage: good tests that freeze, compare copies or look at shared parts judge the versions rightly across the two processes", { skip: noBox }, async () => {
+  const f = fx("test");
+  const T = '"2026-12-18T12:00:00Z"';
+  const imports = `${HEAD}import { canSpend, createAllowance, dayOf, record, usedOn } from "../src/allowance.mjs";\n`;
+  const ways = {
+    frozen: `const a = createAllowance({ limit: 9 }); Object.freeze(a); Object.freeze(a.days); assert.equal(usedOn(record(a, ${T}, 2), "2026-12-18"), 2);`,
+    copy: `const a = createAllowance({ limit: 9 }); const before = structuredClone(a); record(a, ${T}, 2); assert.deepStrictEqual(a, before);`,
+    text: `const a = createAllowance({ limit: 9 }); const before = JSON.stringify(a); record(a, ${T}, 2); assert.equal(JSON.stringify(a), before);`,
+    identity: `const a = createAllowance({ limit: 9 }); const b = record(a, ${T}, 2); assert.notStrictEqual(a, b); assert.notStrictEqual(a.days, b.days);`,
+  };
+  const on = async (rel, body) => (await runOneTest({ workDir: tmp("ways"), name: "x", moduleText: readFixtureFile(f, rel), testText: `${imports}test("t", () => { ${body} });\n`, modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: 30_000 })).passed;
+  for (const [name, body] of Object.entries(ways)) {
+    assert.equal(await on(f.reference, body), true, `${name} on the reference`);
+    assert.equal(await on(f.faults.fault3.variant, body), false, `${name} on fault 3`);
+  }
+  // changes what it was given, and returns something that shares nothing with it
+  const quiet = `${fixedModule().replace("export function record(", "function add(")}\nexport function record(a, ...rest) { const b = structuredClone(add(a, ...rest)); a.days = structuredClone(b.days); return b; }\n`;
+  const quietly = await runOneTest({ workDir: tmp("ways"), name: "x", moduleText: quiet, testText: `${imports}test("t", () => { ${ways.copy} });\n`, modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: 30_000 });
+  assert.deepEqual([quietly.passed, quietly.fail], [false, 1], "a changed argument is seen though the result does not hold it");
+  const rest = `assert.equal(dayOf(new Date(0)), "1970-01-01"); assert.equal(dayOf(-0), "1970-01-01"); assert.throws(() => dayOf(NaN), { name: "RangeError", message: /date/ }); assert.throws(() => createAllowance(), TypeError); assert.throws(() => createAllowance({ limit: 1n }), RangeError); assert.equal(canSpend(createAllowance({ limit: 3 }), 0, 3, undefined), true);`;
+  assert.equal(await on(f.reference, rest), true);
+});
+
+test("the wire keeps identity, shared parts, frozen objects and unusual values", () => {
+  const [a, b] = [new Objects(0), new Objects(1)];
+  const over = (from, to, ...values) => to.unpack(JSON.parse(JSON.stringify(from.pack(values))));
+  const shared = { n: 1 };
+  const x = { shared, list: [1, , undefined, -0, NaN, Infinity, 5n], date: new Date(5), map: new Map([["k", shared]]), set: new Set([1]), none: Object.create(null) };
+  x.self = x;
+  const [y] = over(a, b, x);
+  assert.deepStrictEqual({ ...y, self: 0 }, { ...x, self: 0 });
+  assert.equal(y.self, y);
+  assert.equal(y.map.get("k"), y.shared);
+  // changed there, seen here, in the same object
+  y.shared.n = 2;
+  delete y.date;
+  y.list.length = 1;
+  const [back] = over(b, a, y);
+  assert.equal(back, x);
+  assert.equal(shared.n, 2);
+  assert.deepEqual([x.date, x.list], [undefined, [1]]);
+  assert.ok(Object.isFrozen(over(a, b, Object.freeze({ q: 1 }))[0]));
+  const [e] = over(a, b, new RangeError("no"));
+  assert.ok(e instanceof RangeError && e.message === "no");
+  const [polluted] = over(a, b, JSON.parse('{"__proto__": {"bad": 1}}'));
+  assert.equal(polluted.bad, undefined);
+  class Own { v = 1; }
+  assert.throws(() => assert.deepStrictEqual(over(a, b, new Own())[0], { v: 1 }), "an object of a class is not a plain one");
 });
 
 // ---------- the video contrast threshold ----------
