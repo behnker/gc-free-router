@@ -5,12 +5,12 @@ import { VERSION } from "./version.mjs";
 import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
   CF_HIGHEST_NEURONS_PER_1K,
-  FREE_ONLY_MODELS,
   PROVIDERS,
   VIRTUAL_MODELS,
   addableModelId,
   billedModelReason,
   findBilledModel,
+  freeOnlyRule,
   listAllAllowlistedModels,
   providerApiKey,
   unusedKeyNote,
@@ -737,9 +737,8 @@ async function runAddModel() {
   }
   const addableId = addableModelId(providerId, resolvedId);
   if (!addableId) {
-    const free = FREE_ONLY_MODELS[providerId];
     console.error(
-      `ERROR: '${resolvedId}' is not a model that ${provider.name} lists as free. Free there: ${free?.ids.join(", ")} (${free?.source}, ${free?.checkedOn}). Nothing saved.`
+      `ERROR: '${resolvedId}' is not a model that ${provider.name} lists as free. Free there: ${freeOnlyRule(providerId)}. Nothing saved.`
     );
     process.exit(1);
   }

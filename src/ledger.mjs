@@ -120,11 +120,14 @@ export class QuotaLedger {
   constructor(ledgerFilePath = DEFAULT_LEDGER_FILE) {
     this.ledgerFilePath = ledgerFilePath;
     this.inflight = new Map();
-    // Neurons promised to Cloudflare requests still in flight. Memory only, like `inflight`:
-    // nothing is left over after a restart, and a UTC day change cannot release them from the wrong day.
-    this.reservedNeurons = 0;
     this.gatewayUnavailableUntilMs = 0;
     this.state = this._loadOrInit();
+  }
+
+  // Neurons promised to Cloudflare requests still in flight. They are in the saved file, so that a router that is
+  // stopped or killed with requests in flight does not forget them (gfr-30a): see bookLeftoverNeurons().
+  get reservedNeurons() {
+    return this.state.cloudflareNeuronsReserved;
   }
 
   _emptyState(nowMs = Date.now()) {
@@ -156,6 +159,7 @@ export class QuotaLedger {
       guaranteedCostUsdToday: 0,
       paidCostUsdToday: 0,
       cloudflareNeuronsUsed: 0,
+      cloudflareNeuronsReserved: 0,
       providers,
       modelCooldowns: {},
       refusals: {},
@@ -172,6 +176,7 @@ export class QuotaLedger {
         return {
           ...base,
           ...parsed,
+          cloudflareNeuronsReserved: Math.max(0, Number(parsed.cloudflareNeuronsReserved) || 0),
           providers: { ...base.providers, ...(parsed.providers || {}) },
           modelCooldowns: parsed.modelCooldowns || {},
           refusals: keepRecentRefusals(parsed.refusals, nowMs),
@@ -191,8 +196,10 @@ export class QuotaLedger {
     const today = utcDateString(nowMs);
     if (this.state.utcDate !== today) {
       const refusals = keepRecentRefusals(this.state.refusals, nowMs);
+      const stillInFlight = this.reservedNeurons;
       this.state = this._emptyState(nowMs);
       this.state.refusals = refusals;
+      this.state.cloudflareNeuronsReserved = stillInFlight;
       this.save();
     }
   }
@@ -368,17 +375,34 @@ export class QuotaLedger {
     return new Map(this.inflight);
   }
 
-  // Holds the estimate while a request is in flight. Release it exactly once when the request ends;
-  // recordSuccess() is the only place that books the real figure.
+  // Holds the estimate while a request is in flight. When the request ends, call exactly one of
+  // releaseCloudflareNeurons() (what it used is known, and booked elsewhere) or bookCloudflareReservation().
   reserveCloudflareNeurons(estimatedNeurons, env = {}, nowMs = Date.now()) {
     const budget = this.canSpendCloudflareNeurons(estimatedNeurons, env, nowMs);
     if (!budget.allowed) return { ...budget, reserved: 0 };
-    this.reservedNeurons = Number((this.reservedNeurons + estimatedNeurons).toFixed(4));
+    this.state.cloudflareNeuronsReserved = Number((this.reservedNeurons + estimatedNeurons).toFixed(4));
+    this.save();
     return { ...budget, reserved: estimatedNeurons };
   }
 
   releaseCloudflareNeurons(reserved) {
-    this.reservedNeurons = Number(Math.max(0, this.reservedNeurons - reserved).toFixed(4));
+    if (!(reserved > 0)) return;
+    this.state.cloudflareNeuronsReserved = Number(Math.max(0, this.reservedNeurons - reserved).toFixed(4));
+    this.save();
+  }
+
+  // Counts a reservation as used: Cloudflare had the request, and nothing says what it took.
+  bookCloudflareReservation(reserved, nowMs = Date.now()) {
+    if (!(reserved > 0)) return;
+    this.ensureCurrentUtcDay(nowMs);
+    this.state.cloudflareNeuronsUsed = Number((this.state.cloudflareNeuronsUsed + reserved).toFixed(4));
+    this.releaseCloudflareNeurons(reserved);
+  }
+
+  // Reservations in the file of a router that has just started belong to requests that a stopped router left behind.
+  // Only the router may call this, once it listens: the command line reads the same file while a router is running.
+  bookLeftoverNeurons(nowMs = Date.now()) {
+    this.bookCloudflareReservation(this.reservedNeurons, nowMs);
   }
 
   // Books what an answer that broke off has already used, so that neither daily cap is undercounted.
