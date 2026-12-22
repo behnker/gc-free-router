@@ -30,7 +30,7 @@ import {
   inspectEnvSecurity,
   loadEnv,
 } from "./env.mjs";
-import { QuotaLedger } from "./ledger.mjs";
+import { formatCountdown, QuotaLedger } from "./ledger.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
@@ -228,9 +228,24 @@ async function runStatus() {
       `${nameCol} ${modCol} ${trainCol} ${stateCol} ${resetCol} ${reqCol}`
     );
     if (p.keyNote) console.log(`  ${p.keyNote}`);
+    for (const line of describeModelWaits(p)) console.log(`  ${line}`);
   }
   console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
   printProblemsToSolve(output.problemsToSolve);
+}
+
+// One line per resting model: how long, why, and which header said so.
+function describeModelWaits(p) {
+  if (!p.configured || p.quotaExhaustedUntilReset) return []; // the daily cap is one wait for all models
+  const resting = p.models.filter((m) => m.cooldown);
+  const lines = resting.map(
+    ({ id, cooldown: c }) => `resting: ${id} for ${formatCountdown(c.remainingSec)} (${c.why})`
+  );
+  const h = p.headerReset;
+  if (h?.modelId && p.models.length > 1 && !resting.some((m) => m.id === h.modelId)) {
+    lines.push(`limit of ${h.modelId} resets in ${h.human} (${h.header})`);
+  }
+  return lines;
 }
 
 // One block per refused model: what the provider said, and what to do. It does not end by waiting.

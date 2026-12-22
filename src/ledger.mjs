@@ -99,21 +99,38 @@ export function formatCountdown(seconds) {
   return `${secs}s`;
 }
 
-export function parseRetryAfterSeconds(headers, fallbackSeconds = 60, nowMs = Date.now()) {
-  if (!headers) return fallbackSeconds;
-  const getH = (k) =>
-    typeof headers.get === "function" ? headers.get(k) : headers[k];
-  const candidate =
-    getH("retry-after") ||
-    getH("x-ratelimit-reset-requests") ||
-    getH("x-ratelimit-reset-tokens") ||
-    getH("x-ratelimit-reset") ||
-    "";
-  const targetMs = parseResetHeaderToMs(candidate, nowMs);
-  if (targetMs && targetMs > nowMs) {
-    return Math.min(Math.max(1, Math.ceil((targetMs - nowMs) / 1000)), 86400);
+// No cooldown lasts longer than this, and a reset time further ahead is not kept as one. The ledger starts
+// anew at 00:00 UTC, so such a time could never be reached anyway.
+export const MAX_RESET_AHEAD_MS = 24 * 60 * 60 * 1000;
+// A provider may name a monthly or yearly reset; anything later than this is not a time but a mistake.
+const MAX_NAMED_RESET_AHEAD_MS = 366 * 24 * 60 * 60 * 1000;
+
+// The first of these headers that has a value, with its name.
+function firstHeader(headers, names) {
+  for (const header of names) {
+    const value = typeof headers.get === "function" ? headers.get(header) : headers[header];
+    if (value) return { header, value };
   }
-  return fallbackSeconds;
+  return { header: null, value: null };
+}
+
+// How long to rest after a 429, which header says so (null: none, the fallback is used), and the time that
+// header named (null: none, or not a plausible one).
+export function readRetryAfter(headers, fallbackSeconds = 60, nowMs = Date.now()) {
+  const { header, value } = firstHeader(headers || {}, [
+    "retry-after",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
+    "x-ratelimit-reset",
+  ]);
+  const targetMs = parseResetHeaderToMs(value, nowMs);
+  if (!targetMs || targetMs <= nowMs) return { seconds: fallbackSeconds, header: null, namedResetAtMs: null };
+  const aheadMs = targetMs - nowMs;
+  return {
+    seconds: Math.min(Math.max(1, Math.ceil(aheadMs / 1000)), MAX_RESET_AHEAD_MS / 1000),
+    header,
+    namedResetAtMs: aheadMs <= MAX_NAMED_RESET_AHEAD_MS ? targetMs : null,
+  };
 }
 
 export class QuotaLedger {
@@ -148,6 +165,8 @@ export class QuotaLedger {
         remainingTokensHeader: null,
         resetRequestsAtMs: null,
         resetTokensAtMs: null,
+        resetRequestsFrom: null, // { header, modelId }: where the time above comes from
+        resetTokensFrom: null,
         lastUsedModel: null,
         lastUsedAt: null,
       };
@@ -280,7 +299,38 @@ export class QuotaLedger {
     return Math.ceil((until - nowMs) / 1000);
   }
 
-  markCooldown(providerId, modelId, seconds, reason, nowMs = Date.now()) {
+  // The cooldown really in force for one model, for display; null when it is ready. It ends at 00:00 UTC at the
+  // latest, because the new day's ledger starts without cooldowns.
+  describeCooldown(providerId, modelId, nowMs = Date.now()) {
+    if (this.getCooldownRemainingSec(providerId, modelId, nowMs) <= 0) return null;
+    const entry = this.state.modelCooldowns[`${providerId}/${modelId}`] || {};
+    const providerUntilMs = this.state.providers[providerId]?.cooldownUntilMs || 0;
+    const untilMs = Math.min(Math.max(providerUntilMs, entry.untilMs || 0), nextUtcMidnightMs(nowMs));
+    const header = entry.header || null;
+    const namedResetAtIso = entry.namedResetAtMs ? new Date(entry.namedResetAtMs).toISOString() : null;
+    // The seconds in "http-429(retry-86400s)" are those at the start, before the end at 00:00 UTC.
+    const reason = String(entry.reason || "").replace(/\(retry-\d+s\)$/, "") || "unknown reason";
+    let why = reason;
+    if (header && !namedResetAtIso) {
+      why += `, no plausible time in ${header}`;
+    } else if (header && entry.namedResetAtMs > untilMs + 1000) {
+      why += `, ${header} says ${namedResetAtIso.slice(0, 16).replace("T", " ")} UTC; tried again sooner`;
+    } else if (header) {
+      why += `, time from ${header}`;
+    }
+    return {
+      untilMs,
+      untilIso: new Date(untilMs).toISOString(),
+      remainingSec: Math.ceil((untilMs - nowMs) / 1000),
+      reason,
+      header,
+      namedResetAtIso,
+      why,
+    };
+  }
+
+  // source: what readRetryAfter found, when the time comes from the provider's answer.
+  markCooldown(providerId, modelId, seconds, reason, nowMs = Date.now(), source = null) {
     this.ensureCurrentUtcDay(nowMs);
     const untilMs = nowMs + Math.max(1, seconds) * 1000;
     const mKey = `${providerId}/${modelId}`;
@@ -288,6 +338,8 @@ export class QuotaLedger {
       untilMs,
       reason,
       at: new Date(nowMs).toISOString(),
+      header: source?.header || null,
+      namedResetAtMs: source?.namedResetAtMs || null,
     };
     const pState = this.state.providers[providerId];
     if (pState) {
@@ -433,7 +485,7 @@ export class QuotaLedger {
     }
   }
 
-  updateRateLimitHeaders(providerId, headers, nowMs = Date.now()) {
+  updateRateLimitHeaders(providerId, headers, nowMs = Date.now(), modelId = null) {
     if (!headers || typeof headers.get !== "function") return;
     const pState = this.state.providers[providerId];
     if (!pState) return;
@@ -447,15 +499,18 @@ export class QuotaLedger {
     if (remTok !== null && remTok !== undefined) {
       pState.remainingTokensHeader = remTok;
     }
-    const rstReq =
-      headers.get("x-ratelimit-reset-requests") ||
-      headers.get("x-ratelimit-reset") ||
-      headers.get("retry-after");
-    const rstTok = headers.get("x-ratelimit-reset-tokens");
-    const parsedReqMs = parseResetHeaderToMs(rstReq, nowMs);
-    const parsedTokMs = parseResetHeaderToMs(rstTok, nowMs);
-    if (parsedReqMs) pState.resetRequestsAtMs = parsedReqMs;
-    if (parsedTokMs) pState.resetTokensAtMs = parsedTokMs;
+    const keepReset = (field, names) => {
+      const { header, value } = firstHeader(headers, names);
+      const atMs = parseResetHeaderToMs(value, nowMs);
+      if (!atMs) return;
+      // Too far ahead: no time is kept. For routing that is the same: with no requests left, the provider
+      // waits for 00:00 UTC either way.
+      const plausible = atMs - nowMs <= MAX_RESET_AHEAD_MS;
+      pState[`${field}AtMs`] = plausible ? atMs : null;
+      pState[`${field}From`] = plausible ? { header, modelId } : null;
+    };
+    keepReset("resetRequests", ["x-ratelimit-reset-requests", "x-ratelimit-reset", "retry-after"]);
+    keepReset("resetTokens", ["x-ratelimit-reset-tokens"]);
   }
 
   recordSuccess({

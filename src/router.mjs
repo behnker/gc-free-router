@@ -20,7 +20,8 @@ import {
   formatCountdown,
   nextPacificMidnightMs,
   nextUtcMidnightMs,
-  parseRetryAfterSeconds,
+  MAX_RESET_AHEAD_MS,
+  readRetryAfter,
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
@@ -216,7 +217,30 @@ export function buildModelsPayload() {
   };
 }
 
-function computeProviderReset(p, pState, activeCooldownMin, cfCapReached, nowMs) {
+// The latest reset time that a provider's rate-limit headers named, with the header and the model whose answer
+// carried it. Null when there is none, it has passed, or it is too far ahead (a ledger of an older version).
+function readHeaderReset(pState, nowMs) {
+  const [latest] = [
+    { atMs: pState.resetRequestsAtMs, from: pState.resetRequestsFrom },
+    { atMs: pState.resetTokensAtMs, from: pState.resetTokensFrom },
+  ]
+    .filter(({ atMs }) => atMs > nowMs && atMs - nowMs <= MAX_RESET_AHEAD_MS)
+    .sort((a, b) => b.atMs - a.atMs);
+  if (!latest) return null;
+  const sec = Math.max(1, Math.ceil((latest.atMs - nowMs) / 1000));
+  return {
+    atMs: latest.atMs,
+    atIso: new Date(latest.atMs).toISOString(),
+    inSec: sec,
+    human: formatCountdown(sec),
+    header: latest.from?.header || null,
+    modelId: latest.from?.modelId || null,
+  };
+}
+
+// When the provider as a whole gets its next allowance. A time that belongs to one of its models is left out
+// while others may be ready: it is shown for that model only.
+function computeProviderReset(p, headerReset, activeCooldownMin, cfCapReached, nowMs) {
   const policy = p.resetPolicy || { type: "daily-utc", label: "Daily 00:00 UTC" };
   const utcResetMs = nextUtcMidnightMs(nowMs);
   const ptResetMs = nextPacificMidnightMs(nowMs);
@@ -245,19 +269,14 @@ function computeProviderReset(p, pState, activeCooldownMin, cfCapReached, nowMs)
     };
   }
 
-  // 2. Live upstream x-ratelimit-reset-* header observed and still in future
-  const headerResetMs = Math.max(
-    pState.resetRequestsAtMs || 0,
-    pState.resetTokensAtMs || 0
-  );
-  if (headerResetMs > nowMs) {
-    const sec = Math.max(1, Math.ceil((headerResetMs - nowMs) / 1000));
+  // 2. Live upstream x-ratelimit-reset-* header: it speaks for one model, so only for a provider with one model
+  if (headerReset && p.models.length === 1) {
     return {
       resetScheduleLabel: policy.label,
-      nextResetAtMs: headerResetMs,
-      nextResetAtIso: new Date(headerResetMs).toISOString(),
-      nextResetInSec: sec,
-      nextResetHuman: formatCountdown(sec),
+      nextResetAtMs: headerReset.atMs,
+      nextResetAtIso: headerReset.atIso,
+      nextResetInSec: headerReset.inSec,
+      nextResetHuman: headerReset.human,
       resetSource: "upstream-header",
     };
   }
@@ -327,7 +346,8 @@ export function buildStatusPayload(
     const cfg = isProviderConfigured(p, env);
     const pState = ledger.state.providers[p.id] || {};
     const modelStatuses = p.models.map((m) => {
-      const cd = ledger.getCooldownRemainingSec(p.id, m.id, nowMs);
+      const cooldown = ledger.describeCooldown(p.id, m.id, nowMs);
+      const cd = cooldown ? cooldown.remainingSec : 0;
       return {
         id: m.id,
         compositeId: `${p.id}/${m.id}`,
@@ -335,6 +355,7 @@ export function buildStatusPayload(
         tierClass: m.tierClass || "standard",
         criticalEligible: Boolean(m.criticalEligible),
         cooldownSec: p.id === "cloudflare" && cfCapReached ? Math.max(cd, utcResetSec) : cd,
+        cooldown,
         refusal: ledger.getRefusal(p.id, m.id),
         excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
       };
@@ -344,9 +365,10 @@ export function buildStatusPayload(
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
         : 0;
+    const headerReset = readHeaderReset(pState, nowMs);
     const resetInfo = computeProviderReset(
       p,
-      pState,
+      headerReset,
       activeCooldownMin,
       cfCapReached,
       nowMs
@@ -393,6 +415,7 @@ export function buildStatusPayload(
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
+      headerReset,
       usageState: !cfg.configured
         ? "pending"
         : pState.requestsToday > 0
@@ -1099,7 +1122,7 @@ export async function handleChatCompletions({
         clearTimeout(timer);
         if (!upstreamResp.ok && !TIMED_OUT_STATUSES.has(upstreamResp.status)) cfUseUnknown = false;
 
-        ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers);
+        ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers, Date.now(), model.id);
 
         // If Cloudflare AI Gateway returned 404/401 because the gateway isn't created yet, fall back to direct
         if (
@@ -1144,12 +1167,15 @@ export async function handleChatCompletions({
             failoverTrail.push(`${provider.id}/${model.id}:cf-10k-neurons-exhausted`);
             break;
           }
-          const retrySec = parseRetryAfterSeconds(upstreamResp.headers, 60);
+          const retry = readRetryAfter(upstreamResp.headers, 60);
+          const retrySec = retry.seconds;
           ledger.markCooldown(
             provider.id,
             model.id,
             retrySec,
-            `http-429(retry-${retrySec}s)`
+            `http-429(retry-${retrySec}s)`,
+            Date.now(),
+            retry
           );
           failoverTrail.push(`${provider.id}/${model.id}:http-429(cooldown-${retrySec}s)`);
           break;
