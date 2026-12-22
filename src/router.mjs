@@ -24,6 +24,7 @@ import {
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
+import { StreamMeter } from "./stream-usage.mjs";
 import {
   MAX_BODY_WAIT_MS,
   REFUSAL_READ_BUDGET_MS,
@@ -873,17 +874,29 @@ export async function handleChatCompletions({
     let bodyArrived = false; // ... and the whole body came through
     let cacheHit = false;
 
+    // What a streamed answer took, whole or broken off: the provider's own figures, or else what was received.
+    const streamUse = (meter) => {
+      const isCf = provider.id === "cloudflare";
+      const reported = meter?.usage ?? null;
+      const tokensIn = reported?.tokensIn || (isCf ? cfBudget.tokensIn : estInTokens);
+      let tokensOut = meter?.tokensOut ?? 0;
+      // Cloudflare stops at the output limit, so a count of the text above it is an overcount.
+      if (isCf && !reported) tokensOut = Math.min(tokensOut, cfBudget.tokensOut);
+      return {
+        tokensIn,
+        tokensOut,
+        neurons: isCf ? estimateCloudflareNeurons(model, tokensIn, tokensOut) : 0,
+        costUsd: isPaid ? reported?.costUsd ?? estimatePaidCostUsd(model, tokensIn, tokensOut) : 0,
+      };
+    };
+
     // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
-    const endBroken = ({ errorCode, reason, streamedBytes, useGateway }) => {
+    const endBroken = ({ errorCode, reason, meter = null, useGateway }) => {
       const byClient = errorCode === "CLIENT_DISCONNECTED";
       if (!byClient) ledger.markCooldown(provider.id, model.id, 30, reason);
       failoverTrail.push(`${provider.id}/${model.id}:${reason}`);
-      const tokensOut = Math.ceil(streamedBytes / 16);
-      const neuronsDelta =
-        provider.id === "cloudflare" && !cacheHit
-          ? estimateCloudflareNeurons(model, cfBudget.tokensIn, tokensOut)
-          : 0;
-      const costUsd = isPaid ? estimatePaidCostUsd(model, estInTokens, tokensOut) : 0;
+      const { tokensIn, tokensOut, neurons, costUsd } = streamUse(meter);
+      const neuronsDelta = cacheHit ? 0 : neurons;
       ledger.recordPartialUse({ neurons: neuronsDelta, costUsd });
       recordAudit({
         status: byClient ? "cancelled" : "error",
@@ -895,7 +908,7 @@ export async function handleChatCompletions({
         viaCfGateway: useGateway,
         cacheHit,
         attempts: networkAttempts,
-        tokensIn: estInTokens,
+        tokensIn,
         tokensOut,
         neuronsDelta,
         costUsd,
@@ -910,6 +923,7 @@ export async function handleChatCompletions({
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
       const modesToTry = tryGatewayFirst ? [true, false] : [false];
+      let usageOptionRefused = false;
 
       for (const useGateway of modesToTry) {
         networkAttempts += 1;
@@ -1003,6 +1017,13 @@ export async function handleChatCompletions({
         ) {
           payloadObj.chat_template_kwargs = { enable_thinking: false };
         }
+        const addsUsage =
+          isStream &&
+          Boolean(provider.streamUsageOption) &&
+          !usageOptionRefused &&
+          !ledger.noStreamUsageOption.has(actualComposite) &&
+          body.stream_options?.include_usage !== true;
+        if (addsUsage) payloadObj.stream_options = { ...body.stream_options, include_usage: true };
         const upstreamBody = JSON.stringify(
           provider.id === "cloudflare" ? withCloudflareOutputLimit(payloadObj) : payloadObj
         );
@@ -1023,7 +1044,7 @@ export async function handleChatCompletions({
         } catch (netErr) {
           clearTimeout(timer);
           if (clientGone) {
-            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
             return;
           }
           if (useGateway) {
@@ -1109,7 +1130,7 @@ export async function handleChatCompletions({
           const refusal = await readRefusal(upstreamResp, controller, provider, model, useGateway);
           if (clientGone) {
             // The body was cut on this side: what it says is not the provider's reason.
-            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
             return;
           }
           ledger.recordRefusal(provider.id, model.id, refusal);
@@ -1132,6 +1153,13 @@ export async function handleChatCompletions({
             ledger.markCooldown(provider.id, model.id, 300, "http-400-invalid-key");
             failoverTrail.push(`${provider.id}/${model.id}:http-400-invalid-key`);
             break;
+          }
+          // The model may not know the option the router added: ask once more without it.
+          if (addsUsage && (upstreamResp.status === 400 || upstreamResp.status === 422) && !clientGone) {
+            usageOptionRefused = true;
+            modesToTry.push(useGateway);
+            failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}-retry-without-usage-option`);
+            continue;
           }
           if (
             resolved.isVirtual &&
@@ -1187,6 +1215,7 @@ export async function handleChatCompletions({
         });
 
         answered = true;
+        if (usageOptionRefused) ledger.noStreamUsageOption.add(actualComposite);
         const auditSelection = {
           ...selection,
           chosen: actualComposite,
@@ -1225,7 +1254,8 @@ export async function handleChatCompletions({
             connection: "keep-alive",
             ...commonOutHeaders,
           });
-          let streamedBytes = 0;
+          const meter = new StreamMeter({ dropUsagePart: addsUsage });
+          const pass = (bytes) => bytes.length > 0 && res.write(bytes);
           let stalled = false;
           const idleTimer = setTimeout(() => {
             stalled = true;
@@ -1234,38 +1264,34 @@ export async function handleChatCompletions({
           try {
             const nodeStream = Readable.fromWeb(upstreamResp.body);
             for await (const chunk of nodeStream) {
+              const bytes = meter.push(chunk);
               if (clientGone) break;
               idleTimer.refresh();
-              streamedBytes += chunk.length;
-              res.write(chunk);
+              pass(bytes);
             }
+            const last = meter.end();
+            if (!clientGone) pass(last);
           } catch (streamErr) {
+            meter.end();
             if (!clientGone) {
               const reason = stalled
                 ? `stream-stalled(${Math.round(streamIdleMs / 1000)}s)`
                 : `stream-cut(${streamErr?.cause?.code || streamErr?.name || "error"})`;
               const errorCode = stalled ? "UPSTREAM_STREAM_STALLED" : "UPSTREAM_STREAM_CUT";
-              endBroken({ errorCode, reason, streamedBytes, useGateway });
+              endBroken({ errorCode, reason, meter, useGateway });
               return;
             }
           } finally {
             clearTimeout(idleTimer);
           }
           if (clientGone) {
-            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes, useGateway });
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", meter, useGateway });
             return;
           }
           bodyArrived = true;
           res.end();
 
-          const approxOutTokens = Math.max(8, Math.ceil(streamedBytes / 16));
-          const actualNeurons =
-            provider.id === "cloudflare"
-              ? estimateCloudflareNeurons(model, cfBudget.tokensIn, approxOutTokens)
-              : 0;
-          const streamCostUsd = isPaid
-            ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
-            : 0;
+          const { tokensIn, tokensOut, neurons: actualNeurons, costUsd: streamCostUsd } = streamUse(meter);
           const streamRationale = buildRoutingRationale({
             effectiveTolerance,
             toleranceProfile,
@@ -1285,8 +1311,8 @@ export async function handleChatCompletions({
             requestedModel,
             attempts: networkAttempts,
             failoverTrail,
-            tokensIn: estInTokens,
-            tokensOut: approxOutTokens,
+            tokensIn,
+            tokensOut,
             neuronsDelta: actualNeurons,
             costUsd: streamCostUsd,
             viaCfGateway: useGateway,
@@ -1301,8 +1327,8 @@ export async function handleChatCompletions({
             viaCfGateway: useGateway,
             cacheHit,
             attempts: networkAttempts,
-            tokensIn: estInTokens,
-            tokensOut: approxOutTokens,
+            tokensIn,
+            tokensOut,
             neuronsDelta: actualNeurons,
             costUsd: streamCostUsd,
             failoverTrail,
@@ -1318,7 +1344,7 @@ export async function handleChatCompletions({
           rawText = await upstreamResp.text();
         } catch (bodyErr) {
           if (!clientGone) throw bodyErr;
-          endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+          endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
           return;
         }
         bodyArrived = true;

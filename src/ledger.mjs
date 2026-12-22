@@ -124,6 +124,8 @@ export class QuotaLedger {
     // nothing is left over after a restart, and a UTC day change cannot release them from the wrong day.
     this.reservedNeurons = 0;
     this.gatewayUnavailableUntilMs = 0;
+    // Models that refused a stream because the router asked for usage figures. Memory only.
+    this.noStreamUsageOption = new Set();
     this.state = this._loadOrInit();
   }
 
