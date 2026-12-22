@@ -11,7 +11,9 @@ export const MAX_MESSAGE_CHARS = 160;
 export const REFUSAL_MEMORY_MS = 7 * 24 * 60 * 60 * 1000;
 
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_BODY_WAIT_MS = 1500;
+export const MAX_BODY_WAIT_MS = 1500;
+// For all refusals of one request together: many slow ones must not add up. After it only the status is used.
+export const REFUSAL_READ_BUDGET_MS = 5000;
 const MAX_TEXT_CHARS = 4096;
 
 // Used only for an answer that comes from Cloudflare: another provider may give the same number another meaning.
@@ -43,6 +45,10 @@ const PASSING_KINDS = new Set(["quota", "input-flagged", "bot-check"]);
 // wanted, not a wait. What arrived before a limit, a cut or an abort is kept, with complete: false.
 export async function readErrorBody(resp, controller, { maxBytes = MAX_BODY_BYTES, waitMs = MAX_BODY_WAIT_MS } = {}) {
   if (!resp.body) return { text: "", complete: true };
+  if (waitMs <= 0) {
+    controller.abort();
+    return { text: "", complete: false };
+  }
   const chunks = [];
   let bytes = 0;
   let complete = false;
@@ -117,6 +123,35 @@ function base64Forms(value) {
   return forms;
 }
 
+const lowerAscii = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase()); // keeps every position
+
+// Removes each word that holds a piece of a known value: its first PIECE characters, or any PIECE characters
+// in a row with a letter and a digit. (A piece of letters only, inside the value, may be an ordinary word.)
+const PIECE = 8;
+function redactPieces(text, value) {
+  const hay = lowerAscii(text);
+  const val = lowerAscii(value);
+  const spans = [];
+  for (let i = 0; i + PIECE <= val.length; i += 1) {
+    const piece = val.slice(i, i + PIECE);
+    if (i > 0 && !(/\d/.test(piece) && /[a-z]/.test(piece))) continue;
+    for (let at = hay.indexOf(piece); at >= 0; at = hay.indexOf(piece, at + 1)) spans.push([at, at + PIECE]);
+  }
+  if (spans.length === 0) return text;
+  spans.sort((a, b) => a[0] - b[0]);
+  const inWord = (i) => i >= 0 && i < text.length && /[A-Za-z0-9_-]/.test(text[i]);
+  let out = "";
+  let done = 0;
+  for (let [from, to] of spans) {
+    if (to <= done) continue;
+    while (from > done && inWord(from - 1)) from -= 1;
+    while (inWord(to)) to += 1;
+    out += from >= done ? `${text.slice(done, from)}[redacted]` : "";
+    done = to;
+  }
+  return out + text.slice(done);
+}
+
 // Every key, token, password and account, project or gateway id in the environment, however it is broken up.
 function redactKnownValues(text, env) {
   let out = text;
@@ -129,12 +164,26 @@ function redactKnownValues(text, env) {
     if (core.length >= 8) {
       out = out.replace(new RegExp(core.split("").join("[^A-Za-z0-9]{0,6}"), "gi"), "[redacted]");
     }
+    out = redactPieces(out, value);
   }
   return out;
 }
 
 // Long words made of letters only, such as an error code in snake case, are not tokens.
 const isPlainWords = (s) => /^(?:[a-z]+(?:[_-][a-z]+)+|[A-Z]+(?:[_-][A-Z]+)+)$/.test(s);
+
+// What follows a word that announces an id or a key: "account_id=...", "API key provided: ...", "tenant '...'".
+const NAMED_VALUE = new RegExp(
+  "(?<![A-Za-z])" +
+    "((?:accounts?|acct|tenant|org|organi[sz]ation|users?|projects?|team|workspace|customer|(?:api|access|auth|secret)?[_-]?(?:key|token|secret))" +
+    "(?:[\\s_-]?id)?" +
+    "(?:\\s+(?:is|was|with|id|number|named|provided|given|used|value))*" +
+    "[\\s:=#/\"'`(\\[_-]{1,4})" +
+    "([A-Za-z0-9][A-Za-z0-9_.-]{5,})",
+  "gi"
+);
+// A word with a digit, or a long one that is no word: not "account restricted" or "key authentication_failed".
+const looksLikeId = (s) => /\d/.test(s) || (s.length >= 16 && !isPlainWords(s) && !/^(?:[a-z]+|[A-Z]+)$/.test(s));
 
 // Expects the output of normaliseText().
 function redactSecrets(text, env) {
@@ -151,14 +200,18 @@ function redactSecrets(text, env) {
       "[redacted]"
     )
     .replace(/\b(accounts|projects)\/[^/\s"']+/gi, "$1/[id]")
-    .replace(/\b(projects?)([\s/=:#"'-]{1,4})\d{6,}/gi, "$1$2[id]")
     .replace(/gen-lang-client-\d+/gi, "[id]")
     .replace(
       /(?<![A-Za-z0-9])(?:org|user|proj|project|acct|account|team|tenant)[_-](?:(?=[A-Za-z]{0,64}\d)[A-Za-z0-9]{8,}|[A-Za-z0-9]{16,})/gi,
       "[id]"
     )
     .replace(/[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g, "[email]")
+    .replace(/([?&][\w.-]*(?:key|token|secret|sig|auth|password|code|id)[\w.-]*=)[^&\s"'<>]+/gi, "$1[redacted]") // in a URL
+    .replace(NAMED_VALUE, (m, name, value) => (looksLikeId(value) ? `${name}[id]` : m))
     .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}/g, (m) => (isPlainWords(m) ? m : "[redacted]"))
+    // Shorter than that: hex digits, or a mix of digits, small and capital letters.
+    .replace(/(?<![A-Za-z0-9])(?=[0-9]*[a-f])(?=[a-f]*[0-9])[0-9a-f]{16,}(?![A-Za-z0-9])/gi, "[redacted]")
+    .replace(/(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=[A-Z0-9]*[a-z])(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{16,}/g, "[redacted]")
     .replace(/(?<!\d)\d{10,}(?!\d)/g, "[id]");
 }
 
@@ -200,7 +253,54 @@ function sanitizeCode(code, env) {
   if (typeof code !== "string" && typeof code !== "number") return null;
   const plain = normaliseText(String(code).slice(0, MAX_TEXT_CHARS));
   if (redactSecrets(plain, env) !== plain) return "redacted";
+  // A long number, or long digits and letters in one piece, is an id: error codes are short or made of words.
+  if (/^\d{7,}$/.test(plain) || /^(?=[a-z]*\d)(?=\d*[a-z])[a-z\d]{10,}$/i.test(plain)) return "redacted";
   return plain.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40) || null;
+}
+
+// ---- The user's own text ----
+
+const REPEATS_REQUEST = "(message left out: it repeats text of the request)";
+const wordsOf = (text) => toPrintableAscii(text).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+// The texts of a request's messages, without its structure (roles, ids) and embedded files.
+function collectTexts(value, into, depth = 0) {
+  if (typeof value === "string") {
+    if (!/^data:/i.test(value)) into.push(value);
+  } else if (value && typeof value === "object" && depth < 8) {
+    for (const [key, v] of Object.entries(value)) {
+      if (!/^(?:role|type|id|tool_call_id|detail)$/.test(key)) collectTexts(v, into, depth + 1);
+    }
+  }
+  return into;
+}
+
+// Returns a test for text that repeats what the user sent: four words in a row, something in quotes, or a whole
+// short message. The request is read once, and only when a provider refuses it.
+export function requestQuoteTest(messages) {
+  let all = null;
+  let short = [];
+  return (text, ownNames = []) => {
+    if (all === null) {
+      const texts = collectTexts(messages, []).map((t) => wordsOf(normaliseText(t)));
+      all = ` ${texts.join(" ")} `;
+      short = texts.filter((t) => t.length >= 4 && t.length <= 200);
+    }
+    const start = text.slice(0, 3 * MAX_MESSAGE_CHARS); // no more than the start is ever kept
+    const said = ` ${wordsOf(start)} `;
+    if (short.some((t) => said.includes(` ${t} `))) return true;
+    const words = said.trim().split(" ");
+    for (let i = 0; i + 4 <= words.length; i += 1) {
+      const run = words.slice(i, i + 4).join(" ");
+      if (run.length >= 16 && all.includes(` ${run} `)) return true;
+    }
+    const names = ownNames.map((n) => ` ${wordsOf(n)} `);
+    for (const [, double, single, back] of start.matchAll(/"([^"]{4,})(?:"|$)|(?<![A-Za-z0-9])'([^']{4,})(?:'|$)|`([^`]{4,})(?:`|$)/g)) {
+      const quoted = wordsOf(double || single || back);
+      if (quoted.length >= 4 && all.includes(` ${quoted} `) && !names.some((n) => n.includes(` ${quoted} `))) return true;
+    }
+    return false;
+  };
 }
 
 // ---- Reading the answer ----
@@ -276,12 +376,14 @@ export function extractProviderError(bodyText, httpStatus, complete = true) {
 
 // ---- What the refusal means ----
 
-const PASSES_LATER = /\b(?:remaining|resets?|try again|tomorrow|retry)\b/i;
+// A limit that ends by itself. "Try again after upgrading" does not.
+const PASSES_LATER =
+  /\b(?:resets?|tomorrow|today|daily|hourly|midnight|24 hours|temporar(?:y|ily)|(?:try again|retry)(?! (?:after|once|when|with)\b[^.]{0,30}\b(?:upgrad|paid|subscri|billing|payment)))\b/i;
 const NEEDS_PAID_PLAN = new RegExp(
   [
     "workers paid",
-    "\\b(?:needs?|requires?)\\b[^.]{0,40}\\bpaid\\b",
-    "\\bpaid (?:plan|tier|subscription|account)s? (?:is |are )?(?:needed|required|only)",
+    "(?<!\\b(?:not|never) |n't )\\b(?:needs?|requires?)\\b(?! no\\b)[^.]{0,40}\\bpaid\\b",
+    "(?<!\\bno )\\bpaid (?:plan|tier|subscription|account)s? (?:is |are )?(?:needed|required|only)",
     "\\bonly (?:available|offered|included|accessible)\\b[^.]{0,40}\\bpaid\\b",
     "\\bnot (?:available|offered|included|supported)\\b[^.]{0,40}\\bfree (?:plan|tier|account)",
   ].join("|"),
@@ -310,12 +412,14 @@ function classify({ status, code, text, fromCloudflare }) {
   if (/\b(?:input|prompt|content|messages?|request)\b[^.]{0,40}\bflagged\b|requires moderation/i.test(m)) {
     return known("input-flagged");
   }
-  if (NEEDS_PAID_PLAN.test(m)) return known("paid-plan-required");
-  if (NO_FREE_QUOTA.test(m) && !PASSES_LATER.test(m)) return known("paid-plan-required");
+  // "Daily limit reached, upgrade to a paid plan" is a used-up allowance: the model answers again tomorrow.
+  const passesLater = PASSES_LATER.test(m);
+  if (NEEDS_PAID_PLAN.test(m)) return known(passesLater ? "quota" : "paid-plan-required");
+  if (NO_FREE_QUOTA.test(m) && !passesLater && !/\bremaining\b/i.test(m)) return known("paid-plan-required");
   if (/\btotal limit\b/i.test(m)) return known("key-limit-reached");
   if (/quota|rate.?limit|too many requests|exhausted|limit exceeded/i.test(m)) return known("quota");
   if (status === 402) return ["payment-required", /credit|balance|payment|billing|fund/i.test(m)];
-  if (SUGGESTS_PAID_PLAN.test(m)) return known("paid-plan-required");
+  if (SUGGESTS_PAID_PLAN.test(m)) return known(passesLater ? "quota" : "paid-plan-required");
   if (TERMS.test(m) && TERMS_OPEN.test(m)) return known("terms-not-accepted");
   if (
     /no such model|\bmodel\b.{0,120}(?:not found|not available|does not exist|unknown|not supported)|unknown model|NOT_FOUND|model access denied|(?:not allowed to|not have|no) (?:access|use)\b[^.]{0,40}\bmodel/i.test(m)
@@ -331,13 +435,16 @@ function classify({ status, code, text, fromCloudflare }) {
   return ["refused", false];
 }
 
+// OVHcloud bills every request made with a key, so no hint may advise one.
+const OVH_NO_KEY = "OVHcloud is always called without a key: read the message, no key is needed or used";
+
 function hintFor(kind, providerId, viaGateway, gatewayRefused) {
   switch (kind) {
     case "permission":
       if (gatewayRefused) {
         return `the AI Gateway refuses the Cloudflare API token, not the ${providerId} key: make a token with AI Gateway access and save it with 'gc freerouter add-key cloudflare'`;
       }
-      if (providerId === "ovhcloud") return "OVHcloud is always called without a key: read the message, no key is needed or used";
+      if (providerId === "ovhcloud") return OVH_NO_KEY;
       return providerId === "cloudflare"
         ? `the Cloudflare API token lacks Workers AI permission${
             viaGateway ? " or AI Gateway permission" : ""
@@ -356,6 +463,7 @@ function hintFor(kind, providerId, viaGateway, gatewayRefused) {
     case "payment-required":
       return "the provider asks for payment or credit: nothing is bought, other providers answer instead";
     case "key-limit-reached":
+      if (providerId === "ovhcloud") return OVH_NO_KEY;
       return `the key has reached its own total limit, which does not reset: change the limit with the provider, or save another key with 'gc freerouter add-key ${providerId}'`;
     case "quota":
       return "a free allowance is used up for now: it ends by itself";
@@ -369,7 +477,17 @@ function hintFor(kind, providerId, viaGateway, gatewayRefused) {
 }
 
 // The reason a provider gave for a 401/402/403/404, in a form that is safe to show and to log.
-export function describeRefusal({ status, bodyText, bodyComplete = true, env = {}, providerId = "", viaGateway = false }) {
+// quotesRequest: see requestQuoteTest(); a message that repeats the user's text is not kept.
+export function describeRefusal({
+  status,
+  bodyText,
+  bodyComplete = true,
+  env = {},
+  providerId = "",
+  modelId = "",
+  viaGateway = false,
+  quotesRequest = () => false,
+}) {
   const { code, message, cfEnvelope } = extractProviderError(bodyText, status, bodyComplete);
   const text = cleanText(message, env);
   const fromCfApi = providerId === "cloudflare";
@@ -378,12 +496,16 @@ export function describeRefusal({ status, bodyText, bodyComplete = true, env = {
   const fromCloudflare = fromCfApi || gatewayRefused;
   // Cloudflare may give the code only in the text: "AiError: 5035: ..." or "AiGatewayError: 2042: ...".
   const codeInText = fromCloudflare ? text.match(/\bAi(?:Gateway)?Error: (\d{4,5})\b/) : null;
-  const safeCode = sanitizeCode(code, env) ?? (codeInText ? codeInText[1] : null);
+  const ownNames = [providerId, modelId];
+  const codeQuotes = typeof code === "string" && quotesRequest(cleanText(code, env), ownNames);
+  const safeCode = codeQuotes ? "redacted" : sanitizeCode(code, env) ?? (codeInText ? codeInText[1] : null);
+  const messageLeftOut = quotesRequest(text, ownNames);
   const [kind, known] = classify({ status, code: safeCode, text, fromCloudflare });
   return {
     status,
     code: safeCode,
-    message: shorten(text),
+    message: messageLeftOut ? REPEATS_REQUEST : shorten(text),
+    messageLeftOut,
     kind,
     known,
     needsAction: !PASSING_KINDS.has(kind),

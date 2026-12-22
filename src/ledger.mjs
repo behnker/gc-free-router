@@ -300,8 +300,12 @@ export class QuotaLedger {
     const prev = this.state.refusals[key];
     if (saysLess(refusal, prev)) return;
     const at = new Date(nowMs).toISOString();
+    // The same refusal, but its message was left out because it repeats the user's text: the older words stay.
+    const sameReason = prev && prev.status === refusal.status && prev.code === refusal.code && prev.kind === refusal.kind;
+    const keepWords = refusal.messageLeftOut && sameReason && prev.message;
     this.state.refusals[key] = {
       ...refusal,
+      ...(keepWords ? { message: prev.message, messageLeftOut: prev.messageLeftOut } : {}),
       providerId,
       modelId,
       firstAt: prev && prev.status === refusal.status && prev.code === refusal.code ? prev.firstAt : at,
@@ -320,10 +324,12 @@ export class QuotaLedger {
     return false;
   }
 
-  // Forgets refusals so that the rings try these models again at once: all of them, one provider's, or one model's.
+  // Forgets refusals so that the rings try these models again at once: one provider's, one model's, or, only when
+  // asked for with all: true, every one.
   // Cloudflare's include those of other providers that its AI Gateway refused: they depend on the same token.
-  clearRefusals({ providerId = null, modelId = null } = {}) {
+  clearRefusals({ all = false, providerId = null, modelId = null } = {}) {
     const cleared = [];
+    if (!providerId && all !== true) return cleared;
     for (const [key, r] of Object.entries(this.state.refusals || {})) {
       const ofProvider = r.providerId === providerId || (providerId === "cloudflare" && !modelId && r.gatewayRefused);
       if (providerId && !ofProvider) continue;

@@ -1,6 +1,7 @@
 // test/router.test.mjs — Automated test suite for gc-free-router
+import { forbiddenCalls, forbidPort, liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -2658,7 +2659,7 @@ const until = async (cond) => {
 // { status, raw } writes the body itself. With gateway: true the AI Gateway is played too, as "gateway/<provider>".
 async function spreadRig(
   t,
-  { keys = [], ovh = true, behave = () => ({}), env = {}, streamIdleMs, localRing = false, gateway = false } = {}
+  { keys = [], ovh = true, behave = () => ({}), env = {}, streamIdleMs, refusalReadBudgetMs, localRing = false, gateway = false } = {}
 ) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-rig-"));
   const rig = { hits: [], behave, upstreamClosed: 0, received: "" };
@@ -2724,6 +2725,7 @@ async function spreadRig(
     accountsCache: null,
     envOverrides: { ...envOverrides, ...env },
     ...(streamIdleMs ? { streamIdleMs } : {}),
+    ...(refusalReadBudgetMs ? { refusalReadBudgetMs } : {}),
     ...(localRing
       ? {
           localAiSupervisor: {
@@ -3808,7 +3810,7 @@ test("107. D2: clear-refusals brings an excluded model back to the rings, with a
   assert.ok(rig.ledger.getCooldownRemainingSec("groq", "g1") > 0);
   assert.match((await cli(["groq"])).out, /No refusal to clear for groq/);
   // Wrong use changes nothing.
-  for (const args of [[], ["nobody"], ["groq", "--all"]]) assert.equal((await cli(args)).code, 2);
+  for (const args of [[], ["nobody"], ["groq/"], ["groq", "--all"]]) assert.equal((await cli(args)).code, 2);
 
   // Not for a web page, nor without the local header.
   for (const headers of [{}, { "x-gc-local-admin": "1", origin: "http://evil.example" }]) {
@@ -3985,7 +3987,7 @@ test("112. D4, D6, D10: a refusal body that hangs, breaks off or never ends cost
   });
   for (kind of Object.keys(bodies)) {
     rig.clearCooldowns();
-    rig.ledger.clearRefusals();
+    rig.ledger.clearRefusals({ all: true });
     const t0 = Date.now();
     assert.equal((await rig.ask(CF_DEEPSEEK)).status, 503, kind);
     const ms = Date.now() - t0;
@@ -4000,7 +4002,7 @@ test("112. D4, D6, D10: a refusal body that hangs, breaks off or never ends cost
   // In a ring the next provider still answers.
   kind = "hangs";
   rig.clearCooldowns();
-  rig.ledger.clearRefusals();
+  rig.ledger.clearRefusals({ all: true });
   assert.equal((await rig.ask("gc-free-coding")).status, 200);
 });
 
@@ -4110,7 +4112,7 @@ test("117. D8: an answer that says less, or a client that leaves, does not repla
   assert.equal(kept().kind, "terms-not-accepted");
 
   // The client leaves while the refusal's body is on its way: nothing is recorded, and nothing else is tried.
-  rig.ledger.clearRefusals();
+  rig.ledger.clearRefusals({ all: true });
   rig.clearCooldowns();
   rig.behave = () => ({
     status: 403,
@@ -4151,6 +4153,317 @@ test("119. D11: a long trail header drops the messages before it drops steps", a
   assert.equal(trailForHeader(Array(99).fill("a/b:http-500")).length, 512);
 });
 
+// ---- gfr-0yl, second review: N1 to N7 and the faults that no test caught ----
+
+test("120. N1: a connection to a forbidden port is refused and written down, also in a child with its own environment", async (t) => {
+  assert.ok(process.env.GC_TEST_FORBIDDEN_PORTS.split(",").includes("4010"));
+  // A stand-in for the router in use: it must not see one request.
+  let hits = 0;
+  const live = http.createServer((req, res) => {
+    hits += 1;
+    res.end("{}");
+  });
+  const port = await startServer(live);
+  t.after(() => stopServer(live));
+  forbidPort(port);
+
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`), (err) => err.cause.code === "ERR_TEST_FORBIDDEN_PORT");
+  await new Promise((resolve) => http.get({ host: "127.0.0.1", port }, resolve).on("error", resolve));
+  const env = { PATH: process.env.PATH };
+  const code = `fetch("http://127.0.0.1:${port}/").then(() => console.log("reached"), (e) => console.log(e.cause.code))`;
+  const viaBash = (cb) => execFile("bash", ["-c", 'exec node -e "$0"', code], { env }, (err, out) => cb(out));
+  assert.match(await new Promise(viaBash), /^ERR_TEST_FORBIDDEN_PORT/);
+  assert.match(execFileSync(process.execPath, ["-e", code], { env, encoding: "utf8", timeout: 10000 }), /^ERR_TEST_FORBIDDEN_PORT/);
+  assert.match(spawnSync(process.execPath, ["-e", code], { env, encoding: "utf8", timeout: 10000 }).stdout, /^ERR_TEST_FORBIDDEN_PORT/);
+  assert.equal(hits, 0);
+  assert.equal(forbiddenCalls(port).length, 5);
+
+  // A script that would take the default port gets one on which nothing listens.
+  const shown = execFileSync("bash", ["-c", "echo $GC_FREEROUTER_PORT"], { env, encoding: "utf8" }).trim();
+  assert.ok(shown !== "" && shown !== "4010", shown);
+});
+
+test("121. N2: no refusal by OVHcloud advises adding a key", async () => {
+  const cases = [
+    [401, "Invalid API key", "permission"],
+    [403, "Forbidden", "permission"],
+    [403, "Key limit exceeded (total limit)", "key-limit-reached"],
+    [403, "This model requires a paid plan", "paid-plan-required"],
+    [402, "Insufficient credits", "payment-required"],
+    [403, "You must accept the terms first", "terms-not-accepted"],
+    [404, "The model does not exist", "model-not-available"],
+    [403, "Quota exceeded", "quota"],
+    [403, "Your input was flagged", "input-flagged"],
+    [403, "Just a moment...", "bot-check"],
+    [403, "Something odd", "refused"],
+  ];
+  for (const [status, message, kind] of cases) {
+    for (const viaGateway of [false, true]) {
+      const r = await describe({ providerId: "ovhcloud", status, viaGateway, body: { error: { message } } });
+      assert.equal(r.kind, kind, message);
+      assert.doesNotMatch(r.hint, /add-key|another key|new key/, message);
+    }
+  }
+  // Others are still told to.
+  const other = await describe({ providerId: "openrouter", body: { error: { message: "Key limit exceeded (total limit)" } } });
+  assert.match(other.hint, /add-key openrouter'/);
+});
+
+const PART_KEY = "cfTok_AbCdEf12GhIjKl34MnOp";
+
+test("122. N3: a part of a known key, an unknown key and an id after its name do not get through", async () => {
+  const env = { GROQ_API_KEY: PART_KEY, CLOUDFLARE_ACCOUNT_ID: FAKE_CF_ACCOUNT };
+  const cases = [
+    ["Incorrect API key provided: cfTok_AbCdEf12", ["cfTok", "AbCdEf12"]],
+    ["refused: cfTok_Ab", ["cfTok"]], // its first 8 characters
+    ["refused: xx CFTOK_ABCDEF12", ["CFTOK", "ABCDEF12"]],
+    ["refused: ...EF12GHIJKL34", ["EF12", "KL34"]], // a middle part
+    ["for 0123456789ab only", ["0123456789ab"]],
+    ["credential Zk4TqW9xLmB2vRt7YpQe refused", ["Zk4T", "YpQe"]], // 20 characters, no known form
+    ["key Zk4TqW9x refused", ["Zk4TqW9x"]],
+    ["token: abcdefghijkLMNOPqr refused", ["abcdefghijk"]],
+    ["no access for account 123456789", ["123456789"]],
+    ["account_id=ab12cd34ef56 refused", ["ab12cd34ef56"]],
+    ["account id is 'ab12cd34' here", ["ab12cd34"]],
+    ["organisation #7654321 refused", ["7654321"]],
+    ["tenant 0a1b2c3d4e5f60718293 refused", ["0a1b2c", "718293"]],
+    ["see 0a1b2c3d4e5f60718293 there", ["0a1b2c", "718293"]],
+    ["GET https://example.com/v1/x?a=1&token=opensesame&b=2 refused", ["opensesame"]],
+  ];
+  for (const [message, leaks] of cases) {
+    const r = await describe({ env, body: { error: { message } } });
+    for (const leak of leaks) assert.ok(!r.message.includes(leak), `${JSON.stringify(message)} leaks ${leak}: ${r.message}`);
+  }
+  // Text that only looks a little like it stays whole.
+  for (const message of [
+    "The key authentication_failed for account restricted (region eu-west-3)",
+    "max tokens: 131072 exceeded, limit 1000000, model @cf/deepseek-ai/deepseek-v4.1-flash-1214",
+    "The user organization does not support this project",
+  ]) {
+    assert.equal((await describe({ env, body: { error: { message } } })).message, message);
+  }
+  for (const [code, kept] of [[123456789, "redacted"], ["ab12cd34ef56", "redacted"], ["cfTok_AbCd", "redacted"], [10000, "10000"], ["insufficient_quota", "insufficient_quota"]]) {
+    assert.equal((await describe({ env, body: { error: { code, message: "m" } } })).code, kept);
+  }
+});
+
+test("123. N3: a part of a key and an account number reach none of the five places", async (t) => {
+  const rig = await spreadRig(t, {
+    keys: ["cloudflare"],
+    ovh: false,
+    env: { CLOUDFLARE_API_TOKEN: PART_KEY },
+    behave: () => cfRefusal(123456789, `Incorrect API key provided: ${PART_KEY.slice(0, 14)} for account 987654321`),
+  });
+  const resp = await rig.ask(CF_DEEPSEEK);
+  const get = async (route) => (await fetch(`http://127.0.0.1:${rig.port}${route}`)).text();
+  const places = {
+    caller: JSON.stringify(resp.error),
+    status: await get("/v1/status"),
+    health: await get("/health"),
+    audit: JSON.stringify(rig.audit()),
+    ledger: fs.readFileSync(rig.ledgerFile, "utf8"),
+  };
+  assert.match(places.ledger, /Incorrect API key provided: \[redacted\]/);
+  for (const [place, text] of Object.entries(places)) {
+    for (const leak of ["cfTok", "123456789", "987654321"]) assert.ok(!text.includes(leak), `${place} shows ${leak}`);
+  }
+});
+
+test("124. N4: a limit that ends by itself is no paid plan, and the model is asked again", async (t) => {
+  const kinds = [
+    ["Daily free limit reached. Upgrade to a paid plan or try again tomorrow", "quota"],
+    ["you have used up your daily free allocation of 10,000 neurons, please upgrade to Cloudflare's Workers Paid plan", "quota"],
+    ["Free requests used up for today. More requires a paid plan", "quota"],
+    ["Please upgrade your plan or retry in 3 hours", "quota"],
+    ["Your free quota for this model is 0 today", "quota"],
+    ["This model requires no paid plan; permission denied for this key", "permission"],
+    ["This model does not require a paid plan, permission denied", "permission"],
+    ["No paid plan needed, permission denied", "permission"],
+    // Still a paid plan.
+    ["This model requires a paid plan", "paid-plan-required"],
+    ["This model requires a paid plan. Try again after upgrading", "paid-plan-required"],
+    ["Please upgrade your plan to use it", "paid-plan-required"],
+  ];
+  for (const [message, kind] of kinds) {
+    const r = await describe({ providerId: "groq", body: { error: { message } } });
+    assert.deepEqual([r.kind, r.excludeFromFreeRings], [kind, kind === "paid-plan-required"], message);
+  }
+
+  const rig = await spreadRig(t, {
+    keys: ["cloudflare"],
+    behave: (p) => (p === "cloudflare" ? { status: 403, text: JSON.stringify({ error: { message: kinds[0][0] } }) } : {}),
+  });
+  for (const m of PROVIDERS.cloudflare.models) await rig.ask(`cloudflare/${m.id}`);
+  assert.equal(rig.ledger.listRefusals({ needsActionOnly: true }).length, 0);
+  rig.behave = () => ({});
+  rig.clearCooldowns();
+  const served = [];
+  for (let i = 0; i < 6; i += 1) served.push((await rig.ask("gc-free-coding", { agent: `n${i}` })).served);
+  assert.ok(served.some((s) => s.startsWith("cloudflare/")), served.join());
+});
+
+test("125. N5: only a well-formed request clears refusals", async (t) => {
+  const rig = await spreadRig(t);
+  const refused = { status: 403, kind: "permission", needsAction: true };
+  rig.ledger.recordRefusal("groq", "g1", refused);
+  rig.ledger.recordRefusal("groq", "g2", refused);
+  rig.ledger.recordRefusal("zai", "z1", refused);
+  const post = async (body) => {
+    const r = await fetch(`http://127.0.0.1:${rig.port}/v1/refusals/clear`, {
+      method: "POST",
+      headers: { "x-gc-local-admin": "1" },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+    return [r.status, (await r.json()).cleared];
+  };
+  for (const body of [
+    "", "{}", "[]", "null", "7", '"groq"', "{broken",
+    { provider: "groq" }, { providerId: "" }, { providerId: null, modelId: null }, { providerId: ["groq"] },
+    { providerId: "nobody" }, { providerId: "constructor" }, { modelId: "g1" }, { providerId: "groq", modelId: "" },
+    { providerId: "groq", model: "g1" }, { all: false }, { all: "true" }, { all: true, providerId: "groq" },
+  ]) {
+    assert.deepEqual(await post(body), [400, undefined], JSON.stringify(body));
+  }
+  assert.deepEqual(rig.ledger.clearRefusals(), []);
+  assert.equal(rig.ledger.listRefusals().length, 3);
+  assert.deepEqual(await post({ providerId: "groq", modelId: "g1" }), [200, ["groq/g1"]]);
+  assert.deepEqual(await post({ providerId: "groq" }), [200, ["groq/g2"]]);
+  assert.deepEqual(await post({ all: true }), [200, ["zai/z1"]]);
+});
+
+test("126. The clear address refuses a caller from another machine", async () => {
+  const { Readable } = await import("node:stream");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-126-"));
+  const { server, ledger } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+    envOverrides: BLANK_PROVIDER_KEYS,
+  });
+  ledger.recordRefusal("groq", "g1", { status: 403, kind: "permission", needsAction: true });
+  // The server listens on 127.0.0.1 only, so the caller's address is given by hand.
+  const from = (remoteAddress) =>
+    new Promise((resolve) => {
+      const req = Object.assign(Readable.from([Buffer.from('{"all":true}')]), {
+        method: "POST",
+        url: "/v1/refusals/clear",
+        headers: { "x-gc-local-admin": "1" },
+        socket: { remoteAddress },
+      });
+      let status;
+      const res = { setHeader() {}, once() {}, on() {}, writeHead: (s) => (status = s), end: () => resolve(status) };
+      server.emit("request", req, res);
+    });
+  for (const address of ["192.0.2.7", "::ffff:192.0.2.7", "2001:db8::7", ""]) assert.equal(await from(address), 403, address);
+  assert.equal(ledger.listRefusals().length, 1);
+  assert.equal(await from("127.0.0.1"), 200);
+  assert.equal(ledger.listRefusals().length, 0);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("127. N6: many refusals with slow bodies cost one short wait together", async (t) => {
+  const start = '{"error":{"message":"No access to this model"';
+  const rig = await spreadRig(t, {
+    keys: ["cloudflare", "nvidia", "groq", "google"],
+    behave: (p) => (p === "ovhcloud" ? {} : { status: 403, raw: (res) => res.write(start) }),
+    refusalReadBudgetMs: 400,
+  });
+  // OVHcloud is tried last: everything else rests on a slow refusal first.
+  const t0 = Date.now();
+  let refusedCount = 0;
+  for (let i = 0; i < 20 && refusedCount < 4; i += 1) {
+    assert.equal((await rig.ask("gc-free-coding", { agent: `s${i}`, headers: { "x-gc-tolerance": "strict" } })).status, 200);
+    refusedCount = Math.max(...rig.audit().map((e) => (e.failoverTrail || []).filter((s) => s.includes(":http-403")).length));
+    if (refusedCount < 4) {
+      rig.clearCooldowns();
+      rig.ledger.clearRefusals({ all: true });
+    }
+  }
+  assert.ok(refusedCount >= 4, `only ${refusedCount} refusals in one request`);
+  const last = rig.audit().at(-1);
+  assert.ok(last.latencyMs < 1500, `${last.latencyMs} ms for ${refusedCount} refusals (${Date.now() - t0} ms in all)`);
+  // The first reason was read; for the last only the status is known.
+  const steps = last.failoverTrail.filter((s) => s.includes(":http-403"));
+  assert.match(steps[0], /"No access to this model"|"No access to this"/);
+  assert.doesNotMatch(steps.at(-1), /"/);
+});
+
+test("128. N7: a message that repeats the user's text is not kept, not even in part", async (t) => {
+  const { requestQuoteTest } = await import("../src/refusal.mjs");
+  const messages = [
+    { role: "system", content: "Answer in German." },
+    { role: "user", content: [{ type: "text", text: "Please write a letter to my doctor, Anna Müller,\nabout the <b>red</b> rash and the model" }] },
+    { role: "assistant", tool_calls: [{ id: "call_1", function: { name: "f", arguments: '{"street":"12 Harbour Lane Bristol"}' } }] },
+    { role: "user", content: "Is openai/doctor-120b good at this?" },
+  ];
+  const quotes = requestQuoteTest(messages);
+  for (const text of [
+    "Refused: write a letter to my doctor",
+    'Refused content "doctor, Anna"',
+    "Refused 'Harbour Lane' as input",
+    "Refused `red rash",
+    "PLEASE WRITE... a -- letter, to",
+    "Not allowed: Answer in German.",
+  ]) {
+    assert.equal(quotes(text, ["groq", "m"]), true, text);
+  }
+  for (const text of [
+    "Your account may not use this model",
+    "Please write to support about the model",
+    'The model "openai/doctor-120b" is not enabled',
+    "",
+  ]) {
+    assert.equal(quotes(text, ["groq", "openai/doctor-120b"]), false, text);
+  }
+  assert.equal(requestQuoteTest(undefined)("Authentication error"), false);
+  assert.equal(requestQuoteTest([{ role: "user", content: "hi" }])("this is a hint"), false);
+
+  const secret = "my neighbour Karl Schmidt owes me money";
+  const say = (message, code = 7) => ({ status: 403, text: JSON.stringify({ error: { code, message } }) });
+  const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false, behave: () => say("Permission denied for this token") });
+  const extra = [{ role: "user", content: `Tell the court that ${secret} since May.` }];
+  await rig.ask(CF_DEEPSEEK, { extra });
+  assert.equal(rig.ledger.getRefusal("cloudflare", CF_MODEL).message, "Permission denied for this token");
+
+  // The same refusal, now with the user's text: the older words stay, the new ones are not kept.
+  rig.clearCooldowns();
+  rig.behave = () => say(`Permission denied for: "${secret}"`);
+  const resp = await rig.ask(CF_DEEPSEEK, { extra, headers: { "x-gc-privacy": "private" } });
+  const kept = rig.ledger.getRefusal("cloudflare", CF_MODEL);
+  assert.deepEqual([kept.message, kept.count, kept.kind], ["Permission denied for this token", 2, "permission"]);
+
+  rig.clearCooldowns();
+  rig.behave = () => say(`Permission denied for: "${secret}"`, secret);
+  await rig.ask(CF_DEEPSEEK, { extra });
+  const other = rig.ledger.getRefusal("cloudflare", CF_MODEL);
+  assert.deepEqual([other.message, other.code], ["(message left out: it repeats text of the request)", "redacted"]);
+  const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).text();
+  for (const text of [JSON.stringify(resp.error), fs.readFileSync(rig.ledgerFile, "utf8"), JSON.stringify(rig.audit()), status]) {
+    assert.doesNotMatch(text, /Karl|Schmidt|neighbour/);
+  }
+});
+
+test("129. An exclusion ends 7 days after the last refusal, also in a router that keeps running", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-129-"));
+  const ledger = new QuotaLedger(path.join(dir, "ledger.json"));
+  const at = Date.UTC(2026, 11, 1, 12);
+  const week = 7 * 24 * 60 * 60 * 1000;
+  ledger.recordRefusal("groq", "g1", { status: 403, kind: "paid-plan-required", needsAction: true, excludeFromFreeRings: true }, at);
+  assert.equal(ledger.isExcludedFromFreeRings("groq", "g1", at + week - 1), true);
+  assert.equal(ledger.isExcludedFromFreeRings("groq", "g1", at + week), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("130. A server error rests the model for 30 seconds and is no refusal", async (t) => {
+  for (const status of [500, 503]) {
+    const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false, behave: () => ({ status }) });
+    await rig.ask(CF_DEEPSEEK);
+    const rest = rig.ledger.getCooldownRemainingSec("cloudflare", CF_MODEL);
+    assert.ok(rest > 25 && rest <= 30, `HTTP ${status} rests ${rest} s`);
+    assert.equal(rig.ledger.getRefusal("cloudflare", CF_MODEL), null);
+  }
+});
+
 // ---- OVHcloud is free only without a key (gfr-j2y) ----
 
 const OVH_KEY_NOTE = "key present, not used: OVHcloud bills requests made with a key";
@@ -4181,15 +4494,18 @@ async function authMock(t) {
   return { seen, url: `http://127.0.0.1:${port}/v1` };
 }
 
-// Runs a script of this repository with nothing from the caller's environment.
-const runScript = (file, args, env, input = "") =>
-  new Promise((resolve) => {
-    const child = execFile(file, args, { env, cwd: process.cwd(), timeout: 20000 }, (err, stdout, stderr) =>
+// Runs a script of this repository with nothing from the caller's environment. Without a port in env it uses one
+// on which nothing listens: a script that finds no port would use 4010, the router that is in use.
+const runScript = async (file, args, env, input = "") => {
+  const port = env.GC_FREEROUTER_PORT || String(await freePort());
+  return new Promise((resolve) => {
+    const child = execFile(file, args, { env: { ...env, GC_FREEROUTER_PORT: port }, cwd: process.cwd(), timeout: 20000 }, (err, stdout, stderr) =>
       resolve({ code: err ? err.code : 0, out: stdout + stderr })
     );
     child.stdin.on("error", () => {}); // the script may end without reading
     child.stdin.end(input);
   });
+};
 
 test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; status, doctor and page say so", async (t) => {
   const ovh = await authMock(t);
@@ -4294,17 +4610,28 @@ test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; statu
   assert.equal(note({ keyNote: null }, String), "");
 });
 
-test("98. add-key ovhcloud explains why and saves nothing", async () => {
+test("98. add-key ovhcloud explains why and saves nothing", async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-98-"));
   const bin = path.join(tmpDir, "bin");
   const curlLog = path.join(tmpDir, "curl.log");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "curl"), `#!/bin/sh\necho called >> "${curlLog}"\nprintf 200\n`, { mode: 0o755 });
+  // A stand-in for the router: add-key asks it to clear the provider's refusals.
+  const asked = [];
+  const router = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    asked.push([req.url, JSON.parse(Buffer.concat(chunks).toString("utf8"))]);
+    res.end(JSON.stringify({ ok: true, cleared: [] }));
+  });
+  const routerPort = await startServer(router);
+  t.after(() => stopServer(router));
   const addKey = (provider, cfgDir) =>
     runScript("bash", ["commands/add-key/run.sh", provider], {
       PATH: `${bin}:${process.env.PATH}`,
       HOME: tmpDir,
       GC_FREEROUTER_CONFIG_DIR: cfgDir,
+      GC_FREEROUTER_PORT: String(routerPort),
     }, "fake-key-value\n");
 
   const fresh = path.join(tmpDir, "fresh");
@@ -4325,15 +4652,18 @@ test("98. add-key ovhcloud explains why and saves nothing", async () => {
   assert.deepEqual(fs.readdirSync(used), [".env"]);
   assert.equal(fs.readFileSync(path.join(used, ".env"), "utf8"), before);
   assert.equal(fs.existsSync(curlLog), false, "the key must not be sent anywhere");
+  assert.deepEqual(asked, []);
 
   // The same call does save a key for a provider that needs one.
   assert.equal((await addKey("groq", fresh)).code, 0);
   assert.equal(fs.readFileSync(path.join(fresh, ".env"), "utf8"), 'GROQ_API_KEY="fake-key-value"\n');
+  assert.deepEqual(asked, [["/v1/refusals/clear", { providerId: "groq" }]]);
 
   const help = fs.readFileSync("commands/add-key/help.md", "utf8");
   assert.match(help, /ovhcloud .*free only without a key and bills requests made with one/);
 });
 
-test("99. No test tried to reach anything but 127.0.0.1", () => {
+test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
   assert.deepEqual(outsideCalls, []);
+  assert.deepEqual(liveRouterCalls(), []);
 });

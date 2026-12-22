@@ -25,10 +25,13 @@ import {
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
 import {
+  MAX_BODY_WAIT_MS,
+  REFUSAL_READ_BUDGET_MS,
   REFUSAL_STATUSES,
   describeRefusal,
   formatRefusalStep,
   readErrorBody,
+  requestQuoteTest,
   trailForHeader,
 } from "./refusal.mjs";
 
@@ -437,6 +440,7 @@ export async function handleChatCompletions({
   discoveryStore = null,
   timeoutMs = 45000,
   streamIdleMs = 300000, // same as the limit fetch() already applies between two chunks
+  refusalReadBudgetMs = REFUSAL_READ_BUDGET_MS,
   spreadState = null,
 }) {
   const startedAtMs = Date.now();
@@ -568,6 +572,26 @@ export async function handleChatCompletions({
     upstreamAbort?.abort();
   });
   let ineligibleCriticalSkips = 0;
+
+  // The provider's own reason for a 401/402/403/404: never a key, an account id or the user's text.
+  const quotesRequest = requestQuoteTest(body.messages);
+  let refusalReadMsLeft = refusalReadBudgetMs;
+  const readRefusal = async (upstreamResp, controller, provider, model, viaGateway) => {
+    const startedMs = performance.now();
+    const waitMs = Math.min(MAX_BODY_WAIT_MS, refusalReadMsLeft);
+    const errorBody = await readErrorBody(upstreamResp, controller, { waitMs });
+    refusalReadMsLeft -= performance.now() - startedMs;
+    return describeRefusal({
+      status: upstreamResp.status,
+      bodyText: errorBody.text,
+      bodyComplete: errorBody.complete,
+      env,
+      providerId: provider.id,
+      modelId: model.id,
+      viaGateway,
+      quotesRequest,
+    });
+  };
 
   let candidateList = resolved.candidates;
   if (resolved.isVirtual && effectiveTolerance === "strict") {
@@ -993,15 +1017,7 @@ export async function handleChatCompletions({
             (upstreamResp.status === 401 && provider.id !== "cloudflare"))
         ) {
           ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
-          const gwBody = await readErrorBody(upstreamResp, controller);
-          const gwRefusal = describeRefusal({
-            status: upstreamResp.status,
-            bodyText: gwBody.text,
-            bodyComplete: gwBody.complete,
-            env,
-            providerId: provider.id,
-            viaGateway: true,
-          });
+          const gwRefusal = await readRefusal(upstreamResp, controller, provider, model, true);
           failoverTrail.push(
             `${provider.id}/cf-gateway:${formatRefusalStep(gwRefusal)}-fallback-direct`
           );
@@ -1055,21 +1071,12 @@ export async function handleChatCompletions({
         }
 
         if (REFUSAL_STATUSES.has(upstreamResp.status)) {
-          // Keep the provider's own reason (code and a short message, never a key or account id).
-          const errorBody = await readErrorBody(upstreamResp, controller);
+          const refusal = await readRefusal(upstreamResp, controller, provider, model, useGateway);
           if (clientGone) {
             // The body was cut on this side: what it says is not the provider's reason.
             endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
             return;
           }
-          const refusal = describeRefusal({
-            status: upstreamResp.status,
-            bodyText: errorBody.text,
-            bodyComplete: errorBody.complete,
-            env,
-            providerId: provider.id,
-            viaGateway: useGateway,
-          });
           ledger.recordRefusal(provider.id, model.id, refusal);
           ledger.markCooldown(
             provider.id,

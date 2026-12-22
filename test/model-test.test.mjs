@@ -1,3 +1,4 @@
+import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -1304,4 +1305,8 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
     upstream.closeAllConnections();
     upstream.close();
   }
+});
+
+test("no test tried to reach the router in use on port 4010", () => {
+  assert.deepEqual(liveRouterCalls(), []);
 });

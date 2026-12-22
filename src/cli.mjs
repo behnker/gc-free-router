@@ -866,7 +866,7 @@ async function runClearRefusals() {
   const slash = target.indexOf("/");
   const providerId = slash > 0 ? target.slice(0, slash) : target || null;
   const modelId = slash > 0 ? target.slice(slash + 1) : null;
-  if (Boolean(target) === rest.includes("--all") || (providerId && !PROVIDERS[providerId])) {
+  if (Boolean(target) === rest.includes("--all") || modelId === "" || (providerId && !PROVIDERS[providerId])) {
     if (providerId && !PROVIDERS[providerId]) {
       console.error(`error: unknown provider '${providerId}' (known: ${Object.keys(PROVIDERS).join(", ")})`);
     }
@@ -874,13 +874,14 @@ async function runClearRefusals() {
     process.exit(2);
   }
 
+  const request = !providerId ? { all: true } : modelId ? { providerId, modelId } : { providerId };
   let cleared;
   let resp = null;
   try {
     resp = await fetch(`http://127.0.0.1:${daemonPort}/v1/refusals/clear`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
-      body: JSON.stringify({ providerId, modelId }),
+      body: JSON.stringify(request),
       signal: AbortSignal.timeout(8000),
     });
   } catch (err) {
@@ -891,7 +892,7 @@ async function runClearRefusals() {
   }
   if (!resp) {
     // No router is running: change the file it will read when it starts.
-    cleared = new QuotaLedger(DEFAULT_LEDGER_FILE).clearRefusals({ providerId, modelId });
+    cleared = new QuotaLedger(DEFAULT_LEDGER_FILE).clearRefusals(request);
   } else if (resp.ok) {
     cleared = (await resp.json()).cleared;
   } else {

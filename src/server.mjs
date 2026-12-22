@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline, Readable } from "node:stream";
 import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
+import { PROVIDERS } from "./catalog.mjs";
 import {
   AuditStore,
   DEFAULT_AUDIT_FILE,
@@ -57,6 +58,19 @@ async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   }
   const rawBody = Buffer.concat(chunks).toString("utf8");
   return JSON.parse(rawBody || "{}");
+}
+
+// What a clear request asks for, or null when it is not exactly one of the three forms: a wrong field name must not
+// clear everything.
+function clearRefusalsTarget(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const fields = Object.keys(body).sort().join();
+  if (fields === "all") return body.all === true ? { all: true } : null;
+  if (fields !== "providerId" && fields !== "modelId,providerId") return null;
+  const { providerId, modelId } = body;
+  if (typeof providerId !== "string" || !Object.hasOwn(PROVIDERS, providerId)) return null;
+  if (fields !== "providerId" && (typeof modelId !== "string" || !modelId)) return null;
+  return { providerId, modelId };
 }
 
 export function createRouterServer(options = {}) {
@@ -455,8 +469,23 @@ export function createRouterServer(options = {}) {
           );
           return;
         }
-        const { providerId = null, modelId = null } = await readJsonBody(req);
-        const cleared = ledger.clearRefusals({ providerId, modelId });
+        const target = await readJsonBody(req).then(clearRefusalsTarget, (err) => {
+          if (err.statusCode) throw err; // too large
+          return null; // not JSON
+        });
+        if (!target) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "invalid_clear_request",
+                message: 'Nothing was cleared. Send {"providerId": "..."}, {"providerId": "...", "modelId": "..."} or {"all": true}, with a known provider.',
+              },
+            })
+          );
+          return;
+        }
+        const cleared = ledger.clearRefusals(target);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, cleared }, null, 2));
         return;
@@ -633,6 +662,7 @@ export function createRouterServer(options = {}) {
           discoveryStore,
           timeoutMs,
           streamIdleMs: options.streamIdleMs,
+          refusalReadBudgetMs: options.refusalReadBudgetMs,
           spreadState,
         });
         return;
