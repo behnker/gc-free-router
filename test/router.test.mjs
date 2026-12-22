@@ -7,6 +7,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { createRouterServer } from "../src/server.mjs";
 import { buildStatusPayload, CF_DEFAULT_MAX_TOKENS } from "../src/router.mjs";
 import {
@@ -1507,6 +1508,40 @@ test("26. formatSubscriptionBucket prints unknown since reset for null figures",
   assert.equal(formatSubscriptionBucket({ usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" }), "72% used • 28% left (resets in 7d 0h)");
 });
 
+test("26b. gc freerouter status prints unknown, never null, for a figure from before a reset", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-status-print-"));
+  const unknown = { usedPct: null, remainingPct: null, resetInHuman: "136h 43m" };
+  const known = { usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" };
+  const accounts = {
+    subscriptions: [
+      { provider: "antigravity", loggedIn: true, groups: [{ name: "Gemini Models", buckets: [{ window: "weekly", ...unknown }, { window: "5h", ...known }] }] },
+      { provider: "claude", loggedIn: true, planTier: "Ultra", buckets: [{ name: "Ultra Weekly Limit", ...unknown }, { name: "Fable Limit", ...known }] },
+      { provider: "codex", loggedIn: true, buckets: [{ name: "5-Hour Limit", ...known }, { name: "Weekly Limit", ...unknown, resetInHuman: null }] },
+    ],
+    openrouter: { configured: false },
+  };
+  const payload = buildStatusPayload({}, new QuotaLedger(path.join(tmpDir, "ledger.json")), Date.now(), accounts);
+  // The command prints what a running router reports; this one has the figures above.
+  const router = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(payload));
+  });
+  const port = await startServer(router);
+  t.after(async () => {
+    await stopServer(router);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const cli = new URL("../src/cli.mjs", import.meta.url).pathname;
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "status", "--port", String(port)], {
+    env: { PATH: process.env.PATH, HOME: tmpDir, GC_FREEROUTER_CONFIG_DIR: tmpDir },
+  });
+  const line = (label) => stdout.split("\n").find((l) => l.includes(label)) || "";
+  assert.ok(line("Antigravity (agy):").endsWith("Gemini weekly: unknown since reset (resets in 136h 43m) | Gemini 5h: 72% used • 28% left (resets in 7d 0h)"), stdout);
+  assert.ok(line("Anthropic Claude:").includes("| Ultra Weekly Limit: unknown since reset (resets in 136h 43m) | Fable Limit: 72% used • 28% left (resets in 7d 0h) |"), stdout);
+  assert.ok(line("ChatGPT + Codex:").includes("| 5-Hour Limit: 72% used • 28% left (resets in 7d 0h) | Weekly Limit: unknown since reset |"), stdout);
+  assert.doesNotMatch(stdout, /null|undefined|NaN/);
+});
+
 test("27. Providers are grouped by state, and the request log filters without inline handlers", async () => {
   const { renderDashboardHtml } = await import("../src/dashboard.mjs");
   const read = (f) => fs.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8");
@@ -1514,6 +1549,8 @@ test("27. Providers are grouped by state, and the request log filters without in
     assert.ok(read("cockpit.js").includes(`"${label}"`), `group ${label}`);
   }
   assert.ok(read("more.js").includes("aud-project-link"), "the project filter uses a data attribute");
+  // A one-line box or a prompt drops the line breaks, and the Claude parser then misses the Fable figure.
+  for (const tool of ["claude", "codex"]) assert.match(renderDashboardHtml(), new RegExp(`<textarea[^>]* id="paste-${tool}"`));
   assert.ok(!/\son[a-z]+=/i.test(renderDashboardHtml() + read("cockpit.js") + read("more.js")), "no inline event handlers");
 });
 
