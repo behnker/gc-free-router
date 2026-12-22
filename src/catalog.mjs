@@ -95,6 +95,20 @@ export const PROVIDERS = {
         neuronsPer1kIn: 26.668,
         neuronsPer1kOut: 204.805,
       },
+      {
+        // In no ring: used only when a request names it, for the model test (gfr-7zq). Not on Cloudflare's list of
+        // models that need a paid billing method. Context: https://developers.cloudflare.com/workers-ai/models/gpt-oss-120b/
+        id: "@cf/openai/gpt-oss-120b",
+        label: "GPT-OSS 120B (Cloudflare Workers AI)",
+        rings: [],
+        tierClass: "frontier",
+        criticalEligible: true,
+        contextWindow: 128000,
+        inputCostUsd: 0,
+        outputCostUsd: 0,
+        neuronsPer1kIn: 31.818,
+        neuronsPer1kOut: 68.182,
+      },
     ],
   },
 
