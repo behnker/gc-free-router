@@ -288,6 +288,28 @@ test("page: 24 hours and 7 days are drawn once when they hold the same requests"
   }
 });
 
+test("page: Providers shows what is in use first and what needs a key near the end, not the catalogue's order", async () => {
+  const order = [...new Set(catalogue.map((m) => m.providerId))];
+  const [noKey, waits, refuses, ...others] = order;
+  const used = others.pop();
+  const modelsOf = (p) => catalogue.filter((m) => m.providerId === p);
+  // One request: a key refused a minute ago, then an answer from the last provider of the catalogue.
+  const records = [record({ model: modelsOf(used)[0].compositeId, failoverTrail: [`${modelsOf(refuses)[0].compositeId}:http-401`] })];
+  const html = (await open("#providers", () => payload({ records, provider: {
+    [noKey]: { configured: false },
+    [waits]: { models: modelsOf(waits).map((m) => ({ id: m.id, cooldownSec: 60 })) },
+  } }))).html();
+  const groups = html.split('<section class="fr-group" aria-label="').slice(1).map((g) => [g.slice(0, g.indexOf('"')), [...g.matchAll(/id="provider-([^"]+)"/g)].map((m) => m[1])]);
+  assert.deepEqual(groups, [
+    ["In use", [used]],
+    ["Ready but unused", others],
+    ["Refusing requests", [refuses]],
+    ["Cooling down or out of quota", [waits]],
+    ["Needs a key", [noKey]],
+    ["Off: no usable model", []],
+  ]);
+});
+
 test("page: Providers says which model rests, how long and why, and which is out of service", async () => {
   const ids = catalogue.filter((m) => m.providerId === "nvidia").map((m) => m.id);
   const rest = (id, sec, reason = "http-429", more = {}) => ({ id, cooldownSec: sec, cooldown: { reason, untilMs: NOW + sec * 1000 }, ...more });
