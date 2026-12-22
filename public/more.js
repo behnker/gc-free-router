@@ -274,7 +274,7 @@
         return card(esc((prefix ? prefix + ": " : "") + String(b.name).replace(" Limit Remaining", "")),
           (used == null ? "" : '<progress class="gc-progress gc-progress--' + (used >= 85 ? "warning" : "success") + '" max="100" value="' + used + '" aria-label="' + esc(text) + '"></progress>') +
           '<p class="fr-muted">' + esc(facts.join(" · ")) + "</p>",
-          used == null ? badge("neutral", "info", text) : badge(used >= 85 ? "warning" : "info", used >= 85 ? "warning" : "check", text));
+          used == null ? badge("neutral", "info", text) : used >= 85 ? badge("warning", "warning", text) : b.stale ? badge("neutral", "clock", text) : badge("info", "check", text));
       }).join("");
     }
     async function loadAccounts(force) {

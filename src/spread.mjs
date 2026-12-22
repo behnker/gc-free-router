@@ -9,13 +9,26 @@ export function isSpreadEnabled(env = {}) {
   return true;
 }
 
+// How long a provider that let requests run into the time limit goes last. One answer ends it.
+export const SILENT_FOR_MS = 5 * 60 * 1000;
+
 export class SpreadState {
   constructor() {
+    this.silentUntil = new Map(); // providerId -> ms
     this.recent = new Map(); // providerId -> number[] timestamps (last 60 min)
     this.pins = new Map(); // key -> { providerId, modelId, firstMs, lastMs }
   }
 
+  noteSilent(providerId, nowMs = Date.now()) {
+    this.silentUntil.set(providerId, nowMs + SILENT_FOR_MS);
+  }
+
+  isSilent(providerId, nowMs = Date.now()) {
+    return (this.silentUntil.get(providerId) || 0) > nowMs;
+  }
+
   noteServed(providerId, key, modelId, nowMs = Date.now()) {
+    this.silentUntil.delete(providerId);
     const arr = this.recent.get(providerId) || [];
     arr.push(nowMs);
     // prune entries older than 60 min

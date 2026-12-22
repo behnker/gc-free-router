@@ -202,6 +202,11 @@ test("12. The page says where each Claude figure comes from and how old it is", 
   assert.match(await drawn([bucket({ capturedAtIso: ago(2 * MIN) })]), /Live from Claude Code, 2 min ago/);
   const old = await drawn([bucket({ capturedAtIso: ago(3 * HOUR), stale: true })]);
   assert.match(old, /Not live, last from Claude Code 3 h ago/);
+  // A figure that is not live has no tick (gfr-aa2).
+  const mark = (html) => html.match(/icons\.svg#gc-([a-z-]+)"\/><\/svg>\d+% used/)[1];
+  assert.equal(mark(old), "clock");
+  assert.equal(mark(await drawn([bucket({ capturedAtIso: ago(2 * MIN) })])), "check");
+  assert.equal(mark(await drawn([bucket({ capturedAtIso: ago(3 * HOUR), stale: true, usedPct: 90 })])), "warning");
   assert.match(await drawn([bucket({ source: "manual-paste", calibratedAtIso: ago(3 * HOUR) })]), /Manual snapshot, 3 h ago/);
   assert.match(await drawn([bucket({ capturedAtIso: ago(MIN), usedPct: null, remainingPct: null, stale: true })]), /Unknown since reset/);
   const html = renderDashboardHtml({});
@@ -291,6 +296,36 @@ test("17. The command: install, status with the age of the figures, refusal with
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /another status line[\s\S]*--force/);
   assert.equal(gc("nonsense").status, 2);
+});
+
+test("19. A session that was idle does not put its older figures in the place of newer ones", () => {
+  const [reset5, reset7] = [1738425600, 1738857600];
+  const send = (dir, five, seven, [r5, r7] = [reset5, reset7]) => {
+    const window = (used, at) => (used === null ? undefined : { used_percentage: used, resets_at: at });
+    const line = runScript(dir, payload({ rate_limits: { five_hour: window(five, r5), seven_day: window(seven, r7) } }));
+    const saved = JSON.parse(fs.readFileSync(liveFile(dir), "utf8"));
+    return [line, saved.five_hour?.usedPct ?? null, saved.seven_day?.usedPct ?? null];
+  };
+  const dir = tempDir();
+  assert.deepEqual(send(dir, 60, 43), ["5h 60% • week 43%", 60, 43]);
+  // The older session changes nothing, and does not make the figures look fresh.
+  const aged = { ...JSON.parse(fs.readFileSync(liveFile(dir), "utf8")), capturedAtMs: 1738420000000 };
+  fs.writeFileSync(liveFile(dir), JSON.stringify(aged));
+  assert.deepEqual(send(dir, 20, 40), ["5h 60% • week 43%", 60, 43]);
+  assert.deepEqual(send(dir, 20, null), ["5h 60%", 60, 43]);
+  assert.deepEqual(send(dir, 99, 99, [reset5 - 5 * 3600, reset7 - 7 * 86400]), ["5h 60% • week 43%", 60, 43], "from before the last reset");
+  assert.equal(JSON.parse(fs.readFileSync(liveFile(dir), "utf8")).capturedAtMs, 1738420000000);
+  // Each limit for itself; the same figure again counts as seen now; a reset time may differ by a second.
+  assert.deepEqual(send(dir, 61, 40), ["5h 61% • week 43%", 61, 43]);
+  assert.ok(JSON.parse(fs.readFileSync(liveFile(dir), "utf8")).capturedAtMs > 1738420000000);
+  assert.deepEqual(send(dir, 62, 44, [reset5 - 1, reset7 + 1]), ["5h 62% • week 44%", 62, 44]);
+  // After a reset the lower figure is the newer one.
+  assert.deepEqual(send(dir, 3, 44, [reset5 + 5 * 3600, reset7]), ["5h 3% • week 44%", 3, 44]);
+  // A damaged file is replaced.
+  for (const broken of ["not json", "null", '{"five_hour":{"usedPct":"99","resetsAtMs":1738425600000}}']) {
+    fs.writeFileSync(liveFile(dir), broken);
+    assert.deepEqual(send(dir, 5, 6), ["5h 5% • week 6%", 5, 6]);
+  }
 });
 
 test("18. No test tried to reach the router in use on port 4010", () => {
