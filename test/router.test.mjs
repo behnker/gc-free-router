@@ -4242,6 +4242,354 @@ test("136. A paid stream is booked at the price the provider reports, or by its 
   assert.ok(byText >= byTokens && byText <= byTokens * 1.2, `${byText} by text, ${byTokens} by tokens`);
 });
 
+// ---- gfr-rv0: slow streams and slow readers, a provider that never answers, abandoned paid requests, audit lines ----
+
+const NV_FIRST = { keys: ["nvidia", "google"], ovh: false }; // open coding work: NVIDIA's models first, Google last
+const lineOf = (e) => [e.status, e.errorCode, e.providerId];
+
+test("160. A slow but living stream is never cut, and the default limit for silence is 300 seconds", async (t) => {
+  // The router's own long timers run 300 times faster: 300 s are 1 s, and a part every 20 s is one every 67 ms.
+  const FASTER = 300;
+  const realSetTimeout = globalThis.setTimeout;
+  t.after(() => (globalThis.setTimeout = realSetTimeout));
+  globalThis.setTimeout = (fn, ms, ...args) =>
+    realSetTimeout(fn, ms >= 60000 && /src\/router\.mjs/.test(new Error().stack) ? ms / FASTER : ms, ...args);
+
+  const rig = await spreadRig(t, { keys: ["nvidia"] });
+  const parts = tokenParts(20); // 400 s in all
+  rig.behave = () => ({
+    status: 200,
+    raw: async (res) => {
+      for (const p of parts) {
+        res.write(p);
+        await new Promise((r) => realSetTimeout(r, 20000 / FASTER));
+      }
+      res.end(DONE);
+    },
+  });
+  const startedMs = performance.now();
+  assert.equal((await rig.ask(NV_ULTRA, { stream: true })).status, 200);
+  assert.ok(performance.now() - startedMs > 300000 / FASTER, "the stream took longer than the limit");
+  assert.equal(rig.received, parts.join("") + DONE);
+  assert.equal(rig.audit().at(-1).status, "ok");
+
+  rig.behave = () => ({ stall: true });
+  const stalledMs = performance.now();
+  await askBroken(rig, NV_ULTRA);
+  assert.ok(performance.now() - stalledMs > 290000 / FASTER, "silence is not ended before the limit");
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.match(rig.audit().at(-1).failoverTrail.join(), /stream-stalled\(300s\)/);
+});
+
+test("161. What a broken answer used is saved, on the right day; from the cache it costs nothing", async (t) => {
+  const paid = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  const costs = [];
+  for (const n of [1, 3000]) {
+    paid.behave = () => ({ events: [tokenParts(n).join("")], ending: "cut" });
+    paid.clearCooldowns();
+    paid.ledger.state.paidCostUsdToday = 0;
+    await askBroken(paid, "gc-paid-budget", { tokens: 1000 });
+    await until(() => paid.ledger.inflight.size === 0);
+    costs.push(JSON.parse(fs.readFileSync(paid.ledgerFile, "utf8")).paidCostUsdToday);
+  }
+  assert.ok(costs[0] > 0 && costs[1] > costs[0] * 2, `the file has the cost, received text included: ${costs}`);
+
+  const cf = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ events: tokenParts(50), ending: "cut", headers: { "cf-aig-cache-status": "HIT" } }) });
+  await askBroken(cf, CF_LLAMA);
+  await until(() => cf.ledger.inflight.size === 0);
+  assert.equal(cf.ledger.state.cloudflareNeuronsUsed, 0);
+
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gfr-161-")), "ledger.json");
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const noon = Date.UTC(2026, 11, 22, 12);
+  const ledger = new QuotaLedger(file, noon);
+  ledger.ensureCurrentUtcDay(noon);
+  ledger.recordPartialUse({ neurons: 5000, costUsd: 1 }, noon);
+  ledger.recordPartialUse({ neurons: 7, costUsd: 0.25 }, noon + 24 * 3600 * 1000);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual([saved.utcDate, saved.cloudflareNeuronsUsed, saved.paidCostUsdToday], ["2026-12-23", 7, 0.25]);
+});
+
+test("162. The audit line of a broken answer says whether the provider trains on data", async (t) => {
+  const rig = await spreadRig(t, { keys: ["google", "nvidia"], behave: () => ({ cutAt: "middle" }) });
+  for (const [model, trains] of [["google/gemini-3.5-flash", true], [NV_ULTRA, false]]) {
+    await askBroken(rig, model);
+    await until(() => rig.ledger.inflight.size === 0);
+    const entry = rig.audit().at(-1);
+    assert.deepEqual([entry.errorCode, entry.trainsOnData], ["UPSTREAM_STREAM_CUT", trains], model);
+  }
+});
+
+test("163. GC_ROUTER_SPREAD=0: a request turned down above the context limit rests the model for 45 seconds, as before", async (t) => {
+  for (const [spread, rests] of [["0", true], ["1", false]]) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, env: { GC_ROUTER_SPREAD: spread }, behave: () => ({ status: 400 }) });
+    assert.equal((await rig.ask("gc-free-private", { tokens: 300000 })).status, 503);
+    const rested = rig.hits.filter((h) => rig.ledger.getCooldownRemainingSec("nvidia", h.slice("nvidia/".length)) > 0);
+    assert.equal(rested.length, rests ? rig.hits.length : 0, `switch ${spread}: ${rested.length} of ${rig.hits.length} rest`);
+  }
+});
+
+test("164. With nothing ready, a provider short of headroom goes first, and only then a model that is too small", () => {
+  const candidate = (id) => ({ provider: { id, trainsOnData: false }, model: { id: "m", tierClass: "standard" } });
+  const [small, short] = [candidate("small"), candidate("short")];
+  for (const eligible of [[small, short], [short, small]]) {
+    const { ordered, selection } = orderForSpread({
+      eligible,
+      state: new SpreadState(),
+      fitsContext: (c) => c !== small,
+      headroomOk: (c) => c !== short,
+    });
+    assert.deepEqual(ordered.map((c) => c.provider.id), ["short", "small"]);
+    assert.equal(selection.chosen, "short/m");
+  }
+});
+
+test("165. The local AI stops working when the client leaves before the first byte", async (t) => {
+  const rig = await spreadRig(t, { localRing: true, behave: () => ({ silent: true }) });
+  for (const [i, stream] of [true, false].entries()) {
+    const client = new AbortController();
+    const pending = rig.ask("gc-local", { stream, signal: client.signal }).catch((e) => e);
+    await until(() => rig.hits.length === i + 1);
+    client.abort();
+    await pending;
+    await until(() => rig.upstreamClosed === i + 1);
+  }
+});
+
+test("166. After two timeouts at one provider the others go first, and the rest of its models come last", async (t) => {
+  const silentNvidia = (p) => (p === "nvidia" ? { silent: true } : {});
+  for (const stream of [false, true]) {
+    const rig = await spreadRig(t, { ...NV_FIRST, timeoutMs: 150, behave: silentNvidia });
+    const r = await rig.ask("gc-free-coding", { tokens: 33000, stream });
+    assert.deepEqual([r.status, rig.hits.map((h) => h.split("/")[0])], [200, ["nvidia", "nvidia", "google"]]);
+    await until(() => rig.ledger.inflight.size === 0);
+    const { failoverTrail } = rig.audit().at(-1);
+    assert.equal(failoverTrail.filter((s) => s === "nvidia/other-models:postponed(2-timeouts)").length, 1);
+  }
+
+  // Nobody is lost: when the others fail too, the rest of its models are still asked, each once and in ring order.
+  const all = await spreadRig(t, { ...NV_FIRST, timeoutMs: 60, behave: (p) => (p === "nvidia" ? { silent: true } : { status: 500 }) });
+  assert.equal((await all.ask("gc-free-coding")).status, 503);
+  const plain = await spreadRig(t, { ...NV_FIRST, behave: () => ({ status: 500 }) });
+  assert.equal((await plain.ask("gc-free-coding")).status, 503);
+  const [nvidia, google] = ["nvidia/", "google/"].map((p) => plain.hits.filter((h) => h.startsWith(p)));
+  assert.ok(nvidia.length > 3 && google.length > 0);
+  assert.deepEqual(all.hits, [...nvidia.slice(0, 2), ...google, ...nvidia.slice(2)]);
+
+  // Only timeouts count: with quick failures the order stays as it was, training last.
+  assert.deepEqual(plain.hits, [...nvidia, ...google]);
+  const refused = await spreadRig(t, { ...NV_FIRST, env: { GC_MOCK_NVIDIA_BASE_URL: "http://127.0.0.1:9/v1" } });
+  assert.match((await refused.ask("gc-free-coding")).served, /^google\//);
+  const tried = refused.audit().at(-1).failoverTrail.filter((s) => s.endsWith(":network-error"));
+  assert.deepEqual(tried, nvidia.map((m) => `${m}:network-error`), "a refused connection costs no time and is no timeout");
+});
+
+test("167. Timeouts never send private work to a provider that trains on data, and do not change the order with the switch off", async (t) => {
+  const behave = (p) => (TRAINERS.test(`${p}/`) ? {} : { silent: true });
+  const rig = await spreadRig(t, { keys: ["google", "nvidia", "openrouter"], timeoutMs: 60, behave });
+  for (const [model, headers] of [["gc-free-private", {}], ["gc-free-private-patrol", {}], ["gc-free-coding", { "x-gc-privacy": "private" }]]) {
+    rig.clearCooldowns();
+    rig.hits.length = 0;
+    assert.equal((await rig.ask(model, { headers })).status, 503);
+    assert.ok(rig.hits.length > 3, `${model}: ${rig.hits.length} tries`);
+    assert.deepEqual(rig.hits.filter((h) => TRAINERS.test(h)), []);
+  }
+
+  const orders = [];
+  for (const [timeoutMs, failure] of [[60, { silent: true }], [undefined, { status: 500 }]]) {
+    const off = await spreadRig(t, { ...NV_FIRST, timeoutMs, env: { GC_ROUTER_SPREAD: "0" }, behave: () => failure });
+    await off.ask("gc-free-coding");
+    orders.push(off.hits);
+  }
+  assert.deepEqual(orders[0], orders[1]);
+});
+
+const MIB = 1024 * 1024;
+// Streams this many MiB as fast as the router takes them. sent() says how much it took.
+function bigStream(mib) {
+  const part = `: ${"x".repeat(65533)}\n`;
+  const state = { sent: 0, closed: false };
+  const raw = async (res) => {
+    let goOn = () => {};
+    res.once("close", () => {
+      state.closed = true;
+      goOn();
+    });
+    while (state.sent < mib * MIB && !state.closed) {
+      state.sent += part.length;
+      if (res.write(part)) continue;
+      await new Promise((r) => {
+        goOn = r;
+        res.once("drain", r);
+      });
+    }
+    res.end();
+  };
+  return { state, behaviour: { status: 200, raw } };
+}
+// A client that reads only when it is told to.
+async function openStream(rig, model) {
+  const req = http.request({
+    host: "127.0.0.1",
+    port: rig.port,
+    path: "/v1/chat/completions",
+    method: "POST",
+    headers: { "content-type": "application/json" },
+  });
+  req.on("error", () => {});
+  req.end(JSON.stringify({ model, stream: true, messages: [{ role: "user", content: "x" }] }));
+  const res = await new Promise((r) => req.once("response", r));
+  res.on("error", () => {});
+  return res;
+}
+
+test("168. A client that reads slowly holds the provider back: the router keeps a few MiB, and every byte arrives", async (t) => {
+  const { state, behaviour } = bigStream(48);
+  const rig = await spreadRig(t, { keys: ["nvidia"], behave: () => behaviour });
+  const res = await openStream(rig, NV_ULTRA);
+  for (let last = -1; last !== state.sent; await new Promise((r) => setTimeout(r, 500))) last = state.sent;
+  assert.ok(state.sent < 32 * MIB, `${(state.sent / MIB).toFixed(1)} of 48 MiB taken for a client that reads nothing`);
+  let got = 0;
+  for await (const chunk of res) got += chunk.length;
+  assert.deepEqual([got, state.sent], [48 * MIB, 48 * MIB]);
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.equal(rig.audit().at(-1).status, "ok");
+});
+
+test("169. A slow reader is no stall of the provider; one that takes nothing at all is disconnected", async (t) => {
+  const slow = bigStream(32);
+  const rig = await spreadRig(t, { keys: ["nvidia"], streamIdleMs: 400, behave: () => slow.behaviour });
+  const reader = await openStream(rig, NV_ULTRA);
+  let got = 0;
+  let pausedAt = 0;
+  for await (const chunk of reader) {
+    got += chunk.length;
+    if (got - pausedAt < MIB) continue;
+    pausedAt = got;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(got, 32 * MIB);
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.equal(rig.audit().at(-1).status, "ok");
+
+  // Once the client has caught up, its limit is lifted: parts that are not passed on to it keep the stream alive.
+  const cf = await spreadRig(t, { keys: ["cloudflare"], streamIdleMs: 400 });
+  const backlog = bigStream(24);
+  cf.behave = () => ({
+    status: 200,
+    raw: async (res) => {
+      const end = res.end.bind(res);
+      res.end = () => {};
+      await backlog.behaviour.raw(res);
+      for (let i = 0; i < 12; i += 1) {
+        res.write(usagePart(10, i + 1));
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      end(DONE);
+    },
+  });
+  const late = await openStream(cf, CF_LLAMA);
+  await new Promise((r) => setTimeout(r, 200));
+  let tail = "";
+  for await (const chunk of late) tail = (tail + chunk).slice(-DONE.length);
+  assert.equal(tail, DONE);
+
+  const stuck = bigStream(48);
+  rig.behave = () => stuck.behaviour;
+  await openStream(rig, NV_ULTRA);
+  await until(() => rig.ledger.inflight.size === 0 && stuck.state.closed);
+  assert.deepEqual(lineOf(rig.audit().at(-1)), ["cancelled", "CLIENT_DISCONNECTED", "nvidia"]);
+  assert.equal(rig.ledger.state.providers.nvidia.errorsToday, 0);
+  await assertStillServing(rig, NV_ULTRA);
+});
+
+test("170. A paid JSON request that nobody waits for is booked in full; one that was turned down costs nothing", async (t) => {
+  const rig = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  const spent = () => rig.ledger.state.paidCostUsdToday;
+  const run = async (behaviour, act) => {
+    rig.behave = () => behaviour;
+    rig.clearCooldowns();
+    rig.ledger.state.paidCostUsdToday = 0;
+    await act();
+    await until(() => rig.ledger.inflight.size === 0);
+    assert.equal(rig.audit().at(-1).costUsd, spent(), "the audit log says the same as the ledger");
+    return spent();
+  };
+  const leave = (body, opts = {}) => () => askAndLeave(rig, "gc-paid-budget", { tokens: 1000, body, ...opts });
+
+  // The same request answered in full, with as many tokens as it may write, is what the abandoned one has to cost.
+  const usage = { prompt_tokens: 1000, completion_tokens: 8000 };
+  const full = await run({ usage }, () => rig.ask("gc-paid-budget", { tokens: 1000, body: { max_tokens: 8000 } }));
+  for (const [name, behaviour] of [["before the answer", { silent: true }], ["during the body", { stall: true }]]) {
+    const cost = await run(behaviour, leave({ max_tokens: 8000 }));
+    assert.ok(cost >= full && cost < full * 1.05, `${name}: ${cost} booked, ${full} in full`);
+    assert.match(rig.audit().at(-1).rationale, /bills it in full/);
+  }
+  const cut = await run({ cut: true }, () => rig.ask("gc-paid-budget", { tokens: 1000, body: { max_tokens: 8000 } }));
+  assert.ok(cut >= full && cut < full * 1.05, `body cut by the provider: ${cut}`);
+  const two = await run({ silent: true }, leave({ max_tokens: 8000, n: 2 }));
+  assert.ok(two > full * 1.5, "every choice is billed");
+
+  // A stream is stopped, so only what was sent and received counts.
+  assert.ok((await run({ stall: true }, leave({ max_tokens: 8000 }, { stream: true }))) < full / 2);
+  assert.equal(await run({ status: 400, raw: (res) => res.write("{") }, leave({ max_tokens: 8000 })), 0);
+});
+
+test("171. Every request leaves one audit line, also when a body hangs or breaks off or the booking fails", async (t) => {
+  const rig = await spreadRig(t, { keys: ["google", "nvidia"] });
+  const GOOGLE = "google/gemini-3.5-flash";
+  let lines = 0;
+  const newLine = async () => {
+    await until(() => rig.ledger.inflight.size === 0);
+    const all = rig.audit();
+    assert.equal(all.length, lines + 1, "one line");
+    lines = all.length;
+    return all.at(-1);
+  };
+
+  for (const model of [NV_ULTRA, "gc-free-private"]) {
+    rig.behave = () => ({ status: 400, raw: (res) => res.write('{"error":') });
+    await askAndLeave(rig, model);
+    assert.deepEqual(lineOf(await newLine()), ["cancelled", "CLIENT_DISCONNECTED", "nvidia"], model);
+    assert.deepEqual(rig.ledger.state.modelCooldowns, {}, "a client that leaves is no failure of the provider");
+  }
+
+  for (const behaviour of [{ cut: true }, { cut: true, status: 400 }]) {
+    rig.behave = () => behaviour;
+    assert.equal((await rig.ask(GOOGLE)).status, 500);
+    const entry = await newLine();
+    assert.deepEqual([...lineOf(entry), entry.trainsOnData], ["error", "UPSTREAM_BODY_CUT", "google", true]);
+    assert.match(entry.failoverTrail.join(), /body-cut\(/);
+  }
+
+  // The booking itself fails: the line has what the ledger lacks.
+  const real = rig.ledger.recordSuccess;
+  rig.behave = () => ({ usage: { prompt_tokens: 11, completion_tokens: 22 }, events: [usagePart(11, 22), DONE] });
+  for (const stream of [false, true]) {
+    rig.ledger.recordSuccess = () => {
+      throw new Error("private words of the user");
+    };
+    await rig.ask(GOOGLE, { stream }).catch(() => {});
+    const entry = await newLine();
+    assert.deepEqual([...lineOf(entry), entry.trainsOnData], ["error", "ROUTER_ERROR", "google", true]);
+    assert.deepEqual([entry.tokensIn, entry.tokensOut], [11, 22]);
+    assert.ok(!JSON.stringify(entry).includes("private words"));
+  }
+  rig.ledger.recordSuccess = real;
+
+  // A ledger file that cannot be written stops nothing, and the line is there.
+  fs.rmSync(rig.ledgerFile, { force: true });
+  fs.mkdirSync(rig.ledgerFile);
+  assert.equal((await rig.ask(GOOGLE)).status, 200);
+  assert.deepEqual(lineOf(await newLine()), ["ok", null, "google"]);
+
+  // A request that the paid cap stops has its own line, and only that one.
+  const paid = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "0.01" } });
+  paid.ledger.state.paidCostUsdToday = 0.01;
+  assert.equal((await paid.ask("gc-paid-budget")).status, 402);
+  assert.deepEqual(paid.audit().map((e) => e.errorCode), ["PAID_BUDGET_CAP_REACHED"]);
+});
+
 // ---- Requests above the catalogue context limit, and orders when the floor is not met ----
 
 test("86. A request above every catalogue limit is served by a no-train model, never refused here or sent to training", async (t) => {

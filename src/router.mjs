@@ -147,6 +147,26 @@ function neverConnected(fetchError) {
   );
 }
 
+// After this many requests that one provider let run into the time limit, the others go first (gfr-rv0).
+const TIMEOUTS_BEFORE_OTHERS = 2;
+
+// How much of a streamed answer may wait here for a client that reads slowly. Ordinary answers are smaller, so their
+// provider is done, and its slot free, however slow the client is.
+const MAX_UNREAD_BYTES = 4 * 1024 * 1024;
+
+// Resolves when the client has taken everything, or has left.
+function drained(res) {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      resolve();
+    };
+    res.on("drain", done);
+    res.on("close", done);
+  });
+}
+
 function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
   if (!provider.supportsCfGateway || typeof provider.buildGatewayBaseUrl !== "function") {
     return false;
@@ -523,7 +543,9 @@ export async function handleChatCompletions({
   const headerPrivacy = String(reqHeaders["x-gc-privacy"] || "").toLowerCase();
   const headerRing = String(reqHeaders["x-gc-ring"] || "").toLowerCase();
 
+  let audited = false;
   const recordAudit = (fields) => {
+    audited = true;
     if (!auditStore) return;
     auditStore.append({
       atMs: Date.now(),
@@ -833,6 +855,23 @@ export async function handleChatCompletions({
       })
     : null;
 
+  // A provider that takes requests and never answers would cost the time limit once for each of its models. The rest
+  // of its models go behind everybody else, training providers included: those are in the list only for open work.
+  const timeouts = new Map(); // provider id -> requests that ran into the time limit
+  const noteTimeout = (candidate) => {
+    const { id } = candidate.provider;
+    timeouts.set(id, (timeouts.get(id) || 0) + 1);
+    if (!spreadAllowed || timeouts.get(id) !== TIMEOUTS_BEFORE_OTHERS) return;
+    const rest = candidateList.splice(candidateList.indexOf(candidate) + 1);
+    const others = rest.filter((c) => c.provider.id !== id);
+    const same = rest.filter((c) => c.provider.id === id);
+    candidateList.push(...others, ...same);
+    if (others.length > 0 && same.length > 0) {
+      failoverTrail.push(`${id}/other-models:postponed(${TIMEOUTS_BEFORE_OTHERS}-timeouts)`);
+    }
+  };
+
+  let attempted = {}; // the latest attempt, for the audit line of an unexpected error
   const rejectedAsTooLong = new Set();
   try {
   for (const candidate of candidateList) {
@@ -909,6 +948,13 @@ export async function handleChatCompletions({
       cfReservation = res.reserved;
     }
 
+    attempted = {
+      providerId: provider.id,
+      modelId: model.id,
+      tier: isPaid ? "paid-api" : "free",
+      trainsOnData: isPaid ? false : Boolean(provider.trainsOnData),
+    };
+    let mayHaveWorked = false; // the provider may have the request, and did not turn it down
     let answered = false; // upstream said 200
     let bodyArrived = false; // ... and the whole body came through
     let cacheHit = false;
@@ -917,22 +963,24 @@ export async function handleChatCompletions({
     const streamUse = (meter) => {
       const isCf = provider.id === "cloudflare";
       const reported = meter?.usage ?? null;
-      const tokensIn = reported?.tokensIn || (isCf ? cfBudget.tokensIn : estInTokens);
-      let tokensOut = meter?.tokensOut ?? 0;
+      // OpenRouter finishes a request that is not streamed, and bills all of it, also when nobody waits for the answer
+      // (https://openrouter.ai/docs/api/reference/streaming). What it wrote is not known: count the output limit.
+      const billedInFull = isPaid && !isStream && mayHaveWorked;
+      const tokensIn = reported?.tokensIn || (isCf || billedInFull ? cfBudget.tokensIn : estInTokens);
+      let tokensOut = billedInFull ? cfBudget.tokensOut : meter?.tokensOut ?? 0;
       // Cloudflare stops at the output limit, so a count of the text above it is an overcount.
       if (isCf && !reported) tokensOut = Math.min(tokensOut, cfBudget.tokensOut);
       return {
         tokensIn,
         tokensOut,
         neurons: isCf ? estimateCloudflareNeurons(model, tokensIn, tokensOut) : 0,
-        costUsd: isPaid ? reported?.costUsd ?? estimatePaidCostUsd(model, tokensIn, tokensOut) : 0,
+        costUsd: isPaid && mayHaveWorked ? reported?.costUsd ?? estimatePaidCostUsd(model, tokensIn, tokensOut) : 0,
       };
     };
 
-    // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
-    const endBroken = ({ errorCode, reason, meter = null, useGateway }) => {
+    // Books what an answer that broke off has used, and writes it down.
+    const recordBroken = ({ errorCode, reason, meter = null, useGateway }) => {
       const byClient = errorCode === "CLIENT_DISCONNECTED";
-      if (!byClient) ledger.markCooldown(provider.id, model.id, 30, reason);
       failoverTrail.push(`${provider.id}/${model.id}:${reason}`);
       const { tokensIn, tokensOut, neurons, costUsd } = streamUse(meter);
       let neuronsDelta = cfUseUnknown ? cfReservation : 0;
@@ -958,11 +1006,36 @@ export async function handleChatCompletions({
         costUsd,
         failoverTrail,
         rationale: byClient
-          ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.`
-          : `${actualComposite} broke off its streamed answer (${reason}); the client connection was closed.`,
+          ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.${
+              costUsd > 0 && !isStream ? " Booked at the most it may cost: the provider bills it in full." : ""
+            }`
+          : errorCode === "UPSTREAM_BODY_CUT"
+            ? `${actualComposite} broke off its answer (${reason}); the client got an error.`
+            : `${actualComposite} broke off its streamed answer (${reason}); the client connection was closed.`,
         selection: { ...selection, chosen: actualComposite },
       });
+    };
+    // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
+    const endBroken = (broken) => {
+      if (broken.errorCode !== "CLIENT_DISCONNECTED") {
+        ledger.markCooldown(provider.id, model.id, 30, broken.reason);
+      }
+      recordBroken(broken);
       res.destroy();
+    };
+    // The whole body of an answer that is not streamed; null when the client has left, and then all is done.
+    const readWholeBody = async (upstreamResp, useGateway) => {
+      try {
+        return await upstreamResp.text();
+      } catch (bodyErr) {
+        if (clientGone) {
+          endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
+          return null;
+        }
+        const reason = `body-cut(${bodyErr?.cause?.code || bodyErr?.name || "error"})`;
+        recordBroken({ errorCode: "UPSTREAM_BODY_CUT", reason, useGateway });
+        throw bodyErr;
+      }
     };
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
@@ -1075,6 +1148,7 @@ export async function handleChatCompletions({
         const controller = new AbortController();
         upstreamAbort = controller;
         if (clientGone) controller.abort();
+        mayHaveWorked = !clientGone;
         cfUseUnknown = cfReservation > 0 && !clientGone;
         const headerTimeoutMs = isStream ? Math.min(timeoutMs, 35000) : timeoutMs;
         const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
@@ -1088,7 +1162,10 @@ export async function handleChatCompletions({
           });
         } catch (netErr) {
           clearTimeout(timer);
-          if (neverConnected(netErr)) cfUseUnknown = false;
+          if (neverConnected(netErr)) {
+            mayHaveWorked = false;
+            cfUseUnknown = false;
+          }
           if (clientGone) {
             endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
             return;
@@ -1121,10 +1198,14 @@ export async function handleChatCompletions({
           failoverTrail.push(
             `${provider.id}/${model.id}:network-error${cfUseUnknown ? `(unfinished-${cfReservation}-neurons-booked)` : ""}`
           );
+          if (controller.signal.aborted) noteTimeout(candidate);
           break;
         }
         clearTimeout(timer);
-        if (!upstreamResp.ok && !TIMED_OUT_STATUSES.has(upstreamResp.status)) cfUseUnknown = false;
+        if (!upstreamResp.ok && !TIMED_OUT_STATUSES.has(upstreamResp.status)) {
+          mayHaveWorked = false;
+          cfUseUnknown = false;
+        }
 
         ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers, Date.now(), model.id);
 
@@ -1210,7 +1291,8 @@ export async function handleChatCompletions({
         }
 
         if (!upstreamResp.ok) {
-          const errText = await upstreamResp.text();
+          const errText = await readWholeBody(upstreamResp, useGateway);
+          if (errText === null) return;
           if (
             upstreamResp.status === 400 &&
             /valid API key|API_KEY_INVALID/i.test(errText)
@@ -1327,22 +1409,34 @@ export async function handleChatCompletions({
             ...commonOutHeaders,
           });
           const meter = new StreamMeter({ dropUsagePart: addsUsage });
-          const pass = (bytes) => bytes.length > 0 && res.write(bytes);
           let stalled = false;
-          const idleTimer = setTimeout(() => {
-            stalled = true;
-            controller.abort();
-          }, streamIdleMs);
+          const startIdleTimer = () =>
+            setTimeout(() => {
+              stalled = true;
+              controller.abort();
+            }, streamIdleMs);
+          let idleTimer = startIdleTimer();
+          const pass = async (bytes) => {
+            if (bytes.length > 0) res.write(bytes);
+            if (res.writableLength <= MAX_UNREAD_BYTES || clientGone) return;
+            // Too much is waiting for the client: read no more from the provider until it is taken. That is no stall of
+            // the provider. A client that takes nothing at all for as long is disconnected (Node does that).
+            clearTimeout(idleTimer);
+            res.setTimeout(streamIdleMs);
+            await drained(res);
+            res.setTimeout(0);
+            idleTimer = startIdleTimer();
+          };
           try {
             const nodeStream = Readable.fromWeb(upstreamResp.body);
             for await (const chunk of nodeStream) {
               const bytes = meter.push(chunk);
               if (clientGone) break;
               idleTimer.refresh();
-              pass(bytes);
+              await pass(bytes);
             }
             const last = meter.end();
-            if (!clientGone) pass(last);
+            if (!clientGone && last.length > 0) res.write(last);
           } catch (streamErr) {
             meter.end();
             if (!clientGone) {
@@ -1378,6 +1472,7 @@ export async function handleChatCompletions({
             failoverTrail,
           }) + spreadSuffix;
           cfUseUnknown = false;
+          Object.assign(attempted, { tokensIn, tokensOut, neuronsDelta: actualNeurons, costUsd: streamCostUsd });
           ledger.recordSuccess({
             providerId: provider.id,
             modelId: model.id,
@@ -1412,14 +1507,8 @@ export async function handleChatCompletions({
         }
 
         // Non-streaming JSON response
-        let rawText;
-        try {
-          rawText = await upstreamResp.text();
-        } catch (bodyErr) {
-          if (!clientGone) throw bodyErr;
-          endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
-          return;
-        }
+        const rawText = await readWholeBody(upstreamResp, useGateway);
+        if (rawText === null) return;
         bodyArrived = true;
         // Without usage figures Cloudflare is booked at what was reserved.
         let tokensIn = provider.id === "cloudflare" ? cfBudget.tokensIn : estInTokens;
@@ -1464,6 +1553,7 @@ export async function handleChatCompletions({
             ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
             : 0;
         cfUseUnknown = false;
+        Object.assign(attempted, { tokensIn, tokensOut, neuronsDelta: actualNeurons, costUsd: actualCostUsd });
         ledger.recordSuccess({
           providerId: provider.id,
           modelId: model.id,
@@ -1560,6 +1650,20 @@ export async function handleChatCompletions({
       },
     })
   );
+  } catch (err) {
+    // Whatever goes wrong, such as an answer that could not be booked, the request leaves one line.
+    if (!audited) {
+      recordAudit({
+        ...attempted,
+        status: "error",
+        errorCode: "ROUTER_ERROR",
+        attempts: networkAttempts,
+        failoverTrail,
+        rationale: `The router failed while it handled this request (${err?.code || err?.name || "error"}).`,
+        selection,
+      });
+    }
+    throw err;
   } finally {
     if (inflightTracker && reqId) {
       inflightTracker.finish(reqId);
