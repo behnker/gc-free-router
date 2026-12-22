@@ -31,7 +31,7 @@ import { SpreadState } from "./spread.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
-import { corsHeadersFor, isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
+import { isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 import {
   PolicyError,
@@ -80,6 +80,15 @@ function clearRefusalsTarget(body) {
   if (typeof providerId !== "string" || !Object.hasOwn(PROVIDERS, providerId)) return null;
   if (fields !== "providerId" && (typeof modelId !== "string" || !modelId)) return null;
   return { providerId, modelId };
+}
+
+// For a fault that the client sees only as a cut connection. The error's message and the query stay out of the log:
+// they can hold a key or a piece of the prompt (JSON.parse and fetch quote what they were given).
+function logFault(req, err) {
+  const stack = String(err?.stack || "").replace(typeof err?.message === "string" ? err.message : "", "");
+  const frames = stack.split("\n").filter((line) => /^\s+at /.test(line));
+  const kind = [err?.name || typeof err, err?.code].filter(Boolean).join(" ");
+  console.error([`[gc-free-router] ${req.method} ${req.url.split("?")[0]} failed: ${kind}`, ...frames].join("\n"));
 }
 
 export function createRouterServer(options = {}) {
@@ -164,10 +173,8 @@ export function createRouterServer(options = {}) {
         return;
       }
 
-      const cors = corsHeadersFor(pathname);
-      for (const [name, value] of Object.entries(cors || {})) res.setHeader(name, value);
       if (req.method === "OPTIONS") {
-        res.writeHead(cors ? 204 : 403);
+        res.writeHead(204);
         res.end();
         return;
       }
@@ -680,6 +687,7 @@ export function createRouterServer(options = {}) {
     } catch (err) {
       // The answer has already begun: no second header, no normal end. The client must see a broken answer.
       if (res.headersSent) {
+        logFault(req, err);
         res.destroy();
         return;
       }
@@ -725,7 +733,10 @@ export function createRouterServer(options = {}) {
 
   const server = http.createServer((req, res) => {
     // Only an error while the error itself was being answered comes here.
-    handleRequest(req, res).catch(() => res.destroy());
+    handleRequest(req, res).catch((err) => {
+      logFault(req, err);
+      res.destroy();
+    });
   });
 
   return {
