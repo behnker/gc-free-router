@@ -1,51 +1,169 @@
 // src/refusal.mjs — Read why a provider refused a request (HTTP 401, 402, 403, 404) without leaking secrets.
 //
 // The provider's own error code and a short message are kept, so the failover trail, the audit log,
-// `gc freerouter status` and `doctor` can say why a model is refused. No key, token, account id or
-// e-mail address is kept, and the message is cut to MAX_MESSAGE_CHARS of printable ASCII.
-//
-// Cloudflare codes below come from a web search and are not confirmed by Cloudflare: every kind is also
-// recognised from the message text, so a different code with the same message is read the same way.
+// `gc freerouter status` and `doctor` can say why a model is refused. No key, token, account or project id
+// and no e-mail address is kept, in the message or in the code, and the message is cut to
+// MAX_MESSAGE_CHARS of printable ASCII.
 
 export const REFUSAL_STATUSES = new Set([401, 402, 403, 404]);
 export const MAX_MESSAGE_CHARS = 160;
 // A refusal that needs action is shown until the model answers again, or for this long after it was last seen.
 export const REFUSAL_MEMORY_MS = 7 * 24 * 60 * 60 * 1000;
 
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_BODY_WAIT_MS = 1500;
+const MAX_TEXT_CHARS = 4096;
+
+// Used only for an answer that comes from Cloudflare: another provider may give the same number another meaning.
+// Sources: developers.cloudflare.com/workers-ai/platform/errors/ and /ai-gateway/reference/troubleshooting/
+// (both read 2026-12-22). 10000 and 9109 are the Cloudflare API's general authentication errors; they are not
+// on those pages.
 const CF_CODE_KINDS = {
-  10000: "permission", // Authentication error
-  9109: "permission", // Invalid access token / not allowed
+  10000: "permission",
+  9109: "permission",
   5016: "terms-not-accepted",
   5018: "model-not-available",
-  5007: "model-not-available", // No such model
+  3041: "model-not-available",
+  3042: "model-not-available",
+  5007: "model-not-available",
   5035: "paid-plan-required",
+  3023: "account-blocked", // Service unavailable for account
+  2042: "account-blocked", // AI Gateway is not enabled for this account
+  2021: "payment-required",
+  2049: "payment-required",
+  2052: "payment-required",
+};
+// "Could not route to /accounts/...": only on a 404; the AI Gateway also uses 7003 for a bad request.
+const CF_ROUTE_CODES = new Set([7000, 7003]);
+
+// These end by themselves, or concern one request only. Every other refusal stays until someone acts.
+const PASSING_KINDS = new Set(["quota", "input-flagged", "bot-check"]);
+
+// Reads the start of an error answer: at most MAX_BODY_BYTES, for at most MAX_BODY_WAIT_MS. The reason is
+// wanted, not a wait. What arrived before a limit, a cut or an abort is kept, with complete: false.
+export async function readErrorBody(resp, controller, { maxBytes = MAX_BODY_BYTES, waitMs = MAX_BODY_WAIT_MS } = {}) {
+  if (!resp.body) return { text: "", complete: true };
+  const chunks = [];
+  let bytes = 0;
+  let complete = false;
+  const timer = setTimeout(() => controller.abort(), waitMs);
+  try {
+    const reader = resp.body.getReader();
+    while (bytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      chunks.push(value);
+      bytes += value.length;
+    }
+  } catch {
+    // The body was cut, or took too long: use the part that arrived.
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!complete) controller.abort();
+  return { text: Buffer.concat(chunks).subarray(0, maxBytes).toString("utf8"), complete };
+}
+
+// ---- Redaction ----
+
+const NAMED_ENTITIES = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", commat: "@", period: ".", lowbar: "_",
+  hyphen: "-", sol: "/", colon: ":", equals: "=", shy: "", zwj: "", zwnj: "", zerowidthspace: "", nobreak: "",
 };
 
-const KEY_PATTERNS = [
-  /\bBearer\s+[^\s"',;()]+/gi,
-  /\b(?:sk-or-v1-|sk-or-|sk-ant-|sk-|gsk_|cfut_|nvapi-|xai-|hf_|AIzaSy)[A-Za-z0-9_\-.]{4,}/g,
-];
+function fromCodePoint(n, fallback) {
+  return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : fallback;
+}
 
-function redactSecrets(text, env = {}) {
-  let out = String(text);
-  // Exact values the router knows: every key, token and account or gateway id in the environment.
-  for (const [name, value] of Object.entries(env || {})) {
-    if (!/(KEY|TOKEN|SECRET|ACCOUNT_ID|GATEWAY_ID|PASSWORD)$/i.test(name)) continue;
-    const v = String(value || "").trim();
-    if (v.length < 6) continue;
-    out = out.split(v).join("[redacted]");
+function decodeEscapes(text) {
+  return text
+    .replace(/&#x([0-9a-f]{1,6});?/gi, (m, h) => fromCodePoint(parseInt(h, 16), m))
+    .replace(/&#(\d{1,7});?/g, (m, d) => fromCodePoint(Number(d), m))
+    .replace(/&([a-z]{2,15});/gi, (m, name) => NAMED_ENTITIES[name.toLowerCase()] ?? m)
+    .replace(/\\+u([0-9a-f]{4})/gi, (m, h) => fromCodePoint(parseInt(h, 16), m))
+    .replace(/\\+x([0-9a-f]{2})/gi, (m, h) => fromCodePoint(parseInt(h, 16), m))
+    .replace(/\\+[nrt]/g, " ")
+    .replace(/%([0-7][0-9a-f])/gi, (m, h) => fromCodePoint(parseInt(h, 16), m));
+}
+
+// Undoes what could hide a secret from the patterns below: escapes, invisible characters, tags, line breaks.
+function normaliseText(text) {
+  let out = text;
+  for (let i = 0; i < 3; i += 1) {
+    const next = decodeEscapes(out);
+    if (next === out) break;
+    out = next;
   }
-  for (const re of KEY_PATTERNS) out = out.replace(re, "[redacted]");
-  out = out
-    .replace(/\baccounts\/[^/\s"']+/gi, "accounts/[id]")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[email]")
-    .replace(/\b[0-9a-f]{32}\b/gi, "[id]")
-    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[redacted]");
+  return out
+    .normalize("NFKC")
+    .replace(/[\p{Cf}\u034F\u115F\u1160\u3164\uFE00-\uFE0F]/gu, "")
+    .replace(/<[/!]?[a-z][^<>]{0,300}>/gi, " ")
+    .replace(/[\p{Cc}\s]+/gu, " ")
+    .trim();
+}
+
+// The value in base64, at each of the three places it can have inside a longer encoded text.
+function base64Forms(value) {
+  const bytes = Buffer.from(value, "utf8");
+  const forms = [];
+  for (let shift = 0; shift < 3; shift += 1) {
+    const whole = Buffer.concat([Buffer.alloc(shift), bytes]).toString("base64").replace(/=+$/, "");
+    const core = whole.slice(shift ? shift + 1 : 0, (shift + bytes.length) % 3 ? -1 : undefined);
+    if (core.length >= 8) forms.push(core, core.replace(/\+/g, "-").replace(/\//g, "_"));
+  }
+  return forms;
+}
+
+// Every key, token, password and account, project or gateway id in the environment, however it is broken up.
+function redactKnownValues(text, env) {
+  let out = text;
+  for (const [name, raw] of Object.entries(env || {})) {
+    if (!/(KEY|TOKEN|SECRET|PASSWORD|(ACCOUNT|GATEWAY|PROJECT|ORG|ORGANIZATION)_ID)$/i.test(name)) continue;
+    const value = String(raw || "").trim();
+    if (value.length < 6) continue;
+    for (const form of [value, ...base64Forms(value)]) out = out.split(form).join("[redacted]");
+    const core = value.replace(/[^A-Za-z0-9]/g, "");
+    if (core.length >= 8) {
+      out = out.replace(new RegExp(core.split("").join("[^A-Za-z0-9]{0,6}"), "gi"), "[redacted]");
+    }
+  }
   return out;
 }
 
+// Long words made of letters only, such as an error code in snake case, are not tokens.
+const isPlainWords = (s) => /^(?:[a-z]+(?:[_-][a-z]+)+|[A-Z]+(?:[_-][A-Z]+)+)$/.test(s);
+
+// Expects the output of normaliseText().
+function redactSecrets(text, env) {
+  return redactKnownValues(text, env)
+    .replace(/\bBearer\s+[^\s"',;()]+/gi, "[redacted]")
+    .replace(
+      /(?<![A-Za-z0-9])(?:sk-or-v1-|sk-or-|sk-ant-|sk-|sk_|gsk_|cfut_|nvapi-|xai-|hf_|AIza|eyJ)[A-Za-z0-9_\-.*•]{4,}/g,
+      "[redacted]"
+    )
+    .replace(/(?<![A-Za-z0-9])[0-9a-f]{32}\.[A-Za-z0-9]{8,}/gi, "[redacted]") // Z.AI: <id>.<secret>
+    // A masked key still shows its ends.
+    .replace(
+      /(?<![A-Za-z0-9_-])(?:[\w-]{2,64}[*•]{3,}[\w-]{0,64}|[\w-]{2,64}(?:[*•]{2}|\.{3})[\w-]{2,64}|[*•]{4,}[\w-]{2,64})/g,
+      "[redacted]"
+    )
+    .replace(/\b(accounts|projects)\/[^/\s"']+/gi, "$1/[id]")
+    .replace(/\b(projects?)([\s/=:#"'-]{1,4})\d{6,}/gi, "$1$2[id]")
+    .replace(/gen-lang-client-\d+/gi, "[id]")
+    .replace(
+      /(?<![A-Za-z0-9])(?:org|user|proj|project|acct|account|team|tenant)[_-](?:(?=[A-Za-z]{0,64}\d)[A-Za-z0-9]{8,}|[A-Za-z0-9]{16,})/gi,
+      "[id]"
+    )
+    .replace(/[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g, "[email]")
+    .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}/g, (m) => (isPlainWords(m) ? m : "[redacted]"))
+    .replace(/(?<!\d)\d{10,}(?!\d)/g, "[id]");
+}
+
 function toPrintableAscii(text) {
-  return String(text)
+  return text
     .replace(/[—–]/g, "-")
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
@@ -54,116 +172,233 @@ function toPrintableAscii(text) {
     .trim();
 }
 
+// Text that ends in the middle of a word may end in the middle of a key, which no pattern would know.
+function dropLastWord(text) {
+  let i = text.length;
+  while (i > 0 && !/\s/.test(text[i - 1])) i -= 1;
+  return text.slice(0, i);
+}
+
+// Safe to show, but not yet cut to its length.
+function cleanText(text, env) {
+  const raw = String(text || "");
+  const start = raw.length > MAX_TEXT_CHARS ? dropLastWord(raw.slice(0, MAX_TEXT_CHARS)) : raw;
+  return toPrintableAscii(redactSecrets(normaliseText(start), env));
+}
+
+function shorten(text) {
+  if (text.length <= MAX_MESSAGE_CHARS) return text;
+  return `${text.slice(0, MAX_MESSAGE_CHARS - 3).trimEnd()}...`;
+}
+
 export function sanitizeRefusalMessage(text, env = {}) {
-  let out = toPrintableAscii(redactSecrets(text || "", env));
-  if (out.length > MAX_MESSAGE_CHARS) out = `${out.slice(0, MAX_MESSAGE_CHARS - 3).trimEnd()}...`;
-  return out;
+  return shorten(cleanText(text, env));
 }
 
-function sanitizeCode(code) {
-  if (code === null || code === undefined || code === "") return null;
-  const c = String(code).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40);
-  return c || null;
+// A code is shown whole or not at all: part of an id or a key is of no use.
+function sanitizeCode(code, env) {
+  if (typeof code !== "string" && typeof code !== "number") return null;
+  const plain = normaliseText(String(code).slice(0, MAX_TEXT_CHARS));
+  if (redactSecrets(plain, env) !== plain) return "redacted";
+  return plain.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40) || null;
 }
 
-// Finds { code, message } in the error shapes providers use: Cloudflare's { errors: [...] },
+// ---- Reading the answer ----
+
+// The text in a value that may be a string, a list or an object: providers use all three.
+function textOf(value, depth = 0) {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined || depth > 4) return "";
+  if (typeof value !== "object") return String(value);
+  if (Array.isArray(value)) {
+    return value.slice(0, 5).map((v) => textOf(v, depth + 1)).filter(Boolean).join("; ");
+  }
+  for (const key of ["message", "msg", "detail", "description", "reason", "error", "errors"]) {
+    const text = textOf(value[key], depth + 1);
+    if (text) return text;
+  }
+  return "";
+}
+
+// JSON that does not parse because it was cut: take the first code and message that can be read.
+function scanCutJson(raw) {
+  const code = raw.match(/"code"\s*:\s*(?:"((?:\\.|[^"\\]){1,200})"|(\d{1,12})\s*[,}\]])/);
+  const msg = raw.match(/"(?:message|msg|detail|error)"\s*:\s*"((?:\\.|[^"\\]){1,4000})("?)/);
+  let message = msg ? msg[1] : "";
+  if (msg && !msg[2]) message = dropLastWord(message);
+  try {
+    message = JSON.parse(`"${message}"`);
+  } catch {
+    // an escape was cut: normaliseText() decodes what is left
+  }
+  return {
+    code: code ? code[1] ?? code[2] : null,
+    message,
+    cfEnvelope: /"success"\s*:\s*false|"errors?"\s*:\s*\[/.test(raw),
+  };
+}
+
+// Finds { code, message } in the error shapes providers use: Cloudflare's { errors: [...] } or { error: [...] },
 // OpenAI's { error: { code, message } }, Google's { error: { code, status, message } }, plain text or HTML.
-export function extractProviderError(bodyText, httpStatus) {
+// cfEnvelope: the answer has the form that Cloudflare itself uses, not one it passed on from a provider.
+export function extractProviderError(bodyText, httpStatus, complete = true) {
   const raw = String(bodyText || "");
-  let parsed = null;
+  let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    // not JSON
+    if (/^\s*[{[]/.test(raw)) return scanCutJson(raw);
+    const title = raw.match(/<title[^>]{0,200}>([^<]{1,400})/i);
+    if (title) return { code: null, message: title[1], cfEnvelope: false };
+    return { code: null, message: complete ? raw : dropLastWord(raw), cfEnvelope: false };
   }
   if (Array.isArray(parsed)) parsed = parsed[0];
-  if (parsed && typeof parsed === "object") {
-    const cfErr = Array.isArray(parsed.errors) ? parsed.errors[0] : null;
-    if (cfErr && typeof cfErr === "object") {
-      return { code: cfErr.code ?? null, message: cfErr.message || "" };
-    }
-    const e = parsed.error;
-    if (typeof e === "string") return { code: parsed.code ?? null, message: e };
-    if (e && typeof e === "object") {
-      // Google repeats the HTTP status as code: its status word says more.
-      const code =
-        e.code !== undefined && Number(e.code) !== httpStatus ? e.code : e.status || e.type || e.code;
-      return { code: code ?? null, message: e.message || e.detail || "" };
-    }
-    return {
-      code: parsed.code ?? null,
-      message: parsed.message || parsed.detail || parsed.msg || "",
-    };
+  if (!parsed || typeof parsed !== "object") {
+    return { code: null, message: textOf(parsed), cfEnvelope: false };
   }
-  const title = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (title) return { code: null, message: title[1] };
-  return { code: null, message: raw.replace(/<[^>]+>/g, " ") };
+  const list = [parsed.errors, parsed.error].find((v) => Array.isArray(v) && v.length > 0);
+  const cfEnvelope = parsed.success === false || Boolean(list);
+  if (list) {
+    return { code: list[0]?.code ?? parsed.code ?? null, message: textOf(list[0]) || textOf(list), cfEnvelope };
+  }
+  const e = parsed.error;
+  if (e && typeof e === "object") {
+    // Google repeats the HTTP status as code: its status word says more.
+    const ownCode = e.code !== undefined && e.code !== null && Number(e.code) !== httpStatus;
+    return { code: (ownCode ? e.code : e.status || e.type || e.code) ?? null, message: textOf(e), cfEnvelope };
+  }
+  return {
+    code: parsed.code ?? null,
+    message: typeof e === "string" && e ? e : textOf(parsed),
+    cfEnvelope,
+  };
 }
 
-function hintFor(kind, providerId, viaGateway) {
-  const cf = providerId === "cloudflare";
+// ---- What the refusal means ----
+
+const PASSES_LATER = /\b(?:remaining|resets?|try again|tomorrow|retry)\b/i;
+const NEEDS_PAID_PLAN = new RegExp(
+  [
+    "workers paid",
+    "\\b(?:needs?|requires?)\\b[^.]{0,40}\\bpaid\\b",
+    "\\bpaid (?:plan|tier|subscription|account)s? (?:is |are )?(?:needed|required|only)",
+    "\\bonly (?:available|offered|included|accessible)\\b[^.]{0,40}\\bpaid\\b",
+    "\\bnot (?:available|offered|included|supported)\\b[^.]{0,40}\\bfree (?:plan|tier|account)",
+  ].join("|"),
+  "i"
+);
+const NO_FREE_QUOTA = /\bfree (?:quota|allowance|limit|tier)\b[^.]{0,60}\bis (?:0|zero)\b(?![.\d]\d)|\blimit: 0\b(?!\.\d)/i;
+// Said next to a quota it is only an advertisement, so it counts after the quota has been ruled out.
+const SUGGESTS_PAID_PLAN = /\bupgrade\b[^.]{0,40}\b(?:plan|paid|subscription)\b/i;
+const TERMS = /\b(?:terms|licen[cs]e|agreement|conditions|'agree')/i;
+const TERMS_OPEN =
+  /\b(?:not|must|need|needs|required?|please|first|before|prior|haven't|hasn't)\b[^.]{0,80}\b(?:accept|agree|sign)|\b(?:accept|agree)\w*[^.]{0,60}\b(?:before|first|required)\b/i;
+
+// Returns [kind, known]. known: false means that only the HTTP status, not the provider's words, gave the kind.
+function classify({ status, code, text, fromCloudflare }) {
+  if (fromCloudflare) {
+    const kind = CF_CODE_KINDS[Number(code)];
+    if (kind) return [kind, true];
+    if (status === 404 && CF_ROUTE_CODES.has(Number(code))) return ["wrong-account-id", true];
+  }
+  const m = `${code || ""} ${text}`;
+  const known = (kind) => [kind, true];
+  if (/just a moment|checking your browser|verify (?:that )?you are (?:a )?human|enable javascript and cookies/i.test(m)) {
+    return known("bot-check");
+  }
+  if (status === 401) return ["permission", /auth|key|token|credential/i.test(m)];
+  if (/\b(?:input|prompt|content|messages?|request)\b[^.]{0,40}\bflagged\b|requires moderation/i.test(m)) {
+    return known("input-flagged");
+  }
+  if (NEEDS_PAID_PLAN.test(m)) return known("paid-plan-required");
+  if (NO_FREE_QUOTA.test(m) && !PASSES_LATER.test(m)) return known("paid-plan-required");
+  if (/\btotal limit\b/i.test(m)) return known("key-limit-reached");
+  if (/quota|rate.?limit|too many requests|exhausted|limit exceeded/i.test(m)) return known("quota");
+  if (status === 402) return ["payment-required", /credit|balance|payment|billing|fund/i.test(m)];
+  if (SUGGESTS_PAID_PLAN.test(m)) return known("paid-plan-required");
+  if (TERMS.test(m) && TERMS_OPEN.test(m)) return known("terms-not-accepted");
+  if (
+    /no such model|\bmodel\b.{0,120}(?:not found|not available|does not exist|unknown|not supported)|unknown model|NOT_FOUND|model access denied|(?:not allowed to|not have|no) (?:access|use)\b[^.]{0,40}\bmodel/i.test(m)
+  ) {
+    return known("model-not-available");
+  }
+  if (status === 404) return ["model-not-available", false];
+  if (
+    /\b(?:un)?auth(?:enticat|ori[sz])|permission|forbidden|\bscopes?\b|not allowed|invalid.{0,40}(?:key|token)/i.test(m)
+  ) {
+    return known("permission");
+  }
+  return ["refused", false];
+}
+
+function hintFor(kind, providerId, viaGateway, gatewayRefused) {
   switch (kind) {
     case "permission":
-      return cf
+      if (gatewayRefused) {
+        return `the AI Gateway refuses the Cloudflare API token, not the ${providerId} key: make a token with AI Gateway access and save it with 'gc freerouter add-key cloudflare'`;
+      }
+      return providerId === "cloudflare"
         ? `the Cloudflare API token lacks Workers AI permission${
             viaGateway ? " or AI Gateway permission" : ""
-          }, or the account id is wrong: make a token with Workers AI (and AI Gateway) access and save it with 'gc freerouter save-cloudflare-key'`
-        : `the provider refuses the key: check it, or save a new one with 'gc freerouter add-key ${providerId}'`;
+          }, or the account id is wrong: make a token with Workers AI (and AI Gateway) access and save it with 'gc freerouter add-key cloudflare'`
+        : `the provider refuses the key or what it may do: read the message, then check the key, or save a new one with 'gc freerouter add-key ${providerId}'`;
+    case "wrong-account-id":
+      return "Cloudflare does not know this account id: check CLOUDFLARE_ACCOUNT_ID, or save the token again with 'gc freerouter add-key cloudflare'";
+    case "account-blocked":
+      return "Cloudflare does not offer this service to the account: a new token does not help, ask Cloudflare support";
     case "terms-not-accepted":
       return "the model's terms of use were not accepted on this account: accept them once with the provider, then the model can be used";
     case "model-not-available":
       return "this account or key cannot use this model: check the model id and the models the account may use";
     case "paid-plan-required":
-      return "the model needs a paid plan: it is left out of the free rings (no paid plan and no paid fallback are used)";
+      return `the model needs a paid plan: it is left out of the free rings (no paid plan and no paid fallback are used). If this is wrong or has changed, bring it back with 'gc freerouter clear-refusals ${providerId}', or ask for the model by name once; without that it is tried again 7 days after the last refusal`;
     case "payment-required":
       return "the provider asks for payment or credit: nothing is bought, other providers answer instead";
+    case "key-limit-reached":
+      return `the key has reached its own total limit, which does not reset: change the limit with the provider, or save another key with 'gc freerouter add-key ${providerId}'`;
     case "quota":
       return "a free allowance is used up for now: it ends by itself";
+    case "input-flagged":
+      return "the provider's filter refused this one request: the model itself can be used";
+    case "bot-check":
+      return "the provider showed a page against bots instead of an answer: it usually ends by itself";
     default:
       return "read the provider's message: the cause is not one the router knows";
   }
 }
 
-function classify(status, code, message) {
-  const cfKind = CF_CODE_KINDS[Number(code)];
-  if (cfKind) return cfKind;
-  const m = `${code || ""} ${message || ""}`;
-  if (/quota|rate.?limit|too many requests|exhausted|limit exceeded|RESOURCE_EXHAUSTED/i.test(m)) {
-    return "quota";
-  }
-  if (/paid plan|workers paid|paid subscription|upgrade (?:your|to a) (?:plan|paid)|requires? a paid/i.test(m)) {
-    return "paid-plan-required";
-  }
-  if (/terms|agree|licen[cs]e/i.test(m)) return "terms-not-accepted";
-  if (/no such model|model.*(?:not found|not available|does not exist|unknown|not supported)|unknown model|NOT_FOUND/i.test(m)) {
-    return "model-not-available";
-  }
-  if (status === 402) return "payment-required";
-  if (status === 404) return "model-not-available";
-  if (status === 401) return "permission";
-  if (/auth|permission|unauthori[sz]ed|forbidden|scope|not allowed|PERMISSION_DENIED|invalid.*(?:key|token)/i.test(m)) {
-    return "permission";
-  }
-  return "refused";
-}
-
 // The reason a provider gave for a 401/402/403/404, in a form that is safe to show and to log.
-export function describeRefusal({ status, bodyText, env = {}, providerId = "", viaGateway = false }) {
-  const { code, message } = extractProviderError(bodyText, status);
-  const safeCode = sanitizeCode(code);
-  const safeMessage = sanitizeRefusalMessage(message, env);
-  const kind = classify(status, safeCode, safeMessage);
+export function describeRefusal({ status, bodyText, bodyComplete = true, env = {}, providerId = "", viaGateway = false }) {
+  const { code, message, cfEnvelope } = extractProviderError(bodyText, status, bodyComplete);
+  const text = cleanText(message, env);
+  const fromCfApi = providerId === "cloudflare";
+  // Another provider's request that the gateway itself refused, instead of passing on the provider's answer.
+  const gatewayRefused = Boolean(viaGateway) && !fromCfApi && cfEnvelope;
+  const fromCloudflare = fromCfApi || gatewayRefused;
+  // Cloudflare may give the code only in the text: "AiError: 5035: ..." or "AiGatewayError: 2042: ...".
+  const codeInText = fromCloudflare ? text.match(/\bAi(?:Gateway)?Error: (\d{4,5})\b/) : null;
+  const safeCode = sanitizeCode(code, env) ?? (codeInText ? codeInText[1] : null);
+  const [kind, known] = classify({ status, code: safeCode, text, fromCloudflare });
   return {
     status,
     code: safeCode,
-    message: safeMessage,
+    message: shorten(text),
     kind,
-    // Only a used-up allowance ends by itself; every other refusal stays until someone acts.
-    needsAction: kind !== "quota",
+    known,
+    needsAction: !PASSING_KINDS.has(kind),
     excludeFromFreeRings: kind === "paid-plan-required",
     viaGateway: Boolean(viaGateway),
-    hint: hintFor(kind, providerId, viaGateway),
+    gatewayRefused,
+    hint: hintFor(kind, providerId, viaGateway, gatewayRefused),
   };
+}
+
+// True when the newer refusal says less than the one already kept, so that the older reason must stay.
+export function saysLess(newer, older) {
+  if (!older || !older.needsAction) return false;
+  if (!newer.code && !newer.message) return true;
+  if (newer.kind === "input-flagged" || newer.kind === "bot-check") return true;
+  return newer.known === false && older.known !== false;
 }
 
 // One failover-trail step, for example: http-403(cf-gateway code=5018 kind=model-not-available "No such model")
@@ -175,4 +410,12 @@ export function formatRefusalStep(refusal) {
   const msg = (refusal.message || "").replace(/"/g, "'").replace(/->/g, "-");
   if (msg) parts.push(`"${msg}"`);
   return `http-${refusal.status}(${parts.join(" ")})`;
+}
+
+// The trail as a response header of at most `max` characters: when it is too long, the providers' messages are
+// left out first, so that the last steps stay readable. The audit log keeps everything.
+export function trailForHeader(failoverTrail, max = 512) {
+  const full = failoverTrail.join(" -> ");
+  if (full.length <= max) return full;
+  return failoverTrail.map((step) => step.replace(/ "[^"]*"\)/, ")")).join(" -> ").slice(0, max);
 }

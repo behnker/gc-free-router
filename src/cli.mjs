@@ -78,7 +78,7 @@ async function runStatus() {
     const accountsSnap = await new AccountsTelemetryCache().getSnapshot(env);
     payload = payload
       ? { ...payload, accounts: accountsSnap }
-      : buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+      : buildStatusPayload(env, ledger, Date.now(), accountsSnap, { discoveryStore: new ModelDiscoveryStore() });
   }
   const output = {
     daemon: {
@@ -116,7 +116,7 @@ async function runStatus() {
     `CF Gateway:   ${
       output.cloudflare.gatewayRoutingReady
         ? `READY (${output.cloudflare.gatewayId})`
-        : "DIRECT MODE (run save-cloudflare-key to activate gas-city-gw edge caching)"
+        : "DIRECT MODE (run: gc freerouter add-key cloudflare, to activate gas-city-gw edge caching)"
     }`
   );
   console.log(
@@ -247,6 +247,7 @@ function printProblemsToSolve(problems) {
     console.log(`      ${d.seen}`);
     console.log(`      what to do: ${d.hint}`);
   }
+  console.log("When one is solved, 'gc freerouter clear-refusals <provider>' makes the router try it again at once.");
 }
 
 async function runModels() {
@@ -337,7 +338,9 @@ async function runDoctor() {
   const daemon = await fetchDaemonStatus(daemonPort);
   const problems = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)
     ? daemon.payload.problemsToSolve
-    : buildStatusPayload(env, new QuotaLedger(DEFAULT_LEDGER_FILE)).problemsToSolve;
+    : buildStatusPayload(env, new QuotaLedger(DEFAULT_LEDGER_FILE), Date.now(), null, {
+        discoveryStore: new ModelDiscoveryStore(),
+      }).problemsToSolve;
   checks.push({
     name: "provider-refusals",
     ok: problems.length === 0,
@@ -464,7 +467,9 @@ async function runRecommend() {
   const env = loadEnv(DEFAULT_ENV_FILE);
   const ledger = new QuotaLedger(DEFAULT_LEDGER_FILE);
   const accountsSnap = await new AccountsTelemetryCache().getSnapshot(env);
-  const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+  const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap, {
+    discoveryStore: new ModelDiscoveryStore(),
+  });
   const policyStore = new ProjectPolicyStore(DEFAULT_POLICIES_FILE);
   const projPolicy = project ? policyStore.getPolicy(project) : null;
 
@@ -849,6 +854,51 @@ async function runCalibrate() {
   else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
 }
 
+// Forgets why a provider refused its models, so that the rings try them again at once.
+async function runClearRefusals() {
+  const target = rest.find((a, i) => !a.startsWith("-") && rest[i - 1] !== "--port") || "";
+  const slash = target.indexOf("/");
+  const providerId = slash > 0 ? target.slice(0, slash) : target || null;
+  const modelId = slash > 0 ? target.slice(slash + 1) : null;
+  if (Boolean(target) === rest.includes("--all") || (providerId && !PROVIDERS[providerId])) {
+    if (providerId && !PROVIDERS[providerId]) {
+      console.error(`error: unknown provider '${providerId}' (known: ${Object.keys(PROVIDERS).join(", ")})`);
+    }
+    console.error("Usage: gc freerouter clear-refusals <provider> | <provider>/<model> | --all [--json]");
+    process.exit(2);
+  }
+
+  let cleared;
+  let resp = null;
+  try {
+    resp = await fetch(`http://127.0.0.1:${daemonPort}/v1/refusals/clear`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
+      body: JSON.stringify({ providerId, modelId }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    if (err?.cause?.code !== "ECONNREFUSED") {
+      console.error(`error: the router on port ${daemonPort} did not answer (${err.message}); nothing was cleared`);
+      process.exit(1);
+    }
+  }
+  if (!resp) {
+    // No router is running: change the file it will read when it starts.
+    cleared = new QuotaLedger(DEFAULT_LEDGER_FILE).clearRefusals({ providerId, modelId });
+  } else if (resp.ok) {
+    cleared = (await resp.json()).cleared;
+  } else {
+    console.error(
+      `error: the router on port ${daemonPort} answered HTTP ${resp.status}; nothing was cleared. If it is an older version, restart it and try again`
+    );
+    process.exit(1);
+  }
+  if (wantJson) console.log(JSON.stringify({ ok: true, cleared }, null, 2));
+  else if (cleared.length === 0) console.log(`No refusal to clear for ${target || "any provider"}.`);
+  else console.log(`Cleared ${cleared.length} refusal${cleared.length === 1 ? "" : "s"}; the router tries again: ${cleared.join(", ")}`);
+}
+
 if (subcmd === "status") {
   await runStatus();
 } else if (subcmd === "models") {
@@ -875,9 +925,11 @@ if (subcmd === "status") {
   await runBenchmark();
 } else if (subcmd === "calibrate") {
   await runCalibrate();
+} else if (subcmd === "clear-refusals") {
+  await runClearRefusals();
 } else {
   console.error(
-    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate> [--json]"
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate|clear-refusals> [--json]"
   );
   process.exit(2);
 }

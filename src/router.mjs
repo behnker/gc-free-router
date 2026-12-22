@@ -12,6 +12,7 @@ import {
   isProviderConfigured,
   listAllAllowlistedModels,
   resolveCandidates,
+  syncCustomModelsIntoCatalog,
 } from "./catalog.mjs";
 import {
   formatCountdown,
@@ -21,19 +22,13 @@ import {
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
-import { REFUSAL_STATUSES, describeRefusal, formatRefusalStep } from "./refusal.mjs";
-
-// Reads at most 4 KB of an error answer, and gives up after a few seconds: the reason is wanted, not a wait.
-async function readErrorBody(resp, controller, ms = 5000) {
-  const timer = setTimeout(() => controller.abort(), ms);
-  try {
-    return (await resp.text()).slice(0, 4096);
-  } catch {
-    return "";
-  } finally {
-    clearTimeout(timer);
-  }
-}
+import {
+  REFUSAL_STATUSES,
+  describeRefusal,
+  formatRefusalStep,
+  readErrorBody,
+  trailForHeader,
+} from "./refusal.mjs";
 
 function sanitizeHeaderAscii(value) {
   return String(value || "")
@@ -270,6 +265,17 @@ export function buildStatusPayload(
   const utcResetMs = nextUtcMidnightMs(nowMs);
   const utcResetSec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
   const cfCapReached = ledger.state.cloudflareNeuronsUsed >= watermark;
+  // A refusal is a problem only while the router can still use the model: the provider has a key, and the
+  // model is in the catalogue and not retired. (Any OpenRouter model may be asked for when a paid cap is set.)
+  const isStillUsed = ({ providerId, modelId }) => {
+    const p = PROVIDERS[providerId];
+    if (!p || !isProviderConfigured(p, env).configured) return false;
+    if (extras.discoveryStore?.isRetiredUpstream(providerId, modelId)) return false;
+    return p.models.some((m) => m.id === modelId) || (providerId === "openrouter" && dailyPaidCap > 0);
+  };
+  const refusals = ledger.listRefusals({ needsActionOnly: true });
+  if (refusals.length > 0) syncCustomModelsIntoCatalog(); // the operator's own models are current models too
+  const problems = refusals.filter(isStillUsed);
 
   const providers = Object.values(PROVIDERS).map((p) => {
     const cfg = isProviderConfigured(p, env);
@@ -287,7 +293,7 @@ export function buildStatusPayload(
         excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
       };
     });
-    const providerRefusals = modelStatuses.filter((m) => m.refusal && m.refusal.needsAction);
+    const refusedModels = problems.filter((r) => r.providerId === p.id).length;
     const activeCooldownMin =
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
@@ -335,8 +341,8 @@ export function buildStatusPayload(
       quotaExhaustedUntilReset: p.id === "cloudflare" && cfCapReached,
       lastCooldownReason: pState.lastCooldownReason || null,
       // Refusals that do not end by themselves: a problem to solve, not a rest.
-      needsAction: providerRefusals.length > 0,
-      refusedModels: providerRefusals.length,
+      needsAction: refusedModels > 0,
+      refusedModels,
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
@@ -397,7 +403,7 @@ export function buildStatusPayload(
     auditSummary: extras.auditSummary || null,
     discoveryLastSyncedAt: extras.discoveryLastSyncedAt || null,
     providers,
-    problemsToSolve: ledger.listRefusals({ needsActionOnly: true }).map((r) => ({
+    problemsToSolve: problems.map((r) => ({
       compositeId: r.compositeId,
       providerId: r.providerId,
       status: r.status,
@@ -984,9 +990,11 @@ export async function handleChatCompletions({
             (upstreamResp.status === 401 && provider.id !== "cloudflare"))
         ) {
           ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+          const gwBody = await readErrorBody(upstreamResp, controller);
           const gwRefusal = describeRefusal({
             status: upstreamResp.status,
-            bodyText: await readErrorBody(upstreamResp, controller),
+            bodyText: gwBody.text,
+            bodyComplete: gwBody.complete,
             env,
             providerId: provider.id,
             viaGateway: true,
@@ -1045,9 +1053,16 @@ export async function handleChatCompletions({
 
         if (REFUSAL_STATUSES.has(upstreamResp.status)) {
           // Keep the provider's own reason (code and a short message, never a key or account id).
+          const errorBody = await readErrorBody(upstreamResp, controller);
+          if (clientGone) {
+            // The body was cut on this side: what it says is not the provider's reason.
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            return;
+          }
           const refusal = describeRefusal({
             status: upstreamResp.status,
-            bodyText: await readErrorBody(upstreamResp, controller),
+            bodyText: errorBody.text,
+            bodyComplete: errorBody.complete,
             env,
             providerId: provider.id,
             viaGateway: useGateway,
@@ -1154,7 +1169,7 @@ export async function handleChatCompletions({
           "x-gc-cost-usd": "0.000000",
         };
         if (failoverTrail.length > 0) {
-          commonOutHeaders["x-gc-failover-trail"] = failoverTrail.join(" -> ").slice(0, 512);
+          commonOutHeaders["x-gc-failover-trail"] = trailForHeader(failoverTrail);
         }
 
         if (isStream && upstreamResp.body) {

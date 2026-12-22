@@ -131,7 +131,7 @@ export function createRouterServer(options = {}) {
     const pathname = urlContext.pathname;
     const env = loadEnv(envFilePath, envOverrides);
 
-    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/");
+    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/") || pathname === "/v1/refusals/clear";
     if (!isLocalAdminRoute) {
       res.setHeader("access-control-allow-origin", "*");
       res.setHeader(
@@ -161,7 +161,7 @@ export function createRouterServer(options = {}) {
 
       if (req.method === "GET" && pathname === "/health") {
         const payload = {
-          ...buildStatusPayload(env, ledger),
+          ...buildStatusPayload(env, ledger, Date.now(), null, { discoveryStore }),
           version: VERSION,
           localAi: localAiSupervisor.getStatus(),
         };
@@ -246,7 +246,7 @@ export function createRouterServer(options = {}) {
         const accountsSnap = accountsCache
           ? await accountsCache.getSnapshot(env, false)
           : null;
-        const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+        const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap, { discoveryStore });
         const proj = url.searchParams.get("project") || "";
         const projPolicy = proj ? policyStore.getPolicy(proj) : null;
         const rec = recommendModels({
@@ -383,6 +383,7 @@ export function createRouterServer(options = {}) {
           projectPolicies: policyStore.listAll(),
           auditSummary: auditQuick,
           discoveryLastSyncedAt: discoveryStore.state.lastSyncedAt,
+          discoveryStore,
         });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
@@ -435,6 +436,29 @@ export function createRouterServer(options = {}) {
         const evicted = await localAiSupervisor.evictForHeavySlot(Number(body.needMib || 4096));
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ...evicted, status: localAiSupervisor.getStatus() }, null, 2));
+        return;
+      }
+
+      // For `gc freerouter clear-refusals` and `add-key`: this process holds the ledger, so an edit of the file is lost.
+      if (req.method === "POST" && pathname === "/v1/refusals/clear") {
+        const remote = req.socket?.remoteAddress || "";
+        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "forbidden_admin_origin",
+                message: "Clearing refusals requires a loopback caller without browser Origin and with X-GC-Local-Admin: 1.",
+              },
+            })
+          );
+          return;
+        }
+        const { providerId = null, modelId = null } = await readJsonBody(req);
+        const cleared = ledger.clearRefusals({ providerId, modelId });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, cleared }, null, 2));
         return;
       }
 
