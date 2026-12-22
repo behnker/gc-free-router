@@ -11,6 +11,7 @@ import {
   billedModelReason,
   findBilledModel,
   freeOnlyRule,
+  isCompoundModelId,
   listAllAllowlistedModels,
   providerApiKey,
   unusedKeyNote,
@@ -210,6 +211,8 @@ async function runStatus() {
     if (p.configured) {
       if (p.quotaExhaustedUntilReset) {
         stateStr = "DAILY CAP HIT";
+      } else if (p.stoppedModels > 0) {
+        stateStr = `COST STOP ${p.stoppedModels}/${p.models.length}`;
       } else if (p.needsAction) {
         stateStr = `REFUSED ${p.refusedModels}/${p.models.length}`;
       } else if (p.cooldownRemainingSec > 0) {
@@ -228,6 +231,9 @@ async function runStatus() {
       `${nameCol} ${modCol} ${trainCol} ${stateCol} ${resetCol} ${reqCol}`
     );
     if (p.keyNote) console.log(`  ${p.keyNote}`);
+    for (const m of p.models.filter((m) => m.stoppedForCharge)) {
+      console.log(`  stopped: ${m.id} named a cost, see MONEY WAS CHARGED below`);
+    }
     for (const line of describeModelWaits(p)) console.log(`  ${line}`);
   }
   console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
@@ -493,7 +499,7 @@ async function runAudit() {
         e.compositeModel || e.requestedModel
       } [${e.tier}, trains=${e.trainsOnData ? "YES" : "NO"}] (${e.latencyMs}ms, ${e.tokensIn}/${e.tokensOut} tok, $${e.costUsd.toFixed(4)}, ${e.status})${
         e.rationale ? `\n    rationale: ${e.rationale}` : ""
-      }`
+      }${e.droppedFields?.length > 0 ? `\n    fields left out: ${e.droppedFields.join(", ")}` : ""}`
     );
   }
 }
@@ -769,6 +775,12 @@ async function runAddModel() {
   const billed = findBilledModel(providerId, resolvedId);
   if (billed) {
     console.error(`ERROR: ${billedModelReason(billed)} Nothing saved.`);
+    process.exit(1);
+  }
+  if (isCompoundModelId(resolvedId)) {
+    console.error(
+      `ERROR: ${JSON.stringify(resolvedId)} is not the id of one model: a preset ('@preset'), a comma or a space can bring in a paid model. Nothing saved.`
+    );
     process.exit(1);
   }
   const addableId = addableModelId(providerId, resolvedId);

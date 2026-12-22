@@ -225,6 +225,8 @@ export class AuditStore {
       failoverTrail: Array.isArray(record.failoverTrail)
         ? record.failoverTrail
         : [],
+      // Fields of the request that did not go to the provider: names only, never a value.
+      droppedFields: Array.isArray(record.droppedFields) ? record.droppedFields.slice(0, 50) : [],
       selection: record.selection || null,
     };
 

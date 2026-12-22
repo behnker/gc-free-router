@@ -34,7 +34,8 @@ import { ACTIVITY_PACKS } from "../src/collections.mjs";
 import { DEFAULT_DREAM_TEAM_PRESETS } from "../src/dream-team.mjs";
 import { MODEL_ENCYCLOPEDIA } from "../src/model-guide.mjs";
 import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
-import { StreamMeter } from "../src/stream-usage.mjs";
+import { saysModelLimit } from "../src/refusal.mjs";
+import { reportedChargeUsd, StreamMeter } from "../src/stream-usage.mjs";
 
 // No test may leave this machine. OVHcloud works without a key, so it is blocked unless a test mocks it;
 // any other call that is not aimed at 127.0.0.1 is refused here and reported by the last test.
@@ -378,6 +379,7 @@ test("5. Privacy filter (gc-free-private) blocks oss-only providers & CF Gateway
     assert.equal(resp.headers.get("x-gc-via-cf-gateway"), "true");
     assert.equal(resp.headers.get("x-gc-cache-hit"), "true");
     assert.equal(capturedHeaders["cf-aig-authorization"], "Bearer cf-gateway-token");
+    assert.equal(capturedHeaders["cf-aig-no-wholesale"], "true");
     assert.equal(capturedHeaders.authorization, "Bearer groq-upstream-secret");
   } finally {
     await stopServer(server);
@@ -5990,15 +5992,18 @@ test("145. F1: every provider gets only known fields; the others are left out an
   };
   assert.equal(ONE_OF_EACH.length, 11);
   for (const model of ONE_OF_EACH) {
-    const own = model.slice(model.indexOf("/") + 1);
+    // At OpenRouter every free call switches the web plugin off (gfr-mel).
+    const switchedOff = model.startsWith("openrouter/") ? { plugins: [{ id: "web", enabled: false }] } : {};
+    const sent = { ...normal, ...switchedOff, model: model.slice(model.indexOf("/") + 1) };
     const plain = await askRaw(rig, model, normal);
     assert.deepEqual([plain.status, plain.headers.get("x-gc-dropped-fields")], [200, null], model);
-    assert.deepEqual(seen, { ...normal, model: own }, model);
+    assert.deepEqual(seen, sent, model);
 
     const r = await askRaw(rig, model, { ...normal, ...other });
     assert.equal(r.status, 200, r.text);
-    assert.deepEqual(seen, { ...normal, model: own }, model);
-    assert.deepEqual(r.headers.get("x-gc-dropped-fields").split(", ").sort(), Object.keys(other).sort(), model);
+    assert.deepEqual(seen, sent, model);
+    const left = Object.keys(other).filter((name) => !(name in switchedOff));
+    assert.deepEqual(r.headers.get("x-gc-dropped-fields").split(", ").sort(), left.sort(), model);
   }
 
   // Parts of an object: what only narrows the choice at OpenRouter stays, what chooses an endpoint does not.
@@ -6314,6 +6319,307 @@ test("133. N7: naming the model that was asked is no quote of the request", asyn
   const ask = (modelId) => describe({ providerId: "groq", modelId, quotesRequest, body: { error: { message } } });
   assert.equal((await ask("openai/gpt-oss-120b")).message, message);
   assert.equal((await ask("openai/gpt-oss-20b")).messageLeftOut, true);
+});
+
+// ---- Settings of the account that cost money, and the follow-ups of gfr-5ac (gfr-mel) ----
+
+const GROQ_FREE = ONE_OF_EACH.find((m) => m.startsWith("groq/"));
+const GOOGLE_FREE = ONE_OF_EACH.find((m) => m.startsWith("google/"));
+const WEB_OFF = [{ id: "web", enabled: false }];
+
+test("154. C1: every free call to OpenRouter switches the web plugin off; no other provider and no paid call gets the field", async (t) => {
+  const seen = [];
+  const rig = await spreadRig(t, { keys: RING_KEYS, env: { GC_PAID_DAILY_CAP_USD: "5" }, behave: (p, _m, body) => void seen.push([p, body]) });
+  for (const stream of [false, true]) {
+    for (const model of ONE_OF_EACH) {
+      assert.equal((await askRaw(rig, model, { stream })).status, 200, model);
+      const [provider, body] = seen.at(-1);
+      assert.deepEqual(body.plugins, provider === "openrouter" ? WEB_OFF : undefined, model);
+    }
+  }
+  // In a ring, and when the client switches plugins off itself: 'web' stays off and is there once.
+  const ring = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: (_p, _m, body) => void seen.push(["ring", body]) });
+  assert.equal((await askRaw(ring, "gc-free-coding")).status, 200);
+  assert.deepEqual(seen.at(-1)[1].plugins, WEB_OFF);
+  const mine = await askRaw(rig, OR_FREE, { plugins: [{ id: "response-healing", enabled: false, x: 1 }, { id: "web", enabled: false }] });
+  assert.deepEqual(seen.at(-1)[1].plugins, [...WEB_OFF, { id: "response-healing", enabled: false }]);
+  assert.equal(mine.headers.get("x-gc-dropped-fields"), null);
+  // What a paid call says about plugins is the client's business.
+  await askRaw(rig, "openrouter/openai/gpt-4.1-mini");
+  assert.equal(seen.at(-1)[1].plugins, undefined);
+});
+
+test("155. C2: every gateway call forbids Cloudflare credits; when the gateway then misses the provider's key, the direct call answers", async (t) => {
+  const headers = [];
+  const noKey = JSON.stringify({ success: false, errors: [{ code: 2044, message: "No applicable credentials" }] });
+  const mock = http.createServer((req, res) => {
+    headers.push([req.url, req.headers["cf-aig-no-wholesale"]]);
+    req.resume();
+    const refuse = req.url.startsWith("/gateway/") && !req.url.includes("workers-ai");
+    res.writeHead(refuse ? 400 : 200, { "content-type": "application/json" });
+    res.end(refuse ? noKey : JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+  });
+  const port = await startServer(mock);
+  t.after(() => stopServer(mock));
+  const base = `http://127.0.0.1:${port}`;
+  const env = {
+    GC_MOCK_CF_GATEWAY_BASE_URL: `${base}/gateway`, GC_MOCK_GROQ_BASE_URL: `${base}/groq`,
+    GC_MOCK_GOOGLE_BASE_URL: `${base}/google`, GC_MOCK_CLOUDFLARE_BASE_URL: `${base}/cloudflare`,
+  };
+  for (const [model, tries] of [[GROQ_FREE, 2], [GOOGLE_FREE, 2], [CF_LLAMA, 1]]) {
+    for (const stream of [false, true]) {
+      headers.length = 0;
+      const rig = await spreadRig(t, { keys: ["groq", "google", "cloudflare"], gateway: true, env });
+      const r = await askRaw(rig, model, { stream });
+      assert.equal(r.status, 200, r.text);
+      assert.equal(headers.length, tries, model);
+      assert.deepEqual([headers[0][0].startsWith("/gateway/"), headers[0][1]], [true, "true"], model);
+      if (tries === 2) {
+        assert.deepEqual([headers[1][0].startsWith("/gateway/"), headers[1][1]], [false, undefined], model);
+        assert.match(r.headers.get("x-gc-failover-trail"), /cf-gateway:http-400\(code=2044 provider-key-not-seen\)-fallback-direct/);
+      }
+      assert.deepEqual(resting(rig), []);
+    }
+  }
+  // The same number in a provider's own 400 is a complaint about the request.
+  const own = '{"error":{"message":"value 2044 is wrong","code":2044}}';
+  const rig = await spreadRig(t, { keys: ["groq", "cloudflare"], gateway: true, behave: () => ({ status: 400, text: own }) });
+  assert.deepEqual([(await askRaw(rig, GROQ_FREE)).text, rig.hits], [own, [`gateway/${GROQ_FREE}`]]);
+});
+
+test("156. D1: a field that some providers do not know does not end a ring request that another one answers", async (t) => {
+  const says = {
+    google: 'Invalid JSON payload received. Unknown name \\"top_k\\": Cannot find field.',
+    groq: "property 'top_k' is unsupported",
+    nvidia: "body.top_k: Extra inputs are not permitted",
+    openrouter: "Unrecognized request argument supplied: top_k",
+  };
+  for (const env of [{}, { GC_ROUTER_SPREAD: "0" }]) {
+    for (const [keys, model] of [[["google", "groq", "nvidia", "zai"], "gc-free-coding"], [["groq", "nvidia", "zai"], "gc-free-private"], [["google", "groq", "nvidia", "openrouter"], "gc-free-patrol"]]) {
+      const rig = await spreadRig(t, { keys, env, behave: (p) => (says[p] ? { status: 400, text: `{"error":{"message":"${says[p]}"}}` } : {}) });
+      const r = await askRaw(rig, model, { top_k: 5 });
+      assert.equal(r.status, 200, `${model}: ${r.text}`);
+      assert.ok(!says[r.headers.get("x-gc-provider")]);
+    }
+  }
+  for (const text of Object.values(says)) assert.ok(saysModelLimit(400, `{"error":{"message":"${text}"}}`), text);
+  for (const text of ["messages[0].role is invalid", "unknown value", "temperature must be at most 2"]) {
+    assert.ok(!saysModelLimit(400, JSON.stringify({ error: { message: text } })), text);
+  }
+});
+
+test("157. D2: the names of left-out fields are in the audit log, and on a 400 and a 503 too; never a value", async (t) => {
+  const odd = { a_field_of_tomorrow: "SECRET-VALUE", store: true };
+  const names = Object.keys(odd);
+  const rig = await spreadRig(t, { keys: ["groq", "nvidia", "zai"], ovh: false });
+  for (const stream of [false, true]) {
+    await askRaw(rig, GROQ_FREE, { ...odd, stream });
+    assert.deepEqual(rig.audit().at(-1).droppedFields, names, `stream: ${stream}`);
+  }
+  await askRaw(rig, GROQ_FREE);
+  assert.deepEqual(rig.audit().at(-1).droppedFields, []);
+
+  rig.behave = () => ({ status: 400, text: '{"error":{"message":"bad"}}' });
+  for (const model of [GROQ_FREE, "gc-free-coding"]) {
+    const r = await askRaw(rig, model, odd);
+    assert.deepEqual([r.status, r.headers.get("x-gc-dropped-fields")], [400, names.join(", ")], model);
+    const entry = rig.audit().at(-1);
+    assert.deepEqual([entry.status, entry.errorCode, entry.droppedFields], ["error", "REQUEST_REJECTED", names], model);
+  }
+  rig.behave = () => ({ status: 500 });
+  const none = await askRaw(rig, "gc-free-coding", odd);
+  assert.deepEqual([none.status, none.headers.get("x-gc-dropped-fields"), none.error.droppedFields], [503, names.join(", "), names]);
+  assert.deepEqual(rig.audit().at(-1).droppedFields, names);
+  rig.clearCooldowns();
+  rig.behave = () => ({ cutAt: "middle" });
+  await askRaw(rig, GROQ_FREE, { ...odd, stream: true }).catch(() => null);
+  await until(() => rig.ledger.inflight.size === 0);
+  assert.deepEqual([rig.audit().at(-1).errorCode, rig.audit().at(-1).droppedFields], ["UPSTREAM_STREAM_CUT", names]);
+  assert.ok(!JSON.stringify(rig.audit()).includes("SECRET-VALUE"));
+  const { out } = await runCommand(process.execPath, ["src/cli.mjs", "audit"], {
+    dir: path.dirname(rig.ledgerFile),
+    port: rig.port,
+    env: { GC_FREEROUTER_AUDIT_FILE: path.join(path.dirname(rig.ledgerFile), "audit.jsonl") },
+  });
+  assert.match(out, /fields left out: a_field_of_tomorrow, store/);
+});
+
+test("158. D3: NVIDIA and OVHcloud get vLLM's fields that shape the answer, the others do not", async (t) => {
+  const guided = {
+    guided_json: { type: "object" }, guided_choice: ["a", "b"], guided_regex: "a+", guided_grammar: "root ::= a",
+    structured_outputs: { choice: ["a"] }, stop_token_ids: [1, 2],
+  };
+  let seen = null;
+  const rig = await spreadRig(t, { keys: RING_KEYS, behave: (_p, _m, body) => void (seen = body) });
+  for (const model of ONE_OF_EACH) {
+    const r = await askRaw(rig, model, guided);
+    const provider = model.split("/")[0];
+    const got = Object.keys(guided).filter((name) => name in seen);
+    const passes = ["nvidia", "ovhcloud"].includes(provider) ? Object.keys(guided) : provider === "cloudflare" ? ["guided_json"] : [];
+    assert.deepEqual(got, passes, model);
+    for (const name of got) assert.deepEqual(seen[name], guided[name]);
+    assert.equal(r.headers.get("x-gc-dropped-fields"), Object.keys(guided).filter((n) => !got.includes(n)).join(", ") || null, model);
+  }
+});
+
+test("159. D4: a Cloudflare stream that breaks in the middle of its first line is booked at the whole reservation", async (t) => {
+  const role = sse({ choices: [{ delta: { role: "assistant", content: "" } }] });
+  const reservation = estimateCloudflareNeurons(CF_LLAMA_MODEL, 16, 700);
+  for (const ending of ["cut", "stall"]) {
+    for (const half of ["d", "data:", 'data: {"cho', 'data: {"choices":[{"delta":{"content":"some wor', "event: mess", '{"choices":[']) {
+      for (const events of [[half], [role, half]]) {
+        const rig = await spreadRig(t, { keys: ["cloudflare"], streamIdleMs: ending === "stall" ? 150 : undefined, behave: () => ({ events, ending }) });
+        await askBroken(rig, CF_LLAMA);
+        await until(() => rig.ledger.inflight.size === 0);
+        assert.ok(rig.ledger.state.cloudflareNeuronsUsed >= reservation, `${ending} ${events.length} ${half}: ${rig.ledger.state.cloudflareNeuronsUsed}`);
+      }
+    }
+  }
+  // A last line without a line end counts when it is whole; half a line after some text counts too, as before.
+  const words = 'data: {"choices":[{"delta":{"content":"some words"}}]}';
+  const tokens = (...chunks) => {
+    const meter = new StreamMeter();
+    for (const c of chunks) meter.push(Buffer.from(c));
+    meter.end();
+    return meter.tokensOut;
+  };
+  assert.ok(tokens(words) >= 2);
+  assert.ok(tokens(`${words}\n\n`, 'data: {"choices":[{"delta":{"con') > tokens(`${words}\n\n`));
+  assert.equal(tokens('data: {"choices":[{"delta":{"con'), 0);
+});
+
+test("160. D5: a cost counts in an answer of the wrong form and in an error answer; only numbers are costs", async (t) => {
+  const usage = { prompt_tokens: 5, completion_tokens: 7, cost: 0.02 };
+  const json = { model: "openai/gpt-5", choices: [{ message: { content: "hi" } }], usage };
+  const pretty = JSON.stringify(json, null, 2);
+  const streamed = sse({ model: "openai/gpt-5", choices: [{ delta: { content: "hi" } }] }) + sse({ choices: [], usage }) + "data: [DONE]\n\n";
+  const failed = (extra) => JSON.stringify({ error: { message: "no", ...extra } });
+  const cases = [
+    ["JSON on several lines to a stream request", true, { events: [pretty.slice(0, 60), pretty.slice(60)] }, 200],
+    ["JSON on one line to a stream request", true, { events: [JSON.stringify(json)] }, 200],
+    ["a stream to a plain request", false, { text: streamed }, 200],
+    ["a 400", false, { status: 400, text: JSON.stringify({ error: { message: "no" }, usage }) }, 400],
+    ["a 402", false, { status: 402, text: failed({ usage }) }, 403],
+    ["a 429", false, { status: 429, text: failed({ metadata: { usage } }) }, 403],
+    ["a 502", false, { status: 502, text: failed({ usage }) }, 403],
+    ["an error part in a stream", true, { events: [sse({ error: { message: "no", usage } })] }, 200],
+  ];
+  for (const [name, stream, answer, status] of cases) {
+    const rig = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: () => answer });
+    assert.equal((await askRaw(rig, OR_FREE, { stream })).status, status, name);
+    assert.equal(rig.hits.length, 1, name);
+    assert.deepEqual(rig.ledger.listUnexpectedCharges().map((c) => [c.compositeId, c.costUsd, c.count]), [[OR_FREE, 0.02, 1]], name);
+    assert.equal(rig.ledger.state.paidCostUsdToday, 0.02, name);
+    const charged = rig.audit().filter((e) => e.costUsd > 0);
+    assert.deepEqual(charged.map((e) => e.costUsd), [0.02], name);
+    assert.match(charged[0].rationale, /WARNING: the provider named a cost of \$0\.02/, name);
+    if (status === 200 && !name.startsWith("an error")) assert.deepEqual([charged[0].tokensIn, charged[0].tokensOut], [5, 7], name);
+  }
+  // A model that charged for a 400 is not asked again without the usage option, nor directly after the gateway.
+  for (const [status, gateway] of [[400, false], [400, true], [404, true]]) {
+    const again = await spreadRig(t, { keys: ["groq", "cloudflare"], gateway, behave: () => ({ status, text: failed({ usage }) }) });
+    const r = await askRaw(again, GROQ_FREE, { stream: true });
+    const asked = [gateway ? `gateway/${GROQ_FREE}` : GROQ_FREE];
+    assert.deepEqual([r.status, r.error.code, again.hits], [403, "FREE_MODEL_CHARGED_MONEY", asked], `${status} ${gateway}`);
+  }
+  // A ring goes on to the next model, and the 200 is not held back.
+  const ring = await spreadRig(t, { keys: ["openrouter"], ovh: false, env: { GC_ROUTER_SPREAD: "0" }, behave: (_p, m) => (m === "z-ai/glm-5.3:free" ? { status: 502, text: failed({ usage }) } : {}) });
+  assert.equal((await askRaw(ring, "gc-free-coding")).status, 200);
+  assert.ok(ring.ledger.isStoppedForCharge("openrouter", "z-ai/glm-5.3:free"));
+
+  for (const cost of [true, [1], {}, "free", "", null, -1, 0, "0"]) assert.equal(reportedChargeUsd({ cost }), 0, JSON.stringify(cost));
+  for (const [cost, usd] of [["0.02", 0.02], [0.5, 0.5]]) assert.equal(reportedChargeUsd({ cost }), usd);
+  const rig = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: () => ({ status: 502, text: failed({ usage: { cost: true } }) }) });
+  await askRaw(rig, OR_FREE);
+  assert.deepEqual(rig.ledger.listUnexpectedCharges(), []);
+});
+
+test("161. D6: OpenRouter and Kilo get no message in a form that could hide a file, and only the known keys of each part", async (t) => {
+  let seen = null;
+  const rig = await spreadRig(t, { keys: ["openrouter", "kilo", "google"], ovh: false, behave: (_p, _m, body) => void (seen = body) });
+  const file = { filename: "a.pdf", file_data: "data:application/pdf;base64,AA==" };
+  const part = { type: "file", file };
+  const malformed = [
+    [{ 0: { role: "user", content: [part] } }, "messages"],
+    [[[{ role: "user", content: [part] }]], "messages[0]"],
+    [["hello"], "messages[0]"],
+    [[{ role: "user", content: [[part]] }], "messages[0].content[0]"],
+    [[{ role: "user", content: part }], "messages[0].content[0]"],
+    [[{ role: "user", content: [{ type: "video_url", video_url: { url: "https://example.com/a.pdf" } }] }], "messages[0].content[0]"],
+    [[{ role: "user", content: [{ type: "constructor", file }] }], "messages[0].content[0]"],
+  ];
+  for (const model of [OR_FREE, "kilo/kilo/auto:free"]) {
+    for (const [messages, field] of malformed) {
+      const r = await askRaw(rig, model, { messages });
+      assert.deepEqual([r.status, r.error.code, r.error.param], [400, "FIELD_CAN_COST_MONEY", field], JSON.stringify(messages));
+    }
+    assert.deepEqual(rig.hits, []);
+    const url = "data:image/png;base64,AA==";
+    const good = [
+      { type: "text", text: "read", cache_control: { type: "ephemeral" } },
+      { type: "image_url", image_url: { url, detail: "low" } },
+      { type: "input_audio", input_audio: { data: "AA==", format: "wav" } },
+    ];
+    const r = await askRaw(rig, model, {
+      messages: [
+        { role: "system", content: "s" },
+        { role: "user", content: [{ ...good[0], file }, { ...good[1], file, image_url: { ...good[1].image_url, file } }, good[2], "plain"] },
+        { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }] },
+      ],
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(seen.messages[1].content, [...good, "plain"]);
+    assert.ok(!JSON.stringify(seen).includes("file_data"));
+    assert.equal(seen.messages[2].tool_calls.length, 1);
+    assert.equal(r.headers.get("x-gc-dropped-fields"), "messages[1].content[0].file, messages[1].content[1].file, messages[1].content[1].image_url.file");
+    rig.hits.length = 0;
+  }
+});
+
+test("162. D7: add-model and the custom models file take no preset, no list and no line break in an id", async (t) => {
+  const odd = ["openai/gpt-5@preset/x:free", "@preset/x:free", "a/b@PRESET/x:free", "a/b,openai/gpt-5:free", "a/b\nopenai/gpt-5:free", "a/b openai/gpt-5:free"];
+  for (const id of odd) for (const provider of Object.keys(PROVIDERS)) assert.equal(addableModelId(provider, id), null, `${provider} ${id}`);
+  assert.equal(addableModelId("cloudflare", CF_LLAMA.slice("cloudflare/".length)), CF_LLAMA.slice("cloudflare/".length));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-odd-id-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = http.createServer((_req, res) => res.writeHead(404).end());
+  const port = await startServer(mock);
+  t.after(() => stopServer(mock));
+  fs.writeFileSync(path.join(dir, ".env"), `GC_MOCK_OPENROUTER_BASE_URL=http://127.0.0.1:${port}\nGC_MOCK_NVIDIA_BASE_URL=http://127.0.0.1:${port}\n`);
+  const results = await Promise.all(
+    [["openrouter", odd[0]], ["openrouter", odd[4]], ["nvidia", odd[3]]].map(([provider, id]) =>
+      runCommand(process.execPath, ["src/cli.mjs", "add-model", provider, id], { dir, port })
+    )
+  );
+  for (const { code, out } of results) {
+    assert.equal(code, 1, out);
+    assert.match(out, /is not the id of one model.*Nothing saved/);
+  }
+});
+
+test("163. D8: Google gets no reasoning_effort from the router next to a thinking_config", async (t) => {
+  let seen = null;
+  const rig = await spreadRig(t, { keys: ["google"], ovh: false, behave: (_p, _m, body) => void (seen = body) });
+  const extra_body = { google: { thinking_config: { thinking_budget: 100 } } };
+  await askRaw(rig, GOOGLE_FREE, { extra_body });
+  assert.deepEqual([seen.extra_body, "reasoning_effort" in seen], [extra_body, false]);
+  await askRaw(rig, GOOGLE_FREE);
+  assert.equal(seen.reasoning_effort, "low");
+  await askRaw(rig, GOOGLE_FREE, { reasoning_effort: "high" });
+  assert.equal(seen.reasoning_effort, "high");
+});
+
+test("164. The status command says which model is stopped because of a cost, and what to do", async (t) => {
+  const usage = { prompt_tokens: 5, completion_tokens: 5, cost: 0.02 };
+  const rig = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: () => ({ usage }) });
+  const row = (status) => status.providers.find((p) => p.id === "openrouter");
+  assert.equal(row(await statusOf(rig)).stoppedModels, 0);
+  await askRaw(rig, OR_FREE);
+  const status = await statusOf(rig);
+  assert.equal(row(status).stoppedModels, 1);
+  const { out } = await runCommand(process.execPath, ["src/cli.mjs", "status"], { dir: path.dirname(rig.ledgerFile), port: rig.port });
+  assert.match(out, /^OpenRouter.* COST STOP 1\/\d+ /m);
+  assert.match(out, /^  stopped: z-ai\/glm-5\.3:free named a cost/m);
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {

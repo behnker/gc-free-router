@@ -414,21 +414,34 @@ export function saysOutOfService(status, bodyText, requestText = "") {
   return /^Function id '[^']{0,200}': DEGRADED function\b/.test(message) || !requestText.includes("DEGRADED");
 }
 
+// ---- A provider key that the AI Gateway did not see (HTTP 400) ----
+
+// With cf-aig-no-wholesale the gateway answers with its error 2044, instead of paying with Cloudflare credits, when it
+// finds no key for the provider. The request is not at fault, and the provider never saw it.
+export function gatewayMissedKey(status, bodyText) {
+  if (status !== 400) return false;
+  const { code, message, cfEnvelope } = extractProviderError(bodyText, status);
+  return (cfEnvelope && Number(code) === 2044) || /\bAiGatewayError: 2044\b/.test(message);
+}
+
 // ---- A request that one model cannot take (HTTP 400, 413, 422) ----
 
 const TOO_LONG =
   /\bcontext[ _](?:length|window|size)|\btoo many (?:\w+ )?tokens|\b(?:prompt|input|request|messages?|payload)\b[^.]{0,20}\btoo (?:long|large)|reduce the length|\bmax\w*[ _]tokens\b/i;
 const NOT_SUPPORTED = /\b(?:not|n't|cannot|only) (?:\w+ )?(?:support|accept)|\bunsupported\b/i;
+// A field that this provider does not know, as Groq, Google, NVIDIA and OpenAI say it (gfr-mel).
+const UNKNOWN_FIELD =
+  /\bunsupported\b|\bunrecogni[sz]ed\b|\b(?:unknown|unexpected) (?:name|field|parameter|argument|property|key|keyword)\b|\bextra (?:inputs?|fields?) (?:are |is )?not (?:permitted|allowed)\b/i;
 const A_FEATURE =
   /\b(?:images?|image_url|vision|audio|video|files?|multi-?modal|modalit\w+|tools?|tool_\w+|functions?|function.call\w*|reasoning\w*|thinking|json\w*|response_format|structured|system)\b/i;
 
-// True when the complaint is about what this model can do, so that another model may well take the same request.
+// True when the complaint is about what this model can do or which fields its provider knows, so that another model may well take the same request.
 // hasMedia: the request holds more than text.
 export function saysModelLimit(status, bodyText, hasMedia = false) {
   if (status === 413) return true;
   const { message } = extractProviderError(bodyText, status);
   const text = message.slice(0, MAX_TEXT_CHARS);
-  if (TOO_LONG.test(text) || (NOT_SUPPORTED.test(text) && A_FEATURE.test(text))) return true;
+  if (TOO_LONG.test(text) || UNKNOWN_FIELD.test(text) || (NOT_SUPPORTED.test(text) && A_FEATURE.test(text))) return true;
   return hasMedia && /\bmust be a string\b|\bcontent\b/i.test(text);
 }
 

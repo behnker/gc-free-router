@@ -4,7 +4,13 @@ const LF = 0x0a;
 const MAX_HELD_BYTES = 1024 * 1024; // a line longer than this is no stream part
 const NOT_OUTPUT = new Set(["role", "type", "id", "format", "signature", "thought_signature"]);
 
-const positive = (value) => (Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0);
+const FIELD_STARTS = ["data:", "event:", "id:", "retry:", ":"]; // of a line in an event stream
+
+// A number, or a text that is one. Not `true` or `[1]`, which Number() would take for 1.
+function positive(value) {
+  const n = typeof value === "number" || (typeof value === "string" && value.trim() !== "") ? Number(value) : 0;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
 
 function textIn(value) {
   if (typeof value === "string") return value;
@@ -42,6 +48,18 @@ export function reportedChargeUsd(usage, { byok = false } = {}) {
   return positive(usage.cost) + (byok && usage.is_byok === true ? positive(usage.cost_details?.upstream_inference_cost) : 0);
 }
 
+// The usage figures in an answer or in one part of a stream, also when they stand in an error.
+export const usageOf = (part) =>
+  part?.usage ?? part?.x_groq?.usage ?? part?.error?.usage ?? part?.error?.metadata?.usage ?? null;
+
+// Reads an answer that arrived whole, whatever its form is: JSON on one line or many, or a stream.
+export function readWholeAnswer(text, options) {
+  const meter = new StreamMeter(options);
+  meter.push(Buffer.from(text));
+  meter.end();
+  return meter;
+}
+
 // Reads a stream on its way to the client. push() and end() return the bytes to pass on.
 export class StreamMeter {
   // dropUsagePart: the router asked for the usage part, the client did not, so the client does not get it.
@@ -50,6 +68,8 @@ export class StreamMeter {
     this.dropUsagePart = dropUsagePart;
     this.byok = byok;
     this.held = Buffer.alloc(0);
+    this.whole = []; // everything so far, until a line shows that this is an event stream
+    this.wholeBytes = 0;
     this.dropBlankLine = false;
     this.usage = null; // { tokensIn, tokensOut, costUsd }
     this.chargedUsd = 0; // see reportedChargeUsd()
@@ -59,6 +79,11 @@ export class StreamMeter {
   }
 
   push(chunk) {
+    if (this.whole) {
+      this.whole.push(Buffer.from(chunk));
+      this.wholeBytes += chunk.length;
+      if (this.wholeBytes > MAX_HELD_BYTES) this.whole = null;
+    }
     let rest = this.held.length > 0 ? Buffer.concat([this.held, chunk]) : Buffer.from(chunk);
     const out = [];
     for (let end = rest.indexOf(LF); end !== -1; end = rest.indexOf(LF)) {
@@ -75,11 +100,43 @@ export class StreamMeter {
     return this.dropUsagePart ? Buffer.concat(out) : chunk;
   }
 
-  // Also call this when the stream broke off: the last line counts even if it is not complete.
+  // Also call this when the stream broke off: the last line counts even if it is not complete. Only when the model had
+  // written nothing before it, half a line does not count: nobody can say that it holds any text (gfr-mel).
   end() {
     const last = this.held;
     this.held = Buffer.alloc(0);
-    return last.length > 0 && this.#keep(last) && this.dropUsagePart ? last : Buffer.alloc(0);
+    const nothingYet = !this.usage && this.textTokens === 0;
+    const keep = last.length > 0 && ((nothingYet && this.#isCutLine(last)) || this.#keep(last));
+    this.#readWholeJson();
+    return keep && this.dropUsagePart ? last : Buffer.alloc(0);
+  }
+
+  #isCutLine(line) {
+    const text = line.toString("utf8").trim();
+    if (text === "" || text === "data: [DONE]") return false;
+    try {
+      JSON.parse(text.replace(/^data:\s*/, ""));
+      return false;
+    } catch {
+      return !this.whole || /^[{[]/.test(text) || FIELD_STARTS.some((f) => text.startsWith(f) || f.startsWith(text));
+    }
+  }
+
+  // An answer that is one JSON text on several lines, although a stream was asked for: its lines alone say nothing.
+  #readWholeJson() {
+    if (!this.whole) return;
+    let answer;
+    try {
+      answer = JSON.parse(Buffer.concat(this.whole).toString("utf8"));
+    } catch {
+      return;
+    } finally {
+      this.whole = null;
+    }
+    this.usage = null;
+    this.parts = 0;
+    this.textTokens = 0;
+    for (const part of [answer].flat()) if (part && typeof part === "object") this.#readPart(part);
   }
 
   // The usage figures plus whatever came after them. Every part is at least one token.
@@ -100,6 +157,7 @@ export class StreamMeter {
 
   // Counts one line. True when it holds usage figures and nothing else.
   #read(line) {
+    if (FIELD_STARTS.some((f) => line.startsWith(f))) this.whole = null;
     if (/^(:|event:|id:|retry:)/.test(line)) return false;
     const data = line.replace(/^data:\s*/, "");
     if (data === "" || data === "[DONE]") return false;
@@ -113,6 +171,10 @@ export class StreamMeter {
       this.textTokens += estimateTextTokens(data);
       return false;
     }
+    return this.#readPart(part);
+  }
+
+  #readPart(part) {
     const choices = Array.isArray(part.choices) ? part.choices : [];
     const written = choices.map((c) => outputText(c?.delta ?? c?.message ?? { text: c?.text }));
     if (choices.length === 0 && typeof part.response === "string") written.push(part.response); // Cloudflare's own format
@@ -120,7 +182,7 @@ export class StreamMeter {
     for (const text of written) this.textTokens += estimateTextTokens(text);
 
     if (typeof part.model === "string") this.model = part.model;
-    const usage = part.usage ?? part.x_groq?.usage;
+    const usage = usageOf(part);
     if (!usage || typeof usage !== "object") return false;
     // Not in #takeUsage(): a cost counts also when it comes without new tokens, as for a search.
     this.chargedUsd = Math.max(this.chargedUsd, reportedChargeUsd(usage, { byok: this.byok }));
