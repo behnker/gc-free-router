@@ -786,7 +786,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     // 1. Set project policies via HTTP API
     await fetch(`http://127.0.0.1:${port}/v1/policies`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         project: "oss-tutor",
         mode: "free-only",
@@ -795,7 +795,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     });
     await fetch(`http://127.0.0.1:${port}/v1/policies`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         project: "enterprise-api",
         mode: "paid-api-only",
@@ -803,7 +803,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     });
     await fetch(`http://127.0.0.1:${port}/v1/policies`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         project: "vip-sub",
         mode: "subscription-only",
@@ -1207,7 +1207,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
   try {
     const postResp = await fetch(`http://127.0.0.1:${port}/v1/dream-team`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         teamName: "Ralph Steampunk Squad nvapi-SECRET12345",
         handle: "@ralph",
@@ -4687,7 +4687,7 @@ test("126. The clear address refuses a caller from another machine", async () =>
       const req = Object.assign(Readable.from([Buffer.from('{"all":true}')]), {
         method: "POST",
         url: "/v1/refusals/clear",
-        headers: { "x-gc-local-admin": "1" },
+        headers: { host: "127.0.0.1:4010", "x-gc-local-admin": "1" },
         socket: { remoteAddress },
       });
       let status;
@@ -4909,7 +4909,7 @@ test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; statu
       assert.match((await rig.ask(model)).served, /^ovhcloud\//);
     }
   }
-  await fetch(`http://127.0.0.1:${port}/v1/models/sync`, { method: "POST" });
+  await fetch(`http://127.0.0.1:${port}/v1/models/sync`, { method: "POST", headers: { "x-gc-local-admin": "1" } });
 
   // The command line: doctor, its live check, add-model's look-up and status.
   const cliEnv = {
