@@ -41,6 +41,16 @@
       const m = Math.floor((sec % 3600) / 60);
       return d > 0 ? d + " d " + h + " h" : h > 0 ? h + " h " + m + " min" : Math.max(1, m) + " min";
     }
+    function fmtAgo(ms, nowMs) {
+      const min = Math.floor(Math.max(0, nowMs - ms) / 60000);
+      if (min < 1) return "less than a minute ago";
+      return min < 60 ? min + " min ago" : min < 1440 ? Math.floor(min / 60) + " h ago" : Math.floor(min / 1440) + " d ago";
+    }
+    // Where a figure comes from. A stale one is not called live.
+    function sourceText(b, nowMs) {
+      if (b.source === "claude-code-statusline") return (b.stale ? "Not live, last from Claude Code " : "Live from Claude Code, ") + fmtAgo(Date.parse(b.capturedAtIso), nowMs);
+      return b.calibratedAtIso ? "Manual snapshot, " + fmtAgo(Date.parse(b.calibratedAtIso), nowMs) : "";
+    }
     function fmtLocalClock(ms) {
       if (!ms) return "";
       const dt = new Date(ms);
@@ -256,12 +266,11 @@
         const used = usedFillPct(b);
         const cd = fmtCountdownMs(b.resetAtMs, nowMs);
         const text = used == null ? "Unknown since reset" : Math.round(used) + "% used, " + Math.round(100 - used) + "% left";
-        const facts = [];
+        const facts = [sourceText(b, nowMs)].filter(Boolean);
         if (cd) facts.push("Resets in " + cd + " (" + fmtLocalClock(b.resetAtMs) + ")");
         else if (b.description) facts.push(b.description);
         if (b.dayOfCycle) facts.push(b.dayOfCycle);
         if (b.note) facts.push(b.note);
-        if (b.calibratedAtIso) facts.push("Pasted " + fmtLocalClock(b.calibratedAtMs || Date.parse(b.calibratedAtIso)));
         return card(esc((prefix ? prefix + ": " : "") + String(b.name).replace(" Limit Remaining", "")),
           (used == null ? "" : '<progress class="gc-progress gc-progress--' + (used >= 85 ? "warning" : "success") + '" max="100" value="' + used + '" aria-label="' + esc(text) + '"></progress>') +
           '<p class="fr-muted">' + esc(facts.join(" · ")) + "</p>",
@@ -283,7 +292,7 @@
 
       const claude = sub("claude");
       const cb = claude.localBurn || {};
-      byId("claude-body").innerHTML = (bucketCards(claude.buckets, nowMs) || line("Nothing pasted yet.")) +
+      byId("claude-body").innerHTML = (bucketCards(claude.buckets, nowMs) || line("No figures yet.")) +
         line((claude.loggedIn ? "Signed in. " : "Not signed in. ") + "On this machine: " + fmtNum(cb.turns5h) + " turns in 5 hours, " + fmtNum(cb.turns7d) + " in 7 days" + (cb.turnsSinceSync ? ", " + fmtNum(cb.turnsSinceSync) + " since the last paste" : "") + ".");
 
       const codex = sub("codex");

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { DEFAULT_CLAUDE_LIVE_FILE, mergeClaudeBuckets, readClaudeLiveBuckets } from "./claude-statusline.mjs";
 import { formatCountdown } from "./ledger.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -400,7 +401,8 @@ export async function collectAntigravitySubscription(nowMs = Date.now()) {
 
 export async function collectClaudeSubscription(
   nowMs = Date.now(),
-  calibrationFile = DEFAULT_CALIBRATION_FILE
+  calibrationFile = DEFAULT_CALIBRATION_FILE,
+  liveFile = DEFAULT_CLAUDE_LIVE_FILE
 ) {
   const bin = resolveBinary([
     path.join(os.homedir(), ".local", "bin", "claude"),
@@ -421,7 +423,12 @@ export async function collectClaudeSubscription(
 
   const cal = loadSubscriptionCalibration(calibrationFile)?.claude || null;
   const calibratedAtMs = Number(cal?.calibratedAtMs || 0);
-  const buckets = hydrateCalibratedBuckets(cal, nowMs);
+  const live = readClaudeLiveBuckets(liveFile, nowMs);
+  const buckets = mergeClaudeBuckets(live, hydrateCalibratedBuckets(cal, nowMs));
+  const quotaSources = [
+    live.length > 0 && `Claude Code's status line ${live[0].capturedAtIso}`,
+    cal?.calibratedAtIso && `pasted ${cal.calibratedAtIso}`,
+  ].filter(Boolean);
 
   // Scan local Claude project JSONL logs modified in last 7 days for 5h, 7d & post-calibration burn
   const projectsDir =
@@ -499,7 +506,7 @@ export async function collectClaudeSubscription(
     buckets,
     quotaNote:
       buckets.length > 0
-        ? `Anthropic Claude only (Ultra & Fable) • synced ${cal.calibratedAtIso}`
+        ? `Anthropic Claude only (Ultra & Fable) • ${quotaSources.join(" • ")}`
         : "Paste claude.ai Settings -> Usage (or '/usage') to track Ultra & Fable % bars",
     localBurn: burn,
   };
@@ -807,9 +814,10 @@ export async function collectOpenRouterBalance(env = {}) {
 }
 
 export class AccountsTelemetryCache {
-  constructor(ttlMs = 45000, calibrationFile = DEFAULT_CALIBRATION_FILE) {
+  constructor(ttlMs = 45000, calibrationFile = DEFAULT_CALIBRATION_FILE, claudeLiveFile = DEFAULT_CLAUDE_LIVE_FILE) {
     this.ttlMs = ttlMs;
     this.calibrationFile = calibrationFile;
+    this.claudeLiveFile = claudeLiveFile;
     this.lastFetchedMs = 0;
     this.cached = null;
     this.inflightPromise = null;
@@ -837,7 +845,7 @@ export class AccountsTelemetryCache {
       try {
         const [agy, claude, codex, openrouter] = await Promise.all([
           collectAntigravitySubscription(nowMs),
-          collectClaudeSubscription(nowMs, this.calibrationFile),
+          collectClaudeSubscription(nowMs, this.calibrationFile, this.claudeLiveFile),
           collectCodexSubscription(nowMs, this.calibrationFile),
           collectOpenRouterBalance(env),
         ]);

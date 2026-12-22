@@ -1282,7 +1282,7 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
 test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and package.json bin entries without Gas City dependency", async () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.3.2");
+  assert.equal(pkg.version, "2.3.3");
   assert.ok(pkg.bin && pkg.bin["gc-free-router"] === "./src/cli.mjs");
   assert.ok(pkg.bin && pkg.bin["gc-freerouter-server"] === "./src/server.mjs");
   assert.equal(pkg.dependencies, undefined);
@@ -1433,7 +1433,7 @@ test("23. Acceptance: honest telemetry figures and null handling", async () => {
 
   // B: collectClaudeSubscription with a fresh paste → source + ageSec
   saveSubscriptionCalibration("claude", claudeText, calFile, nowMs);
-  const live = await collectClaudeSubscription(nowMs, calFile);
+  const live = await collectClaudeSubscription(nowMs, calFile, path.join(tmpDir, "no-live-file.json"));
   for (const b of live.buckets) {
     assert.equal(b.source, "manual-paste");
     assert.ok(typeof b.ageSec === "number" && b.ageSec >= 0, "ageSec must be numeric");

@@ -1,7 +1,7 @@
 {
   "name": "gc-free-router",
-  "version": "2.3.2",
-  "description": "Zero-dependency 11-provider $0-enforced OpenAI universal waterfall proxy & Gas City PackV2 (freerouter v2.3.2) with benchmarked tolerance-class model selector, 7 Activity Packs, Model Capability Encyclopedia, viral LLM Dream Team SVG trading cards, and standalone IDE/SDK support.",
+  "version": "2.3.3",
+  "description": "Zero-dependency 11-provider $0-enforced OpenAI universal waterfall proxy & Gas City PackV2 (freerouter v2.3.3) with benchmarked tolerance-class model selector, 7 Activity Packs, Model Capability Encyclopedia, viral LLM Dream Team SVG trading cards, and standalone IDE/SDK support.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -14,6 +14,6 @@
   "scripts": {
     "start": "node src/server.mjs",
     "benchmark": "node scripts/benchmark-selector.mjs",
-    "test": "node --test test/router.test.mjs test/cockpit.test.mjs test/cockpit-page.test.mjs test/local-ai-heavy.test.mjs test/model-test.test.mjs test/model-test.part2.test.mjs test/model-test.sandbox.test.mjs test/request-guard.test.mjs"
+    "test": "node --test test/router.test.mjs test/cockpit.test.mjs test/cockpit-page.test.mjs test/local-ai-heavy.test.mjs test/model-test.test.mjs test/model-test.part2.test.mjs test/model-test.sandbox.test.mjs test/request-guard.test.mjs test/claude-statusline.test.mjs"
   }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // src/cli.mjs — Backing CLI logic for `gc freerouter status | doctor | models`
 import { AccountsTelemetryCache, formatSubscriptionBucket, saveSubscriptionCalibration } from "./accounts.mjs";
+import { installStatusLine, statusLineStatus, uninstallStatusLine } from "./claude-statusline.mjs";
 import { VERSION } from "./version.mjs";
 import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
@@ -920,6 +921,50 @@ async function runCalibrate() {
   else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
 }
 
+function agoText(sec) {
+  if (sec < 60) return "less than a minute ago";
+  if (sec < 3600) return `${Math.floor(sec / 60)} min ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} h ago`;
+  return `${Math.floor(sec / 86400)} d ago`;
+}
+
+function runClaudeStatusline() {
+  const action = rest.find((a) => !a.startsWith("-"));
+  const run = { install: () => installStatusLine({ force: rest.includes("--force") }), uninstall: uninstallStatusLine, status: statusLineStatus }[action];
+  if (!run) {
+    console.error("Usage: gc freerouter claude-statusline <install|uninstall|status> [--force] [--json]");
+    process.exit(2);
+  }
+  let r;
+  try {
+    r = run();
+  } catch (err) {
+    console.error(`error: ${err.message}`);
+    process.exit(1);
+  }
+  if (r.ok === false) process.exitCode = 1;
+  if (wantJson) {
+    console.log(JSON.stringify(r, null, 2));
+    return;
+  }
+  if (action === "status") {
+    console.log(`Status line: ${{ on: "installed", off: "not installed", other: "another status line is set" }[r.state]} (${r.settingsFile})`);
+    if (r.state === "other") console.log(`  Set now: ${JSON.stringify(r.current)}`);
+    console.log(r.liveAgeSec == null ? `Live figures: none yet (${r.liveFile})` : `Live figures: saved ${agoText(r.liveAgeSec)} (${r.liveFile})`);
+    for (const b of r.buckets) console.log(`  ${b.name}: ${formatSubscriptionBucket(b)}`);
+  } else if (!r.ok) {
+    console.error(`error: ${r.settingsFile} has another status line, which was left alone: ${JSON.stringify(r.current)}`);
+    if (action === "install") console.error("Run it again with --force to replace it. The settings are backed up first.");
+  } else if (!r.changed) {
+    console.log(action === "install" ? `Already installed in ${r.settingsFile}.` : `Not installed in ${r.settingsFile}; nothing to remove.`);
+  } else {
+    console.log(action === "install" ? `Installed in ${r.settingsFile}: ${r.command}` : `Removed from ${r.settingsFile}.`);
+    if (r.replaced) console.log(`Replaced: ${JSON.stringify(r.replaced)}`);
+    if (r.backup) console.log(`Backup: ${r.backup}`);
+    if (action === "install") console.log("Figures appear after the next answer in a Claude Code session with a Claude subscription.");
+  }
+}
+
 // Forgets why a provider refused its models, so that the rings try them again at once.
 async function runClearRefusals() {
   const target = rest.find((a, i) => !a.startsWith("-") && rest[i - 1] !== "--port") || "";
@@ -998,11 +1043,13 @@ if (subcmd === "status") {
   await runBenchmark();
 } else if (subcmd === "calibrate") {
   await runCalibrate();
+} else if (subcmd === "claude-statusline") {
+  runClaudeStatusline();
 } else if (subcmd === "clear-refusals") {
   await runClearRefusals();
 } else {
   console.error(
-    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate|clear-refusals> [--json]"
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate|claude-statusline|clear-refusals> [--json]"
   );
   process.exit(2);
 }

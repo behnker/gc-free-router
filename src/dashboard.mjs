@@ -111,9 +111,9 @@ function toolSections() {
           <span class="fr-check fr-muted" id="enc-count" role="status"></span>
         </div>${loading("encyclopedia-wrap")}`) +
       pane(12, "formula", "Selector simulation", `<p class="fr-small fr-muted">A simulation of 120 requests over 6 kinds of work. It compares ways to choose a model; it is not measured traffic.</p>${loading("benchmark-wrap")}`)),
-    tool("accounts", "Subscriptions and credits", "What is left on the plans you pay for. Claude and ChatGPT show what you last pasted.",
+    tool("accounts", "Subscriptions and credits", "What is left on the plans you pay for. Each figure says where it comes from and how old it is.",
       pane(6, "coin", "Gemini (agy)", loading("agy-body")) +
-      pane(6, "coin", "Claude", loading("claude-body") + pasteForm("claude", "Claude", "claude.ai, Settings, Usage (or /usage)")) +
+      pane(6, "coin", "Claude", loading("claude-body") + `<p class="fr-small fr-muted">Live figures come from Claude Code while a Claude Code session is running. It reports the 5-hour and weekly limits only; the Fable limit comes from a paste.</p>` + pasteForm("claude", "Claude", "claude.ai, Settings, Usage (or /usage)")) +
       pane(6, "coin", "ChatGPT and Codex", loading("codex-body") + pasteForm("codex", "ChatGPT", "chatgpt.com, Settings, Usage (or Codex /status)")) +
       pane(6, "coin", "OpenRouter credit", loading("or-body")) +
       pane(6, "cloud", "Cloudflare gateway", loading("cf-body")) +

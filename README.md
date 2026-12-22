@@ -46,6 +46,9 @@ gc freerouter add-key nvidia
 
 # 'status' lists refused models under PROBLEMS TO SOLVE. After you solve one (add-key does this by itself):
 gc freerouter clear-refusals cloudflare
+
+# Optional: live Claude usage on the subscriptions page, from Claude Code's own status line (no login file is read):
+gc freerouter claude-statusline install    # also: uninstall, status
 ```
 
 ---
@@ -67,7 +70,7 @@ gc freerouter clear-refusals cloudflare
 
 ---
 
-## Virtual Smart Model IDs & Quality-Tolerance Gates (`v2.3.2`)
+## Virtual Smart Model IDs & Quality-Tolerance Gates (`v2.3.3`)
 
 - `gc-free-coding` *(alias: `auto`)* — Heavy coding & review waterfall for Polecats and Refinery (`$0.00`)
 - `gc-free-patrol` — Ultra-fast, low-Neuron waterfall for Witness, Deacon, and Dogs (`$0.00`)
