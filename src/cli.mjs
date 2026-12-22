@@ -9,6 +9,7 @@ import {
   PROVIDERS,
   VIRTUAL_MODELS,
   addableModelId,
+  billedModelReason,
   findBilledModel,
   listAllAllowlistedModels,
   providerApiKey,
@@ -683,9 +684,7 @@ async function runAddModel() {
 
   const billed = findBilledModel(providerId, resolvedId);
   if (billed) {
-    console.error(
-      `ERROR: ${provider.name} bills '${billed.id}': $${billed.inputCostPer1MUsd} in / $${billed.outputCostPer1MUsd} out per 1M tokens (${billed.source}, ${billed.checkedOn}). Nothing saved.`
-    );
+    console.error(`ERROR: ${billedModelReason(billed)} Nothing saved.`);
     process.exit(1);
   }
   const addableId = addableModelId(providerId, resolvedId);

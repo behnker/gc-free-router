@@ -7,10 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createRouterServer } from "../src/server.mjs";
-import { CF_DEFAULT_MAX_TOKENS } from "../src/router.mjs";
+import { buildStatusPayload, CF_DEFAULT_MAX_TOKENS } from "../src/router.mjs";
 import {
   addableModelId,
   BILLED_MODELS,
+  billedModelReason,
   CF_HIGHEST_NEURONS_PER_1K,
   estimateCloudflareNeurons,
   findBilledModel,
@@ -25,7 +26,10 @@ import {
   parseResetHeaderToMs,
   QuotaLedger,
 } from "../src/ledger.mjs";
-import { recommendModels } from "../src/recommender.mjs";
+import { FREE_MODEL_SCORES, recommendModels } from "../src/recommender.mjs";
+import { ACTIVITY_PACKS } from "../src/collections.mjs";
+import { DEFAULT_DREAM_TEAM_PRESETS } from "../src/dream-team.mjs";
+import { MODEL_ENCYCLOPEDIA } from "../src/model-guide.mjs";
 import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
 
 // No test may leave this machine. OVHcloud works without a key, so it is blocked unless a test mocks it;
@@ -2035,48 +2039,15 @@ test("44. gc-critical routing picks only frontier criticalEligible providers", a
   }
 });
 
-test("45. Spread respects context-window fit for virtual models", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-45-"));
-  const cfHits = [];
-  const cf = mockChatUpstream({ hits: cfHits });
-  const cfPort = await startServer(cf);
-
-  const { server } = createRouterServer({
-    envFilePath: path.join(tmpDir, ".env"),
-    ledgerFilePath: path.join(tmpDir, "ledger.json"),
-    envOverrides: {
-      CF_GATEWAY_ENABLED: "0",
-      NVIDIA_API_KEY: "",
-      GROQ_API_KEY: "",
-      GEMINI_API_KEY: "",
-      OPENROUTER_API_KEY: "",
-      ZAI_API_KEY: "",
-      KILO_API_KEY: "",
-      OPENCODE_API_KEY: "",
-      TOKENROUTER_API_KEY: "",
-      BLOCKRUN_API_KEY: "",
-      CLOUDFLARE_API_TOKEN: "",
-      OVHCLOUD_API_KEY: "",
-      CLOUDFLARE_API_TOKEN: "cf-test",
-      GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${cfPort}/v1`,
-    },
-  });
-  const port = await startServer(server);
-
-  try {
-    const content = "x".repeat(160000);
-    const resp = await chatPost(port, "gc-free-coding", {}, {
-      model: "gc-free-coding",
-      messages: [{ role: "user", content }],
-    });
-    assert.equal(resp.status, 200, "deepseek with 128k context must be chosen");
-    const model = resp.headers.get("x-gc-model");
-    assert.equal(model, "@cf/deepseek-ai/deepseek-v4.1-flash-1214");
-    assert.equal(cfHits.length, 1);
-  } finally {
-    await stopServer(server);
-    await stopServer(cf);
-  }
+test("45. Spread respects context-window fit for virtual models", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], ovh: false });
+  // NVIDIA looks busy, so the spread sends to Cloudflare what fits there: its models take 24k and 32k tokens.
+  for (let i = 0; i < 100; i += 1) rig.spreadState.noteServed("nvidia", null, "m");
+  assert.match((await rig.ask("gc-free-coding", { agent: "short", tokens: 5000 })).served, /^cloudflare\//);
+  const long = await rig.ask("gc-free-coding", { agent: "long", tokens: 40000 });
+  assert.equal(long.status, 200);
+  assert.match(long.served, /^nvidia\//, "a model with room for 40k tokens must be chosen");
+  assert.equal(rig.hits.length, 2);
 });
 
 test("46. Spread skips Cloudflare when headroom is insufficient, uses NVIDIA instead", async () => {
@@ -2114,7 +2085,7 @@ test("46. Spread skips Cloudflare when headroom is insufficient, uses NVIDIA ins
   const port = await startServer(server);
 
   try {
-    const content = "y".repeat(132000);
+    const content = "y".repeat(80000);
     const resp = await chatPost(port, "gc-free-patrol", {}, {
       model: "gc-free-patrol",
       messages: [{ role: "user", content }],
@@ -2559,7 +2530,7 @@ test("54. F3 race: reservation never exceeds Cloudflare neuron watermark", async
       GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
     },
   });
-  ledger.state.cloudflareNeuronsUsed = 6700; // two requests of 900 in and the default limit out (447) fit
+  ledger.state.cloudflareNeuronsUsed = 6700; // two requests of 534 in and the default limit out (839) fit
   const port = await startServer(server);
 
   try {
@@ -2567,7 +2538,7 @@ test("54. F3 race: reservation never exceeds Cloudflare neuron watermark", async
       Array.from({ length: 8 }, (_, i) =>
         chatPost(port, "gc-free-patrol", { "x-gc-agent": `race-${i}` }, {
           model: "gc-free-patrol",
-          messages: [{ role: "user", content: "z".repeat(132000) }],
+          messages: [{ role: "user", content: "z".repeat(80000) }],
         })
       )
     );
@@ -2648,7 +2619,7 @@ const PROVIDER_KEYS = {
   nvidia: "NVIDIA_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
 };
-const CF_DEEPSEEK = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+const CF_LLAMA = "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // 24k window; 20,000 in + 700 out: 677 neurons
 const NV_ULTRA = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
 const TRAINERS = /^(google|openrouter)\//;
 const tierOf = (composite) => {
@@ -2787,22 +2758,22 @@ const gate = () => {
   return { promise, open };
 };
 
-test("56. Cloudflare neurons are booked once: JSON, stream, cache hit, failure, and 9 large requests a day", async (t) => {
-  const usage = { prompt_tokens: 33000, completion_tokens: 700 };
+test("56. Cloudflare neurons are booked once: JSON, stream, cache hit, failure, and 14 large requests a day", async (t) => {
+  const usage = { prompt_tokens: 20000, completion_tokens: 700 };
   const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ usage }) });
   const used = () => rig.ledger.state.cloudflareNeuronsUsed;
 
-  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
-  assert.equal(used(), 976.3727); // 33 x 27.273 + 0.7 x 109.091
-  await rig.ask(CF_DEEPSEEK, { tokens: 33000, stream: true });
-  assert.ok(Math.abs(used() - 976.3727 - rig.audit().at(-1).neuronsDelta) < 0.01);
+  assert.equal((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 200);
+  assert.equal(used(), 676.7235); // 20 x 26.668 + 0.7 x 204.805
+  await rig.ask(CF_LLAMA, { tokens: 20000, stream: true });
+  assert.ok(Math.abs(used() - 676.7235 - rig.audit().at(-1).neuronsDelta) < 0.01);
 
   const before = used();
   rig.behave = () => ({ usage, headers: { "cf-aig-cache-status": "HIT" } });
-  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+  assert.equal((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 200);
   assert.equal(used(), before, "a gateway cache hit costs nothing");
   rig.behave = () => ({ status: 500 });
-  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 503);
+  assert.equal((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 503);
   assert.equal(used(), before, "a failed request costs nothing");
   assert.equal(rig.ledger.reservedNeurons, 0);
 
@@ -2810,28 +2781,28 @@ test("56. Cloudflare neurons are booked once: JSON, stream, cache hit, failure, 
   rig.ledger.state.cloudflareNeuronsUsed = 0;
   rig.behave = () => ({ usage });
   let served = 0;
-  while (served < 20 && (await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status === 200) served += 1;
-  assert.equal(served, 9);
-  assert.equal(used(), 8787.3543);
+  while (served < 20 && (await rig.ask(CF_LLAMA, { tokens: 20000 })).status === 200) served += 1;
+  assert.equal(served, 14);
+  assert.equal(used(), 9474.129);
 });
 
 test("57. Eight simultaneous Cloudflare requests cannot pass the 9,500 cap, and patrol work is served elsewhere", async (t) => {
-  for (const model of [CF_DEEPSEEK, "gc-free-patrol"]) {
+  for (const model of [CF_LLAMA, "gc-free-patrol"]) {
     const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
-    rig.ledger.state.cloudflareNeuronsUsed = 7500; // two 976-neuron requests fit, three do not
+    rig.ledger.state.cloudflareNeuronsUsed = 7900; // two 677-neuron requests fit, three do not
     const hold = gate();
     rig.behave = () => ({ hold: hold.promise });
     // NVIDIA looks busy, so the spread would like to send everything to Cloudflare.
     for (let i = 0; i < 100; i += 1) rig.spreadState.noteServed("nvidia", null, "m");
-    const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(model, { tokens: 33000, agent: `r${i}` })));
-    const expected = model === CF_DEEPSEEK ? 2 : 8;
+    const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(model, { tokens: 20000, agent: `r${i}` })));
+    const expected = model === CF_LLAMA ? 2 : 8;
     await until(() => rig.hits.length >= expected);
     hold.open();
     const results = await all;
-    const cfHits = rig.hits.filter((h) => h === CF_DEEPSEEK).length;
+    const cfHits = rig.hits.filter((h) => h === CF_LLAMA).length;
     assert.equal(results.filter((r) => r.status === 200).length, expected);
     assert.ok(cfHits >= 1 && cfHits <= 2, `${cfHits} Cloudflare requests, only 2 fit`);
-    const real = rig.audit().reduce((s, e) => s + (e.neuronsDelta || 0), 7500);
+    const real = rig.audit().reduce((s, e) => s + (e.neuronsDelta || 0), 7900);
     assert.ok(Math.abs(rig.ledger.state.cloudflareNeuronsUsed - real) < 0.01, "ledger equals the real use");
     assert.ok(real <= 9500, `${real} neurons used`);
     assert.equal(rig.ledger.reservedNeurons, 0);
@@ -2841,16 +2812,16 @@ test("57. Eight simultaneous Cloudflare requests cannot pass the 9,500 cap, and 
 
 test("58. A failed Cloudflare request gives its reservation and its slot back", async (t) => {
   const rig = await spreadRig(t, { keys: ["cloudflare"] });
-  rig.ledger.state.cloudflareNeuronsUsed = 8500; // one 976-neuron request fits, two do not
+  rig.ledger.state.cloudflareNeuronsUsed = 8500; // one 677-neuron request fits, two do not
   for (const failure of [{ status: 500 }, { status: 429 }, { status: 400 }, { status: 403 }, { cut: true }]) {
     rig.behave = () => failure;
-    assert.notEqual((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+    assert.notEqual((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 200);
     assert.equal(rig.ledger.reservedNeurons, 0, JSON.stringify(failure));
     assert.equal(rig.ledger.inflight.size, 0, JSON.stringify(failure));
     rig.clearCooldowns();
   }
   rig.behave = () => ({});
-  assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 200);
+  assert.equal((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 200);
 });
 
 test("59. A finished or failed request releases only its own reservation and slot", async (t) => {
@@ -2858,12 +2829,12 @@ test("59. A finished or failed request releases only its own reservation and slo
     const rig = await spreadRig(t, { keys: ["cloudflare"] });
     const holds = [gate(), gate()];
     rig.behave = () => ({ ...(rig.hits.length === 1 ? first : {}), hold: holds[rig.hits.length - 1]?.promise });
-    const a = rig.ask(CF_DEEPSEEK, { tokens: 33000 });
+    const a = rig.ask(CF_LLAMA, { tokens: 20000 });
     await until(() => rig.hits.length === 1);
-    const b = rig.ask(CF_DEEPSEEK, { tokens: 33000 });
+    const b = rig.ask(CF_LLAMA, { tokens: 20000 });
     await until(() => rig.hits.length === 2);
     const oneReservation = rig.ledger.reservedNeurons / 2;
-    assert.ok(oneReservation > 700);
+    assert.ok(oneReservation > 600);
     holds[0].open();
     await a;
     assert.ok(Math.abs(rig.ledger.reservedNeurons - oneReservation) < 0.01, "the second request is still reserved");
@@ -2871,7 +2842,7 @@ test("59. A finished or failed request releases only its own reservation and slo
     // With B still in flight, a third request must not fit under the cap.
     rig.clearCooldowns();
     rig.ledger.state.cloudflareNeuronsUsed = 8500;
-    assert.equal((await rig.ask(CF_DEEPSEEK, { tokens: 33000 })).status, 503);
+    assert.equal((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 503);
     assert.equal(rig.hits.length, 2);
     holds[1].open();
     assert.equal((await b).status, 200);
@@ -2884,7 +2855,7 @@ test("60. A refused reservation does not keep the in-flight slot", async (t) => 
   const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
   rig.ledger.reserveCloudflareNeurons = () => ({ allowed: false, used: 9500, watermark: 9500, reserved: 0 });
   for (let i = 0; i < 3; i += 1) {
-    const r = await rig.ask(CF_DEEPSEEK);
+    const r = await rig.ask(CF_LLAMA);
     assert.equal(r.status, 503);
     assert.match(r.error.failoverTrail.join(), /neuron-watermark-reserved/);
     assert.equal(rig.ledger.inflight.size, 0);
@@ -2895,9 +2866,9 @@ test("60. A refused reservation does not keep the in-flight slot", async (t) => 
 test("61. Reservations do not survive a restart and stay out of the saved ledger", async (t) => {
   const hold = gate();
   const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ hold: hold.promise }) });
-  const pending = rig.ask(CF_DEEPSEEK, { tokens: 33000 });
+  const pending = rig.ask(CF_LLAMA, { tokens: 20000 });
   await until(() => rig.hits.length === 1);
-  assert.ok(rig.ledger.reservedNeurons > 700);
+  assert.ok(rig.ledger.reservedNeurons > 600);
   rig.ledger.save();
   const restarted = new QuotaLedger(rig.ledgerFile);
   assert.equal(restarted.state.cloudflareNeuronsUsed, 0);
@@ -2932,7 +2903,7 @@ test("120. No model with a price above $0 is in a free ring, and a billed one is
   }
   assert.deepEqual([glm.inputCostPer1MUsd, glm.outputCostPer1MUsd], [0.15, 0.5]);
   for (const m of BILLED_MODELS) {
-    assert.ok(m.inputCostPer1MUsd > 0 || m.outputCostPer1MUsd > 0, m.id);
+    assert.ok(m.needs || m.inputCostPer1MUsd > 0 || m.outputCostPer1MUsd > 0, m.id);
     assert.match(m.source, /^https:/);
     for (const privacy of ["oss", "private"]) {
       assert.throws(() => resolveCandidates(`${m.providerId}/${m.id}`, { privacy, dailyPaidCapUsd: 5 }), { code: "PAID_MODEL_BLOCKED" });
@@ -2972,6 +2943,7 @@ test("121. add-model and the custom models file cannot bring a billed model back
     GC_FREEROUTER_ENV_FILE: path.join(tmpDir, ".env"),
     GC_MOCK_ZAI_BASE_URL: upstream,
     GC_MOCK_NVIDIA_BASE_URL: upstream,
+    GC_MOCK_CLOUDFLARE_BASE_URL: upstream,
   };
   const cli = (...args) => runScript(process.execPath, ["src/cli.mjs", ...args], env);
   for (const args of [["zai", "glm-5.3-flash"], ["zhipu", "GLM-5-3-Flash"], ["zai", "https://z.ai/glm-5.3-flash"]]) {
@@ -2991,11 +2963,16 @@ test("121. add-model and the custom models file cannot bring a billed model back
     assert.equal(r.code, 1, `${id}: ${r.out}`);
     assert.match(r.out, /not a model that .* lists as free.*glm-4\.7-flash, glm-4\.5-flash, glm-4\.6v-flash.*Nothing saved/);
   }
+  const paidAtCloudflare = ["@cf/zai-org/glm-5.3", "@cf/deepseek-ai/deepseek-v4.1-flash-1214", "@CF/zai-org/GLM-5-3", "@cf/moonshotai/kimi-k2.6"];
+  for (const [id, r] of await Promise.all(paidAtCloudflare.map(async (m) => [m, await cli("add-model", "cloudflare", m)]))) {
+    assert.equal(r.code, 1, `${id}: ${r.out}`);
+    assert.match(r.out, /needs a paid Cloudflare billing method .*Nothing saved/);
+  }
   assert.equal(fs.existsSync(customFile), false);
   assert.equal((await cli("add-model", "zai", "https://docs.z.ai/guides/llm/GLM-4-5-Flash")).code, 0);
   assert.equal(JSON.parse(fs.readFileSync(customFile, "utf8")).models[0].id, "glm-4.5-flash");
-  // Z.AI's prices say nothing about another provider's offer of the same model.
-  for (const id of Object.keys(PROVIDERS).filter((p) => p !== "zai")) {
+  // Z.AI's prices say nothing about another provider's offer of the same model. (Cloudflare has a rule of its own.)
+  for (const id of Object.keys(PROVIDERS).filter((p) => p !== "zai" && p !== "cloudflare")) {
     assert.equal(findBilledModel(id, "glm-5.3-flash"), null, id);
     assert.equal(addableModelId(id, " z-ai/glm-5.3-flash "), "z-ai/glm-5.3-flash", id);
   }
@@ -3004,9 +2981,12 @@ test("121. add-model and the custom models file cannot bring a billed model back
   // A file written before this rule, or by hand.
   const ids = ["glm-5.3-flash", "GLM-5.3-Flash", " glm-5.3-flash ", "z-ai/glm-5.3-flash", "glm-5.3", "glm-9-test", "models/GLM-4.5-Flash "];
   const models = [null, {}, ...ids.map((id) => ({ providerId: "zai", id, rings: ["coding", "dgk"] }))];
+  for (const id of paidAtCloudflare) models.push({ providerId: "cloudflare", id, rings: ["coding", "patrol", "dgk"] });
   fs.writeFileSync(customFile, JSON.stringify({ models }));
-  const listed = JSON.parse((await cli("models", "--json")).out).models.filter((m) => m.providerId === "zai");
-  assert.deepEqual(listed.map((m) => m.id).sort(), ["glm-4.5-flash", "glm-4.7-flash"]);
+  const listed = JSON.parse((await cli("models", "--json")).out).models;
+  const idsOf = (providerId) => listed.filter((m) => m.providerId === providerId).map((m) => m.id).sort();
+  assert.deepEqual(idsOf("zai"), ["glm-4.5-flash", "glm-4.7-flash"]);
+  assert.deepEqual(idsOf("cloudflare"), PROVIDERS.cloudflare.models.map((m) => m.id).sort());
   const script = `import { RING_PRIORITIES, resolveCandidates } from "./src/catalog.mjs";
     resolveCandidates("auto");
     console.log(Object.values(RING_PRIORITIES).flat().filter(([p]) => p === "zai").map(([, m]) => m).sort().join());`;
@@ -3018,19 +2998,17 @@ test("122. Cloudflare neuron rates are the published ones", () => {
   // Neurons per 1M tokens, in and out: https://developers.cloudflare.com/workers-ai/platform/pricing/ (2026-12-22)
   const published = {
     "@cf/meta/llama-3.1-8b-instruct-fast": [4119, 34868], // listed as llama-3.1-8b-instruct-fp8-fast
-    "@cf/deepseek-ai/deepseek-v4.1-flash-1214": [27273, 109091],
-    "@cf/zai-org/glm-5.3": [127273, 400000],
     "@cf/qwen/qwen2.5-coder-32b-instruct": [60000, 90909],
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast": [26668, 204805],
   };
   const ours = PROVIDERS.cloudflare.models.map((m) => [m.id, [m.neuronsPer1kIn, m.neuronsPer1kOut].map((n) => Math.round(n * 1e6) / 1e3)]);
   assert.deepEqual(Object.fromEntries(ours), published);
-  const glm = PROVIDERS.cloudflare.models.find((m) => m.id === "@cf/zai-org/glm-5.3");
-  assert.equal(estimateCloudflareNeurons(glm, 1_000_000, 1_000_000), 527273);
+  const llama = PROVIDERS.cloudflare.models.find((m) => `cloudflare/${m.id}` === CF_LLAMA);
+  assert.equal(estimateCloudflareNeurons(llama, 1_000_000, 1_000_000), 231473);
 });
 
 // A Cloudflare that answers as long as it is allowed to, and says what that took.
-const CF_GLM = "cloudflare/@cf/zai-org/glm-5.3";
+const CF_QWEN = "cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct";
 const longAnswers = (answerTokens, seen = []) => (_provider, _model, body) => {
   seen.push(body);
   const { model, stream, max_tokens, max_completion_tokens, n = 1, ...input } = body;
@@ -3042,19 +3020,19 @@ test("123. The 9,500 stop holds for long answers, tools, several choices and req
   const tools = [{ type: "function", function: { name: "f", description: "d".repeat(80000) } }];
   const cases = [
     // [model, neurons used before, request, length of the answer, served?]
-    [CF_GLM, 8600, { max_tokens: 16000 }, 16000, false],
-    [CF_GLM, 0, { max_tokens: 30000 }, 30000, false],
-    [CF_GLM, 8600, { max_tokens: undefined }, 8000, false],
-    [CF_GLM, 7000, { max_tokens: undefined }, 8000, true],
-    [CF_GLM, 8600, { max_tokens: undefined, max_completion_tokens: 16000 }, 16000, false],
-    [CF_GLM, 8600, { max_tokens: 100, max_completion_tokens: 16000 }, 16000, false],
-    [CF_GLM, 8600, { max_tokens: 1000, n: 4 }, 1000, false],
-    [CF_GLM, 9200, { tools }, 10, false],
-    [CF_GLM, 9200, { functions: tools }, 10, false],
-    [CF_GLM, 9200, { response_format: { type: "json_schema", json_schema: tools } }, 10, false],
-    [CF_GLM, 2900, { max_tokens: 16000 }, 16000, true],
-    [CF_DEEPSEEK, 9200, { max_tokens: 16000 }, 16000, false],
-    [CF_DEEPSEEK, 7500, { max_tokens: 16000 }, 16000, true],
+    [CF_LLAMA, 8600, { max_tokens: 16000 }, 16000, false],
+    [CF_LLAMA, 0, { max_tokens: 47000 }, 47000, false],
+    [CF_LLAMA, 8700, { max_tokens: undefined }, 8000, false],
+    [CF_LLAMA, 7000, { max_tokens: undefined }, 8000, true],
+    [CF_LLAMA, 8600, { max_tokens: undefined, max_completion_tokens: 16000 }, 16000, false],
+    [CF_LLAMA, 8600, { max_tokens: 100, max_completion_tokens: 16000 }, 16000, false],
+    [CF_LLAMA, 8700, { max_tokens: 1000, n: 4 }, 1000, false],
+    [CF_LLAMA, 9200, { tools }, 10, false],
+    [CF_LLAMA, 9200, { functions: tools }, 10, false],
+    [CF_LLAMA, 9200, { response_format: { type: "json_schema", json_schema: tools } }, 10, false],
+    [CF_LLAMA, 2900, { max_tokens: 16000 }, 16000, true],
+    [CF_QWEN, 9200, { max_tokens: 16000 }, 16000, false],
+    [CF_QWEN, 7500, { max_tokens: 16000 }, 16000, true],
   ];
   const rig = await spreadRig(t, { keys: ["cloudflare"] });
   for (const [model, before, body, answer, served] of cases) {
@@ -3068,13 +3046,13 @@ test("123. The 9,500 stop holds for long answers, tools, several choices and req
     assert.ok(used <= 9500 && (served ? used > before : used === before), `${name}: ${used} neurons`);
   }
 
-  // Eight at once, 8,000 tokens (3,200 neurons) each: two fit.
+  // Eight at once, 8,000 tokens (1,638 neurons) each: two fit.
   const hold = gate();
   const answer = longAnswers(8000);
   rig.behave = (...args) => ({ ...answer(...args), hold: hold.promise });
   rig.hits.length = 0;
-  rig.ledger.state.cloudflareNeuronsUsed = 2900;
-  const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(CF_GLM, { agent: `r${i}`, body: { max_tokens: 8000 } })));
+  rig.ledger.state.cloudflareNeuronsUsed = 5000;
+  const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(CF_LLAMA, { agent: `r${i}`, body: { max_tokens: 8000 } })));
   await until(() => rig.hits.length >= 2);
   hold.open();
   assert.equal((await all).filter((r) => r.status === 200).length, 2);
@@ -3088,14 +3066,14 @@ test("124. Cloudflare always gets the output limit that was reserved; other prov
   const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], behave: longAnswers(10, seen) });
   const limits = () => [seen.at(-1).max_tokens, seen.at(-1).max_completion_tokens];
   for (const none of [undefined, null, 0, -1, "many"]) {
-    assert.equal((await rig.ask(CF_DEEPSEEK, { body: { max_tokens: none } })).status, 200);
+    assert.equal((await rig.ask(CF_LLAMA, { body: { max_tokens: none } })).status, 200);
     assert.deepEqual(limits(), [CF_DEFAULT_MAX_TOKENS, undefined], String(none));
   }
-  await rig.ask(CF_DEEPSEEK, { body: { max_tokens: 9000 } });
+  await rig.ask(CF_LLAMA, { body: { max_tokens: 9000 } });
   assert.deepEqual(limits(), [9000, undefined]);
-  await rig.ask(CF_DEEPSEEK, { body: { max_tokens: -1, max_completion_tokens: "9000" } });
+  await rig.ask(CF_LLAMA, { body: { max_tokens: -1, max_completion_tokens: "9000" } });
   assert.deepEqual(limits(), [undefined, 9000]);
-  await rig.ask(CF_DEEPSEEK, { stream: true, body: { max_tokens: undefined } });
+  await rig.ask(CF_LLAMA, { stream: true, body: { max_tokens: undefined } });
   assert.deepEqual(limits(), [CF_DEFAULT_MAX_TOKENS, undefined]);
   await rig.ask("nvidia/z-ai/glm-5.3-flash", { body: { max_tokens: undefined } });
   assert.deepEqual(limits(), [undefined, undefined]);
@@ -3105,8 +3083,8 @@ test("124. Cloudflare always gets the output limit that was reserved; other prov
   // An answer without usage figures is booked at what was reserved.
   rig.behave = () => ({});
   rig.ledger.state.cloudflareNeuronsUsed = 0;
-  await rig.ask(CF_DEEPSEEK, { body: { max_tokens: 16000 } });
-  assert.ok(rig.ledger.state.cloudflareNeuronsUsed >= 16 * 109.091, `${rig.ledger.state.cloudflareNeuronsUsed} neurons`);
+  await rig.ask(CF_LLAMA, { body: { max_tokens: 16000 } });
+  assert.ok(rig.ledger.state.cloudflareNeuronsUsed >= 16 * 204.805, `${rig.ledger.state.cloudflareNeuronsUsed} neurons`);
 });
 
 test("125. A Cloudflare model without a known rate is counted at the highest published rate", async (t) => {
@@ -3138,7 +3116,7 @@ test("125. A Cloudflare model without a known rate is counted at the highest pub
     GC_FREEROUTER_ENV_FILE: path.join(tmpDir, ".env"),
     GC_MOCK_CLOUDFLARE_BASE_URL: await noModelList(t),
   };
-  const added = await runScript(process.execPath, ["src/cli.mjs", "add-model", "cloudflare", "@cf/moonshotai/kimi-k2.6"], env);
+  const added = await runScript(process.execPath, ["src/cli.mjs", "add-model", "cloudflare", "@cf/openai/gpt-oss-20b"], env);
   assert.equal(added.code, 0, added.out);
   assert.match(added.out, /Neuron rate not known: counted at the highest published rate \(127\.273 in \/ 606\.061 out/);
 });
@@ -3173,11 +3151,83 @@ test("127. A request that does not fit under the stop is skipped by the check be
   let reservations = 0;
   const reserve = rig.ledger.reserveCloudflareNeurons;
   rig.ledger.reserveCloudflareNeurons = (...args) => ((reservations += 1), reserve.apply(rig.ledger, args));
-  const r = await rig.ask(CF_DEEPSEEK);
+  const r = await rig.ask(CF_LLAMA);
   assert.equal(r.status, 503);
   assert.match(r.error.failoverTrail.join(), /:skipped\(neuron-watermark-9499\/9500\)/);
   assert.equal((await rig.ask("gc-free-patrol")).status, 200);
   assert.equal(reservations, 0);
+});
+
+test("128. Cloudflare models that need a paid billing method are in no ring, no default and no recommendation, and are refused with the reason", async (t) => {
+  const paid = ["@cf/zai-org/glm-5.3", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"];
+  const listed = BILLED_MODELS.filter((m) => m.providerId === "cloudflare").map((m) => m.id);
+  assert.equal(listed.length, 10, "the whole list on Cloudflare's price page (2026-12-22)");
+  for (const id of paid) assert.ok(listed.includes(id), id);
+
+  // By name: 403 with a plain reason and no request, however it is asked for and whatever the paid budget is.
+  const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false, env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  for (const id of paid) {
+    for (const name of [`cloudflare/${id}`, id, `cloudflare/${id.split("/").pop()}`, ` cloudflare/${id.toUpperCase()} `]) {
+      for (const headers of [{}, { "x-gc-privacy": "private" }]) {
+        const r = await rig.ask(name, { headers });
+        assert.deepEqual([r.status, r.error.code], [403, "PAID_MODEL_BLOCKED"], name);
+        assert.match(r.error.message, /needs a paid Cloudflare billing method \(Workers Paid or prepaid AI Gateway credits\)/, name);
+      }
+    }
+  }
+  assert.deepEqual(rig.hits, []);
+  assert.match(billedModelReason(findBilledModel("zai", "glm-5.3-flash")), /bills 'glm-5\.3-flash': \$0\.15 in/);
+  assert.throws(() => resolveCandidates("zai/glm-5.3-flash"), /\$0\.15 in \/ \$0\.5 out/);
+  assert.throws(() => resolveCandidates("glm-5.3"), /not in the gc-free-router \$0-only allowlist/);
+
+  // Every ring still has Cloudflare, with a model that needs no paid billing method, and nobody lost a provider.
+  const providersOf = (virtual) => [...new Set(resolveCandidates(virtual).candidates.map((c) => c.provider.id))].sort();
+  for (const virtual of ["gc-free-private", "gc-free-private-patrol", "gc-free-dgk"]) {
+    assert.deepEqual(providersOf(virtual), ["cloudflare", "groq", "nvidia", "ovhcloud"], virtual);
+    assert.ok(resolveCandidates(virtual).candidates.every((c) => c.provider.privacyTier === "private-safe"), virtual);
+  }
+  for (const virtual of ["gc-free-coding", "gc-free-patrol", "gc-critical"]) assert.equal(providersOf(virtual).length, 11, virtual);
+  for (const virtual of ["gc-free-coding", "gc-free-patrol", "gc-free-private", "gc-free-private-patrol", "gc-free-dgk", "gc-critical"]) {
+    rig.hits.length = 0;
+    assert.equal((await rig.ask(virtual, { agent: virtual })).status, 200, virtual);
+    assert.ok([CF_LLAMA, CF_QWEN].includes(rig.hits.join()), `${virtual}: ${rig.hits}`);
+  }
+
+  // The same models at other providers stay.
+  for (const [ring, provider, id] of [
+    ["coding", "openrouter", "z-ai/glm-5.3:free"],
+    ["patrol", "openrouter", "z-ai/glm-5.3:free"],
+    ["coding", "ovhcloud", "DeepSeek-V4.1-Flash-1017"],
+    ["patrol", "ovhcloud", "DeepSeek-V4.1-Flash-1017"],
+    ["dgk", "ovhcloud", "DeepSeek-V4.1-Flash-1017"],
+  ]) {
+    assert.ok(RING_PRIORITIES[ring].some(([p, m]) => p === provider && m === id), `${ring}: ${id}`);
+    assert.equal(resolveCandidates(`${provider}/${id}`).candidates.length, 1);
+  }
+
+  // What the status shows as Cloudflare's models is what the rings really use there.
+  const shown = buildStatusPayload({}, rig.ledger).providers.find((p) => p.id === "cloudflare");
+  assert.deepEqual([`cloudflare/${shown.activeCodingModel}`, `cloudflare/${shown.activePatrolModel}`], [CF_QWEN, CF_LLAMA]);
+  for (const [ring, id] of [["coding", shown.activeCodingModel], ["patrol", shown.activePatrolModel]]) {
+    assert.ok(RING_PRIORITIES[ring].some(([p, m]) => p === "cloudflare" && m === id), `${ring}: ${id}`);
+  }
+
+  // Recommendations: every model shown as $0.00 is one that the router serves for $0, and "zero-train" is true.
+  const slots = [
+    ...ACTIVITY_PACKS.flatMap((p) => p.freeTierStack.map((s) => ({ ...s, where: p.id }))),
+    ...DEFAULT_DREAM_TEAM_PRESETS.flatMap((p) =>
+      Object.values(p).filter((s) => s?.tool === "free").map((s) => ({ ...s, where: p.id, zeroTrain: p.zeroTrainOnly }))
+    ),
+  ];
+  assert.ok(slots.length >= 25, `${slots.length} slots`);
+  for (const s of slots) {
+    const offers = Object.values(PROVIDERS).filter((p) => p.models.some((m) => m.id === s.modelId));
+    assert.ok(offers.length > 0, `${s.where} ${s.role}: ${s.modelId} is not in the free catalogue`);
+    if (s.zeroTrain) assert.ok(offers.every((p) => !p.trainsOnData), `${s.where} ${s.role}: ${s.modelId}`);
+  }
+  assert.ok(!/GLM 5\.3|DeepSeek/.test(ACTIVITY_PACKS.map((p) => p.whyTheseWorkTogether).join()));
+  assert.deepEqual(MODEL_ENCYCLOPEDIA.filter((m) => m.providerId === "cloudflare" && listed.includes(m.id)), []);
+  assert.deepEqual(Object.keys(FREE_MODEL_SCORES).filter((k) => listed.some((id) => k === `cloudflare/${id}`)), []);
 });
 
 test("62. Patrol floor is the ring's own: fast models share the load although the frontier entry is listed first", async (t) => {
@@ -3253,22 +3303,24 @@ test("66. Training providers are never spread to, and never see private work eve
 });
 
 test("67. Fallback order: chosen, ready, short of headroom, over the context limit, training; nobody is lost", async (t) => {
-  for (const [model, ring] of [["gc-free-coding", "coding"], ["gc-free-patrol", "patrol"]]) {
+  // At 20,000 tokens Cloudflare is short of headroom; at 33,000 its model (24k) and the 32k ones are too small.
+  for (const [model, ring, tokens] of [20000, 33000].flatMap((n) => [["gc-free-coding", "coding", n], ["gc-free-patrol", "patrol", n]])) {
     const rig = await spreadRig(t, {
       keys: ["cloudflare", "google", "nvidia", "openrouter"],
       behave: () => ({ status: 500 }),
     });
     rig.ledger.state.cloudflareNeuronsUsed = 8300; // the request fits once, not twice
-    assert.equal((await rig.ask(model, { tokens: 33000 })).status, 503);
+    assert.equal((await rig.ask(model, { tokens })).status, 503);
     const expected = [...new Set(RING_PRIORITIES[ring].map(([p, m]) => `${p}/${m}`))].filter((c) => {
       const [p, ...rest] = c.split("/");
       const m = PROVIDERS[p].models.find((x) => x.id === rest.join("/"));
       if (![...Object.keys(PROVIDER_KEYS), "ovhcloud"].includes(p) || p === "groq") return false;
-      return p !== "cloudflare" || estimateCloudflareNeurons(m, 33010, 700) <= 1200;
+      return p !== "cloudflare" || estimateCloudflareNeurons(m, tokens + 10, 700) <= 1200;
     });
-    const tooLong = (c) => /qwen2\.5-coder|fp8-fast/.test(c); // 32k and 24k windows
+    const tooLong = (c) => tokens === 33000 && /qwen2\.5-coder|fp8-fast/.test(c); // 32k and 24k windows
     const group = (c) => (TRAINERS.test(c) ? 3 : tooLong(c) ? 2 : c.startsWith("cloudflare/") ? 1 : 0);
     const [chosen, ...rest] = rig.hits;
+    assert.ok(expected.some((c) => group(c) === (tokens === 33000 ? 2 : 1)), "the size tests its group");
     assert.equal(group(chosen), 0);
     assert.deepEqual(
       rest,
@@ -3280,7 +3332,7 @@ test("67. Fallback order: chosen, ready, short of headroom, over the context lim
 test("68. Headroom: Cloudflare near its cap and Groq out of requests are not chosen", async (t) => {
   const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
   rig.ledger.state.cloudflareNeuronsUsed = 8300;
-  for (let i = 0; i < 12; i += 1) await rig.ask("gc-free-patrol", { agent: `h${i}`, tokens: 33000 });
+  for (let i = 0; i < 12; i += 1) await rig.ask("gc-free-patrol", { agent: `h${i}`, tokens: 20000 });
   assert.deepEqual(rig.hits.filter((h) => h.startsWith("cloudflare/")), []);
   assert.ok(rig.audit().every((e) => !e.selection.peers.some((p) => p.p === "cloudflare")));
 
@@ -3450,22 +3502,25 @@ test("78. A candidate whose cooldown ends during the failover is still tried, be
   assert.deepEqual(rig.hits, ["nvidia/z-ai/glm-5.3-flash", NV_ULTRA]);
 });
 
-test("79. Recommender: DeepSeek V4.1 Flash on Cloudflare has no scores and says so", () => {
+test("79. Recommender: a model that was not measured has no scores and says so", (t) => {
+  const scores = FREE_MODEL_SCORES[CF_LLAMA];
+  FREE_MODEL_SCORES[CF_LLAMA] = null;
+  t.after(() => (FREE_MODEL_SCORES[CF_LLAMA] = scores));
   const only = {
     providers: Object.values(PROVIDERS).map((p) => ({
       id: p.id,
       configured: p.id === "cloudflare",
-      models: p.models.map((m) => ({ id: m.id, cooldownSec: `${p.id}/${m.id}` === CF_DEEPSEEK ? 0 : 60 })),
+      models: p.models.map((m) => ({ id: m.id, cooldownSec: `${p.id}/${m.id}` === CF_LLAMA ? 0 : 60 })),
     })),
   };
   const rec = recommendModels({ role: "witness", tolerance: "lenient", statusPayload: only });
-  assert.equal(rec.recommendedChoice.id, CF_DEEPSEEK);
+  assert.equal(rec.recommendedChoice.id, CF_LLAMA);
   assert.equal(rec.recommendedChoice.scores, null);
   assert.equal(rec.recommendedChoice.suitabilityScore, null);
   assert.match(rec.recommendedChoice.rationale, /not measured/);
   assert.match(rec.rationale, /not measured/);
   const ranked = recommendModels({ role: "witness" }).rankings.freeTop5;
-  assert.ok(!ranked.some((c) => c.id === CF_DEEPSEEK), "an unmeasured model never outranks a measured one");
+  assert.ok(!ranked.some((c) => c.id === CF_LLAMA), "an unmeasured model never outranks a measured one");
 });
 
 // ---- Broken answers: the router process must survive each of these ----
@@ -3487,7 +3542,7 @@ async function assertStillServing(rig, model) {
 
 for (const [n, cutAt, agent] of [[80, "headers", "cut-early"], [81, "middle", "cut-midway"]]) {
   test(`${n}. A streamed answer cut ${cutAt === "headers" ? "right after the headers" : "midway"} closes that client only and counts as a provider failure`, async (t) => {
-    for (const model of [CF_DEEPSEEK, "gc-free-private"]) {
+    for (const model of [CF_LLAMA, "gc-free-private"]) {
       const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false, behave: () => ({ cutAt }) });
       await askBroken(rig, model, { agent });
       assert.ok(!rig.received.includes("[DONE]"));
@@ -3611,12 +3666,14 @@ test("87. A rejection as too long moves on to the next model without cooldown or
 });
 
 test("88. Models over their limit come after those that fit, and expected output counts towards the size", async (t) => {
-  const rig = await spreadRig(t, { keys: ["cloudflare", "google"], ovh: false, behave: () => ({ status: 500 }) });
-  // 32,500 in + 700 out: too much for the 32k and 24k models, although the 32k one is first in the ring.
+  const rig = await spreadRig(t, { keys: ["cloudflare", "google", "nvidia"], ovh: false, behave: () => ({ status: 500 }) });
+  for (const m of PROVIDERS.nvidia.models) {
+    if (m.id !== "meta/llama-3.3-70b-instruct") rig.ledger.markCooldown("nvidia", m.id, 600, "test");
+  }
+  // 32,500 in + 700 out: too much for Cloudflare's 32k and 24k models, although both are first in the ring.
   await rig.ask("gc-free-coding", { tokens: 32500 });
   assert.deepEqual(rig.hits.map((h) => h.split("/").at(-1)), [
-    "deepseek-v4.1-flash-1214",
-    "glm-5.3",
+    "llama-3.3-70b-instruct",
     "qwen2.5-coder-32b-instruct",
     "llama-3.3-70b-instruct-fp8-fast",
     "gemini-3.5-flash",
@@ -3628,13 +3685,13 @@ test("89. Without a model at the floor: ready no-train, then short of headroom, 
   const rig = await spreadRig(t, { keys: ["cloudflare", "google", "groq"], ovh: false, behave: () => ({ status: 500 }) });
   for (const m of ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]) rig.ledger.markCooldown("groq", m, 600, "test");
   for (const m of PROVIDERS.cloudflare.models) {
-    if (!m.id.includes("deepseek")) rig.ledger.markCooldown("cloudflare", m.id, 600, "test");
+    if (!CF_LLAMA.endsWith(m.id)) rig.ledger.markCooldown("cloudflare", m.id, 600, "test");
   }
-  rig.ledger.state.cloudflareNeuronsUsed = 9100; // 10k tokens cost 349: once fits, twice does not
+  rig.ledger.state.cloudflareNeuronsUsed = 9000; // 10k tokens cost 410: once fits, twice does not
   await rig.ask("gc-free-coding", { tokens: 10000 });
   assert.deepEqual(rig.hits, [
     "groq/openai/gpt-oss-20b",
-    CF_DEEPSEEK,
+    CF_LLAMA,
     "google/gemini-3.5-flash",
     "google/gemini-3.1-flash-lite",
   ]);
@@ -3663,7 +3720,7 @@ test("91. Strict raises the patrol floor only while a model above fast is ready,
   }
   const headers = { "x-gc-tolerance": "strict" };
   // Cloudflare's frontier model is eligible but short of headroom, then not eligible at all.
-  for (const used of [9100, 9499]) {
+  for (const used of [9000, 9499]) {
     rig.ledger.state.cloudflareNeuronsUsed = used;
     rig.hits.length = 0;
     for (let i = 0; i < 6; i += 1) await rig.ask("gc-free-patrol", { agent: `${used}-${i}`, tokens: 10000, headers });

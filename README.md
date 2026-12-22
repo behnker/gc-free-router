@@ -48,7 +48,7 @@ gc freerouter add-key nvidia
 
 | # | Provider | Env Var | Privacy Tier | Capability Rings | Key Guardrail |
 |---|---|---|---|---|---|
-| 1 | **Cloudflare Workers AI** | `CLOUDFLARE_API_TOKEN` | `private-safe` | `patrol`, `coding` | 9,500 / 10,000 daily Neuron cap |
+| 1 | **Cloudflare Workers AI** | `CLOUDFLARE_API_TOKEN` | `private-safe` | `patrol`, `coding` | 9,500 / 10,000 daily Neuron cap; models that need a paid Cloudflare billing method (`glm-5.3`, `deepseek-v4.1-flash-1214` and others) are refused |
 | 2 | **Groq** | `GROQ_API_KEY` | `private-safe` | `coding`, `patrol` | `x-ratelimit-remaining-*` & `Retry-After` |
 | 3 | **Google AI Studio** | `GEMINI_API_KEY` | `oss-only` | `coding`, `patrol` | Skipped automatically on `gc-free-private` |
 | 4 | **NVIDIA NIM** | `NVIDIA_API_KEY` | `private-safe` | `coding`, `patrol` | ~40 RPM developer pacing |

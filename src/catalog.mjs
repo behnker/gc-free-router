@@ -40,10 +40,10 @@ export const PROVIDERS = {
     // them per 1M tokens. A rate that is too low makes the daily stop come too late (gfr-8mq).
     models: [
       {
-        // Retired upstream as of the 2026-12-16 Cloudflare sync (not present in the live list).
+        // Retired upstream as of the 2026-12-16 Cloudflare sync (not present in the live list), so in no ring.
         id: "@cf/meta/llama-3.1-8b-instruct-fast",
         label: "Llama 3.1 8B Instruct Fast (Ultra-Low Neurons)",
-        rings: ["patrol"],
+        rings: [],
         tierClass: "fast",
         criticalEligible: false,
         contextWindow: 128000,
@@ -51,30 +51,6 @@ export const PROVIDERS = {
         outputCostUsd: 0,
         neuronsPer1kIn: 4.119, // listed as llama-3.1-8b-instruct-fp8-fast
         neuronsPer1kOut: 34.868,
-      },
-      {
-        id: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
-        label: "DeepSeek V4.1 Flash 1214 (Cloudflare Workers AI Zero-Train)",
-        rings: ["coding", "patrol", "dgk"],
-        tierClass: "frontier",
-        criticalEligible: true,
-        contextWindow: 128000,
-        inputCostUsd: 0,
-        outputCostUsd: 0,
-        neuronsPer1kIn: 27.273,
-        neuronsPer1kOut: 109.091,
-      },
-      {
-        id: "@cf/zai-org/glm-5.3",
-        label: "Z.AI GLM 5.3 (Cloudflare Workers AI Zero-Train)",
-        rings: ["coding", "dgk"],
-        tierClass: "frontier",
-        criticalEligible: true,
-        contextWindow: 128000,
-        inputCostUsd: 0,
-        outputCostUsd: 0,
-        neuronsPer1kIn: 127.273,
-        neuronsPer1kOut: 400.0,
       },
       {
         id: "@cf/qwen/qwen2.5-coder-32b-instruct",
@@ -91,7 +67,7 @@ export const PROVIDERS = {
       {
         id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         label: "Llama 3.3 70B Instruct FP8 Fast",
-        rings: ["coding"],
+        rings: ["coding", "patrol", "dgk"],
         tierClass: "frontier",
         criticalEligible: true,
         contextWindow: 24000,
@@ -661,8 +637,9 @@ export const PROVIDERS = {
   },
 };
 
-// Models a provider of the free rings bills for, with the published price. They are never called: they are not
-// in PROVIDERS, and add-model and the custom models file, which count every model as $0, do not take them (gfr-8mq).
+// Models a provider of the free rings bills for, with the published price, or gives only to accounts with a paid
+// billing method. They are never called: they are not in PROVIDERS, and add-model and the custom models file, which
+// count every model as $0, do not take them (gfr-8mq).
 // For Z.AI the rule is stricter, see FREE_ONLY_MODELS.
 // Another provider's free offer of the same model is not affected.
 export const BILLED_MODELS = [
@@ -674,6 +651,25 @@ export const BILLED_MODELS = [
     source: "https://docs.z.ai/guides/overview/pricing",
     checkedOn: "2026-12-22",
   },
+  // "Some models require a paid billing method": the whole list on Cloudflare's page.
+  ...[
+    "@cf/moonshotai/kimi-k2.6",
+    "@cf/moonshotai/kimi-k2.7-code",
+    "@cf/zai-org/glm-5.2",
+    "@cf/zai-org/glm-5.3",
+    "@cf/zai-org/glm-5.3-flash",
+    "@cf/deepseek-ai/deepseek-v4-flash-0731",
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+    "@cf/deepseek-ai/deepseek-v4-pro-0813",
+    "@cf/thinkingmachines/inkling-2-small",
+  ].map((id) => ({
+    providerId: "cloudflare",
+    id,
+    needs: "a paid Cloudflare billing method (Workers Paid or prepaid AI Gateway credits)",
+    source: "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+    checkedOn: "2026-12-22",
+  })),
 ];
 
 // Providers that bill most of their models: only these ids, the ones the price page lists as Free, may be added.
@@ -691,6 +687,14 @@ const bareModelId = (id) => String(id || "").trim().replace(/\/+$/, "").split("/
 // The BILLED_MODELS entry for this model, or null.
 export function findBilledModel(providerId, modelId) {
   return BILLED_MODELS.find((m) => m.providerId === providerId && bareModelId(m.id) === bareModelId(modelId)) || null;
+}
+
+// Why a BILLED_MODELS entry is refused, in one sentence.
+export function billedModelReason(m) {
+  const why = m.needs
+    ? `'${m.id}' needs ${m.needs}`
+    : `${PROVIDERS[m.providerId].name} bills '${m.id}': $${m.inputCostPer1MUsd} in / $${m.outputCostPer1MUsd} out per 1M tokens`;
+  return `${why} (${m.source}, ${m.checkedOn}).`;
 }
 
 // The id under which a model may be added as $0, or null when it may not. For a provider in FREE_ONLY_MODELS
@@ -770,8 +774,6 @@ export const RING_PRIORITIES = {
     ["nvidia", "moonshotai/kimi-k3.1-pro"],
     ["nvidia", "qwen/qwen2.5-coder-32b-instruct"],
     ["cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"],
-    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"],
-    ["cloudflare", "@cf/zai-org/glm-5.3"],
     ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
     ["nvidia", "meta/llama-3.3-70b-instruct"],
     ["zai", "glm-4.7-flash"],
@@ -789,7 +791,7 @@ export const RING_PRIORITIES = {
     ["ovhcloud", "Meta-Llama-3_3-70B-Instruct"],
   ],
   patrol: [
-    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"],
+    ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
     ["groq", "openai/gpt-oss-20b"],
     ["nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"],
     ["nvidia", "thinkingmachines/inkling-2-mini"],
@@ -813,8 +815,6 @@ export const RING_PRIORITIES = {
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
   ],
   dgk: [
-    ["cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"],
-    ["cloudflare", "@cf/zai-org/glm-5.3"],
     ["nvidia", "z-ai/glm-5.3-flash"],
     ["nvidia", "thinkingmachines/inkling-2-mini"],
     ["groq", "openai/gpt-oss-120b"],
@@ -824,6 +824,7 @@ export const RING_PRIORITIES = {
     ["groq", "qwen/qwen3.8-27b"],
     ["groq", "openai/gpt-oss-20b"],
     ["nvidia", "moonshotai/kimi-k3.1-pro"],
+    ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
     ["ovhcloud", "DeepSeek-V4.1-Flash-1017"],
     ["openrouter", "z-ai/glm-5.3:free"],
   ],
@@ -1083,6 +1084,14 @@ export function resolveCandidates(requestedModel, options = {}) {
         };
       }
     }
+  }
+
+  // A billed model gets the reason. Cloudflare's own ids (@cf/...) are also recognised without the provider in front.
+  const billed = modelKey.startsWith("@cf/")
+    ? findBilledModel("cloudflare", modelKey)
+    : slashIdx > 0 && findBilledModel(modelKey.slice(0, slashIdx), modelKey.slice(slashIdx + 1));
+  if (billed) {
+    throw new PolicyError(`${billedModelReason(billed)} It is blocked to guarantee $0 spend.`);
   }
 
   throw new PolicyError(
