@@ -443,8 +443,8 @@
   function stopLines(p) {
     if (!p.stopped.length) return "";
     return '<ul class="fr-waits fr-stops">' + p.stopped.map((s) =>
-      "<li>" + icon("error", true) + '<span><span class="fr-model">' + esc(shortModel(s.model)) + "</span> is stopped: it is free, but " + esc(costText(s)) + (s.count === 1 ? " on " : ", the last on ") + esc(clock(s.lastAt)) +
-      (s.answeredBy ? " (answered by " + esc(s.answeredBy) + ")" : "") + ". Check the bill at " + esc(p.name) + '. To use it again: <code class="gc-code">gc freerouter clear-refusals ' + esc(s.compositeId) + "</code></span></li>").join("") + "</ul>";
+      "<li>" + icon("error", true) + '<span><span class="fr-model">' + esc(shortModel(s.model)) + "</span> is stopped: it is free, but " + esc(costText(s)) + (s.count === 1 ? " (" : " (last: ") + esc(clock(s.lastAt)) +
+      (s.answeredBy ? ", answered by " + esc(s.answeredBy) : "") + "). Check the bill at " + esc(p.name) + '. To use it again: <code class="gc-code">gc freerouter clear-refusals ' + esc(s.compositeId) + "</code></span></li>").join("") + "</ul>";
   }
   function modelState(m) {
     if (m.stopped) return " (stopped: it cost money)";

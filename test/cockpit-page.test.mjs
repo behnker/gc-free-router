@@ -332,7 +332,9 @@ test("page: Providers and the top bar say what a stopped model cost, when, and h
   const words = (html) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
   const one = await open("#providers", () => payload({ charges: [charge(GLM)] }));
   const tile = tileOf(one.html(), "openrouter");
-  assert.match(words(tile), /glm-5\.3:free is stopped: it is free, but an answer cost \$0\.02 on \S.* \(answered by openai\/gpt-5\)\. Check the bill at OpenRouter\. To use it again: gc freerouter clear-refusals openrouter\/z-ai\/glm-5\.3:free /);
+  assert.match(words(tile), /glm-5\.3:free is stopped: it is free, but an answer cost \$0\.02 \([^()]*\d\d:\d\d[^()]*, answered by openai\/gpt-5\)\. Check the bill at OpenRouter\. To use it again: gc freerouter clear-refusals openrouter\/z-ai\/glm-5\.3:free /);
+  const twice = await open("#providers", () => payload({ charges: [charge(GLM, { count: 2, answeredBy: null })] }));
+  assert.match(words(tileOf(twice.html(), "openrouter")), /2 answers cost \$0\.02 \(last: [^()]*\d\d:\d\d[^()]*\)\. Check/);
   assert.match(words(tile), /usable models?, 1 stopped(,| z| <|$| )/);
   assert.match(words(tile), /glm-5\.3:free \(stopped: it cost money\)/);
   assert.match(words(one.bar()), /glm-5\.3:free is stopped: it is free, but an answer cost \$0\.02\. Check the bill at OpenRouter\. Open Providers/);
