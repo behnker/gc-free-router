@@ -175,8 +175,8 @@ test("cockpit: the log is parsed again only after it changed", (t) => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new AuditStore(path.join(dir, "audit.jsonl"));
   let reads = 0;
-  const readAll = store.readAll.bind(store);
-  store.readAll = (n) => { reads += 1; return readAll(n); };
+  const scan = store.scan.bind(store);
+  store.scan = (o) => { reads += 1; return scan(o); };
   const reader = new AuditWindowReader(store);
   assert.equal(reader.read(NOW).records.length, 0);
   store.append(record());

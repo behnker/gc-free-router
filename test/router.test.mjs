@@ -6788,6 +6788,146 @@ test("167. M4: the 403 of a model that is stopped by its own error answer names 
   }
 });
 
+// gfr-g3i: audit counts read across rotation and say when they are partial.
+function writeAuditLines(file, times, project = "gfr") {
+  const lines = times.map((atMs, i) =>
+    JSON.stringify({
+      id: `aud_${atMs}_${i}`,
+      at: new Date(atMs).toISOString(),
+      atMs,
+      project,
+      job: "ad-hoc",
+      providerId: "groq",
+      modelId: "m1",
+      compositeModel: "groq/m1",
+      status: "ok",
+    })
+  );
+  fs.writeFileSync(file, lines.length ? `${lines.join("\n")}\n` : "");
+}
+
+function spread(count, fromMs, toMs) {
+  // `count` times from fromMs to toMs, oldest first.
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push(Math.round(fromMs + ((toMs - fromMs) * i) / Math.max(1, count - 1)));
+  }
+  return out;
+}
+
+test("97. A 24 h audit count reads past 5000 lines and into the rotated file, and says it is complete", async () => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-aud-rot-"));
+  const file = path.join(tmpDir, "audit.jsonl");
+  const now = Date.now();
+  const H = 3600 * 1000;
+  // Rotated file: 30 h ago to 2 h ago (300 records, 28 h span); current: 6000 in the last hour.
+  const rotated = spread(300, now - 30 * H, now - 2 * H);
+  writeAuditLines(`${file}.1`, rotated);
+  writeAuditLines(file, spread(6000, now - H, now - 1000));
+  const inWindowRotated = rotated.filter((t) => t >= now - 24 * H).length;
+  const store = new AuditStore(file);
+
+  const day = store.query({ sinceMs: now - 24 * H, limit: 1000 });
+  assert.equal(day.totalMatched, 6000 + inWindowRotated);
+  assert.equal(day.byProject[0].requests, 6000 + inWindowRotated);
+  assert.equal(day.coverage.complete, true);
+  assert.equal(day.coverage.reason, null);
+  assert.equal(day.coverage.note, null);
+  assert.equal(day.coverage.filesRead, 2);
+  assert.equal(day.entries.length, 1000);
+
+  // No window: the old 5000-line cap still applies, and now says so.
+  const latest = store.query({ limit: 10 });
+  assert.equal(latest.totalMatched, 5000);
+  assert.equal(latest.coverage.complete, false);
+  assert.equal(latest.coverage.reason, "scan_limit");
+  assert.match(latest.coverage.note, /only the latest 5000/);
+});
+
+test("98. Just after rotation a 24 h count includes the rotated file, and is partial when older records were rotated away", async () => {
+  const { AuditStore, parseAuditWindow } = await import("../src/audit.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-aud-part-"));
+  const file = path.join(tmpDir, "audit.jsonl");
+  const now = Date.now();
+  const H = 3600 * 1000;
+  const store = new AuditStore(file);
+
+  // Fresh install, no rotation yet: the whole history is inside the window and complete.
+  writeAuditLines(file, spread(4, now - 3 * H, now - H));
+  let r = store.query({ sinceMs: now - 24 * H });
+  assert.equal(r.totalMatched, 4);
+  assert.equal(r.coverage.complete, true);
+  assert.equal(r.coverage.filesRead, 1);
+
+  // Just rotated: 3 records in the new file, 10 in the rotated one, all inside 24 h.
+  writeAuditLines(`${file}.1`, spread(10, now - 20 * H, now - 2 * H));
+  writeAuditLines(file, spread(3, now - H, now - 1000));
+  r = store.query({ sinceMs: now - 24 * H });
+  assert.equal(r.totalMatched, 13);
+  assert.equal(r.coverage.complete, false);
+  assert.equal(r.coverage.reason, "rotated");
+  assert.match(r.coverage.note, /rotated out of the audit log/);
+  assert.equal(r.coverage.oldestScannedAt, new Date(now - 20 * H).toISOString());
+  // With no window the rotated file is read too (13 lines, under the cap).
+  assert.equal(store.readAll().length, 13);
+  assert.equal(store.query({}).coverage.complete, true);
+
+  // A shorter window that the files reach past is complete.
+  r = store.query({ sinceMs: now - 6 * H });
+  assert.equal(r.coverage.complete, true);
+  assert.equal(r.totalMatched, 3 + spread(10, now - 20 * H, now - 2 * H).filter((t) => t >= now - 6 * H).length);
+
+  // Window parsing.
+  assert.equal(parseAuditWindow({}), null);
+  assert.equal(parseAuditWindow({ hours: "24" }, now), now - 24 * H);
+  assert.equal(parseAuditWindow({ since: "2026-12-21T09:00:00Z" }), Date.parse("2026-12-21T09:00:00Z"));
+  assert.equal(parseAuditWindow({ since: String(now - H) }), now - H);
+  for (const bad of [{ hours: "abc" }, { hours: "0" }, { hours: "-1" }, { since: "yesterday" }, { since: "x", hours: "1" }]) {
+    assert.throws(() => parseAuditWindow(bad), (err) => err.statusCode === 400 && err.code === "invalid_audit_window");
+  }
+});
+
+test("98b. /v1/audit takes hours= and since=, returns coverage, and refuses a bad window with 400", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-aud-http-"));
+  const auditFilePath = path.join(tmpDir, "audit.jsonl");
+  const now = Date.now();
+  const H = 3600 * 1000;
+  writeAuditLines(`${auditFilePath}.1`, spread(5, now - 30 * H, now - 26 * H));
+  writeAuditLines(auditFilePath, spread(7, now - 5 * H, now - 1000));
+  const { server } = createRouterServer({
+    envFilePath: path.join(tmpDir, ".env"),
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    auditFilePath,
+    envOverrides: BLANK_PROVIDER_KEYS,
+  });
+  const port = await startServer(server);
+  try {
+    const day = await (await fetch(`http://127.0.0.1:${port}/v1/audit?project=gfr&hours=24`)).json();
+    assert.equal(day.totalMatched, 7);
+    assert.equal(day.coverage.complete, true);
+    assert.ok(Math.abs(day.coverage.sinceMs - (now - 24 * H)) < 60 * 1000);
+
+    const since = new Date(now - 48 * H).toISOString();
+    const two = await (await fetch(`http://127.0.0.1:${port}/v1/audit?since=${encodeURIComponent(since)}`)).json();
+    assert.equal(two.totalMatched, 12);
+    assert.equal(two.coverage.complete, false);
+    assert.equal(two.coverage.reason, "rotated");
+
+    const all = await (await fetch(`http://127.0.0.1:${port}/v1/audit`)).json();
+    assert.equal(all.totalMatched, 12);
+    assert.equal(all.coverage.since, null);
+    assert.equal(all.coverage.complete, true);
+
+    const bad = await fetch(`http://127.0.0.1:${port}/v1/audit?hours=soon`);
+    assert.equal(bad.status, 400);
+    const badJson = await bad.json();
+    assert.equal(badJson.error.code, "invalid_audit_window");
+  } finally {
+    await stopServer(server);
+  }
+});
+
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
   assert.deepEqual(outsideCalls, []);
   assert.deepEqual(liveRouterCalls(), []);

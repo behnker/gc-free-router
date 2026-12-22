@@ -175,7 +175,7 @@ export function recordMs(rec) {
 }
 
 // The last 7 days of audit records and how far back they reach. AuditStore.scan() (gfr-g3i) also reads the rotated
-// file but returns nothing older than it was asked for, so it cannot say when the log starts (startKnown: false).
+// file but returns nothing older than it was asked for, and says when it has read the whole log (startKnown).
 // Without it only the current file is read, and the coverage says so.
 export function readAuditWindow(auditStore, nowMs = Date.now()) {
   const sinceMs = nowMs - WINDOWS.at(-1).ms;
@@ -186,7 +186,7 @@ export function readAuditWindow(auditStore, nowMs = Date.now()) {
     const r = auditStore.scan({ sinceMs });
     records = r.records;
     wholeLog = Boolean(r.coverage && r.coverage.complete);
-    startKnown = false;
+    startKnown = Boolean(r.coverage && r.coverage.wholeLog);
   } else {
     records = auditStore.readAll(Number.MAX_SAFE_INTEGER);
     wholeLog = !(auditStore.auditFilePath && fs.existsSync(`${auditStore.auditFilePath}.1`));

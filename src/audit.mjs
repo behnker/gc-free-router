@@ -9,6 +9,57 @@ export const DEFAULT_AUDIT_FILE =
   path.join(DEFAULT_CONFIG_DIR, "freerouter-audit.jsonl");
 
 const MAX_AUDIT_BYTES = 8 * 1024 * 1024; // Auto-rotate at 8 MB
+const DEFAULT_SCAN_LINES = 5000; // lines read when no time window is asked for
+const MAX_WINDOW_HOURS = 24 * 31;
+
+// A record's time in ms: `atMs`, or `at` for records that lack it.
+function recordTimeMs(rec) {
+  if (rec && Number.isFinite(rec.atMs)) return rec.atMs;
+  const t = Date.parse(rec && rec.at);
+  return Number.isFinite(t) ? t : NaN;
+}
+
+function coverageNote(reason, { maxLines, oldest }) {
+  const from = Number.isFinite(oldest) ? new Date(oldest).toISOString() : null;
+  if (reason === "scan_limit") {
+    return `Partial: only the latest ${maxLines} audit records were read${from ? ` (back to ${from})` : ""}. Pass since= or hours= to count a whole time window.`;
+  }
+  if (reason === "rotated") {
+    return `Partial: older records of this window were rotated out of the audit log; the oldest kept is from ${from || "an unknown time"}.`;
+  }
+  return null;
+}
+
+// Parse the time window of an audit query: `hours` (a number > 0, at most
+// 31 days) or `since` (an ISO time or epoch ms). Returns the window start in
+// ms, null when neither is given, or throws a 400 error when one is invalid.
+export function parseAuditWindow({ since, hours } = {}, nowMs = Date.now()) {
+  const bad = (message) => {
+    const err = new Error(message);
+    err.statusCode = 400;
+    err.code = "invalid_audit_window";
+    return err;
+  };
+  const hasHours = hours !== undefined && hours !== null && String(hours).trim() !== "";
+  const hasSince = since !== undefined && since !== null && String(since).trim() !== "";
+  if (hasHours && hasSince) throw bad("Pass either since= or hours=, not both.");
+  if (hasHours) {
+    const h = Number(String(hours).trim());
+    if (!Number.isFinite(h) || h <= 0 || h > MAX_WINDOW_HOURS) {
+      throw bad(`hours= must be a number above 0 and at most ${MAX_WINDOW_HOURS}.`);
+    }
+    return nowMs - h * 3600 * 1000;
+  }
+  if (hasSince) {
+    const raw = String(since).trim();
+    const ms = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
+    if (!Number.isFinite(ms)) {
+      throw bad("since= must be an ISO time (2026-12-21T09:00:00Z) or epoch milliseconds.");
+    }
+    return ms;
+  }
+  return null;
+}
 
 function sanitizeTag(val, fallback) {
   if (!val) return fallback;
@@ -243,28 +294,118 @@ export class AuditStore {
     return entry;
   }
 
-  readAll(maxLines = 5000) {
-    let text;
-    try {
-      text = fs.readFileSync(this.auditFilePath, "utf8");
-    } catch {
-      return [];
-    }
-    const lines = text.trim().split(/\r?\n/).filter(Boolean);
-    const slice = lines.slice(-maxLines);
-    const parsed = [];
-    for (const line of slice) {
+  // The files to read, newest first: the current file, then the one
+  // rotation left behind. Rotation keeps a single older file, so records
+  // older than `<file>.1` are gone for good.
+  _files() {
+    return [this.auditFilePath, `${this.auditFilePath}.1`];
+  }
+
+  // Read records newest first, across rotation.
+  //
+  // With `sinceMs`, read back until the first record older than `sinceMs`
+  // (records are appended in time order), however many lines that takes, and
+  // keep only the records at or after it. Without it, keep the last `maxLines`
+  // lines. Returns the records (oldest first) and what the scan covered.
+  scan({ sinceMs = null, maxLines = DEFAULT_SCAN_LINES } = {}) {
+    const windowed = Number.isFinite(sinceMs);
+    const kept = [];
+    let filesRead = 0;
+    let linesRead = 0;
+    let skippedLines = 0;
+    let reachedBefore = false; // saw a record older than the window
+    let truncated = false; // stopped at maxLines with older lines left
+    let rotatedFileExists = false;
+
+    const files = this._files();
+    outer: for (let f = 0; f < files.length; f += 1) {
+      let text;
       try {
-        parsed.push(JSON.parse(line));
+        text = fs.readFileSync(files[f], "utf8");
       } catch {
-        // skip corrupted line
+        continue; // no such file
+      }
+      if (f > 0) rotatedFileExists = true;
+      filesRead += 1;
+      const lines = text.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        if (!windowed && linesRead >= maxLines) {
+          truncated = true;
+          break outer;
+        }
+        linesRead += 1;
+        let rec;
+        try {
+          rec = JSON.parse(line);
+        } catch {
+          skippedLines += 1; // corrupted line
+          continue;
+        }
+        if (windowed) {
+          const t = recordTimeMs(rec);
+          if (Number.isFinite(t) && t < sinceMs) {
+            reachedBefore = true;
+            break outer;
+          }
+          if (!Number.isFinite(t)) {
+            skippedLines += 1; // cannot be placed in the window
+            continue;
+          }
+        }
+        kept.push(rec);
       }
     }
-    return parsed;
+
+    kept.reverse();
+    const oldest = kept.length ? recordTimeMs(kept[0]) : null;
+
+    // Is every record of the request counted?
+    //  - window: yes once the scan reached a record older than the window,
+    //    or read the whole history without any rotated file (the log
+    //    started inside the window). If a rotated file exists and even its
+    //    oldest record is inside the window, older ones may have been
+    //    rotated away.
+    //  - no window: yes unless the line cap stopped the scan.
+    let complete;
+    let reason = null;
+    if (windowed) {
+      complete = reachedBefore || !rotatedFileExists;
+      if (!complete) reason = "rotated";
+    } else {
+      complete = !truncated;
+      if (!complete) reason = "scan_limit";
+    }
+
+    return {
+      records: kept,
+      coverage: {
+        since: windowed ? new Date(sinceMs).toISOString() : null,
+        sinceMs: windowed ? sinceMs : null,
+        complete,
+        wholeLog: !reachedBefore && !truncated && !rotatedFileExists, // the oldest record is where the log starts
+        reason,
+        note: coverageNote(reason, { maxLines, oldest }),
+        filesRead,
+        linesRead,
+        skippedLines,
+        oldestScannedAt: Number.isFinite(oldest) ? new Date(oldest).toISOString() : null,
+      },
+    };
+  }
+
+  // Back-compatible: the last `maxLines` records, oldest first, across rotation.
+  readAll(maxLines = DEFAULT_SCAN_LINES) {
+    return this.scan({ maxLines }).records;
   }
 
   query(filters = {}) {
-    const all = this.readAll(filters.scanLimit || 5000);
+    const sinceMs = Number.isFinite(filters.sinceMs) ? filters.sinceMs : null;
+    const { records: all, coverage } = this.scan({
+      sinceMs,
+      maxLines: filters.scanLimit || DEFAULT_SCAN_LINES,
+    });
     const fProject = (filters.project || "").trim().toLowerCase();
     const fJob = (filters.job || "").trim().toLowerCase();
     const fProvider = (filters.provider || "").trim().toLowerCase();
@@ -420,6 +561,7 @@ export class AuditStore {
 
     return {
       totalMatched: matched.length,
+      coverage,
       byProject,
       byJob,
       byModel,
