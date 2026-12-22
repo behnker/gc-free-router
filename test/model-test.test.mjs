@@ -901,11 +901,77 @@ test("probes: a router that goes away in the middle keeps the answers so far", a
   const { status, requests, capability } = resultOf(dir, "probes");
   assert.deepEqual([status, requests], ["not finished", 5]);
   assert.equal(Object.values(capability).filter((c) => c.supported === true).length, 4);
+  assert.match(sentRecord(dir, 4).outcome, /^not finished: the connection broke off: .*, and the router does not answer/, "the record says how the request ended");
   await withRouter((res, body) => answerRight(res, body), async (seen) => {
     await go(dir, ["probes"]);
     assert.equal(seen.length, 1, "only the open probe is sent again");
     assert.equal(resultOf(dir, "probes").status, "ok");
   });
+});
+
+test("probes: a router that goes away again keeps the answers of the earlier session", async () => {
+  const dir = tmp("probes-gone-again");
+  // only the second probe stays open
+  await withRouter((res, body, n) => (n === 2 ? res.writeHead(500).end("fault") : answerRight(res, body)), () => go(dir, ["probes"]));
+  const first = resultOf(dir, "probes").capability;
+  const answered = Object.keys(first).filter((k) => first[k].supported === true);
+  assert.equal(answered.length, 4);
+  await withRouter((res) => goAway(res), () => assert.rejects(go(dir, ["probes"]), RouterNotReachable));
+  const second = resultOf(dir, "probes").capability;
+  assert.deepEqual(answered.map((k) => second[k]), answered.map((k) => first[k]));
+  await withRouter((res, body) => answerRight(res, body), async (seen) => {
+    await go(dir, ["probes"]);
+    assert.equal(seen.length, 1, "only the open probe is sent again");
+  });
+});
+
+// The limits pass when the test says so, not by the clock.
+const CONNECT_LIMIT_MS = 10 * 1000;
+
+test("an answer may take longer than the limit for the connection", { timeout: 30000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dir = tmp("slow");
+  await withRouter((res, body) => {
+    // the question is here, so there is a connection
+    t.mock.timers.tick(CONNECT_LIMIT_MS + 1);
+    answerRight(res, body);
+  }, () => go(dir, ["press"]));
+  const { status, score, requests } = resultOf(dir, "press");
+  assert.deepEqual([status, score, requests], ["ok", 100, 1]);
+});
+
+test("a router that neither takes nor refuses a new connection after a break counts as gone", { timeout: 30000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dir = tmp("hangs");
+  await withRouter((res) => {
+    t.mock.method(net.Socket.prototype, "connect", function hang() {
+      this.connecting = true;
+      setImmediate(() => t.mock.timers.tick(CONNECT_LIMIT_MS + 1));
+      return this;
+    });
+    res.destroy();
+  }, async (seen) => {
+    // one stage only: the next one would find no router by itself
+    await assert.rejects(go(dir, ["press"]), RouterNotReachable);
+    assert.equal(seen.length, 1);
+  });
+  const { requests, reason } = resultOf(dir, "press");
+  assert.equal(requests, 1, "the broken request stays counted");
+  assert.match(reason, /^the connection broke off: .*, and the router does not answer/);
+});
+
+test("a reply counts as an answer only with something in it", async () => {
+  for (const [name, handler, counts] of [
+    ["busy", (res) => busy(res), [8, 0]],
+    ["empty-busy", (res) => res.writeHead(503).end(), [0, 8]],
+    ["error", (res) => res.writeHead(500).end("fault"), [1, 0]],
+    ["blank", (res) => res.writeHead(200, served()).end("\n"), [0, 1]],
+  ]) {
+    await withRouter(handler, async () => {
+      const { runner } = await go(tmp(name), ["press"]);
+      assert.deepEqual([runner.answered, runner.unanswered], counts, name);
+    });
+  }
 });
 
 test("run ids and output folders", () => {
@@ -1261,7 +1327,7 @@ test("command: without a router it says so and fails", async () => {
 
 test("command: a port that is none is refused before anything is written", async () => {
   const out = tmp("cli");
-  const answers = await Promise.all(["abc", "0", "-1", "4010.5", "65536", " "].map(async (port) => ({ port, ...(await cli(["run", "--models", M, "--stages", "press", "--out", out], port)) })));
+  const answers = await Promise.all(["abc", "0", "-1", "4010.5", "65536", " ", "4e3", "0x1F", "12.0", "+31", " 31"].map(async (port) => ({ port, ...(await cli(["run", "--models", M, "--stages", "press", "--out", out], port)) })));
   for (const { port, code, err } of answers) {
     assert.equal(code, 2, `"${port}": ${err}`);
     assert.match(err, /GC_FREEROUTER_PORT must be a port number/, port);
@@ -1271,10 +1337,15 @@ test("command: a port that is none is refused before anything is written", async
 
 test("command: a router that takes connections but answers nothing, or goes away, is a failure; one lost answer is not", async () => {
   const drop = (res) => res.destroy();
+  const empty = (status) => (res) => res.writeHead(status).end();
   for (const [name, handler, code, message, requests] of [
     ["never", drop, 1, /none of the 4 requests got an answer/, [2, 2]],
     ["gone", (res, body, n) => (n === 1 ? answerRight(res, body) : goAway(res)), 1, /the connection broke off: .*, and the router does not answer/, [2, 0]],
     ["once", (res, body, n) => (n === 1 ? drop(res) : answerRight(res, body)), 0, /^$/, [2, 2]],
+    ["empty-200", empty(200), 1, /none of the 4 requests got an answer/, [2, 2]],
+    ["empty-500", empty(500), 1, /none of the 4 requests got an answer/, [2, 2]],
+    ["empty-once", (res, body, n) => (n === 1 ? empty(200)(res) : answerRight(res, body)), 0, /^$/, [2, 2]],
+    ["only-errors", (res) => res.writeHead(500).end("fault"), 0, /^$/, [2, 2]],
   ]) {
     await withRouter(handler, async (seen, port) => {
       const out = tmp("cli");

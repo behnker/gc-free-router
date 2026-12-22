@@ -73,7 +73,7 @@ async function cmdRun(argv) {
   if (!/^\d+$/.test(capText) || Number(capText) < 1) throw new UsageError("--max-requests-per-model must be a whole number above 0");
   const maxRequests = Number(capText);
   const { baseUrl, port } = resolveRouter();
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UsageError(`GC_FREEROUTER_PORT must be a port number from 1 to 65535, not "${process.env.GC_FREEROUTER_PORT}"`);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UsageError(`GC_FREEROUTER_PORT must be a port number from 1 to 65535 in digits only, not "${process.env.GC_FREEROUTER_PORT}"`);
   const labels = new Map(models.map((m) => [m, freeModel(m).label]));
   const runId = flags.resume || newRunId();
   const dir = runFolder(flags, runId);

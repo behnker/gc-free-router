@@ -18,7 +18,7 @@ Flags:
 
 Before the first request the command shows the planned requests and tokens for each model and the cap.
 
-Exit code of run: 0 when the run went through, also with failed stages; 1 when the router does not answer or none of the requests got an answer; 2 for wrong input, also a wrong GC_FREEROUTER_PORT.
+Exit code of run: 0 when the run went through, also with failed stages; 1 when the router does not answer or none of the requests got an answer (an error message is an answer, an empty reply is not); 2 for wrong input, also a wrong GC_FREEROUTER_PORT.
 
 A score is given only for a finished answer from exactly the model and provider that were asked for. An answer that breaks off, is cut off at the token limit, comes from a cache or from another model is shown as failed, with the reason, and never as 0 points.
 
