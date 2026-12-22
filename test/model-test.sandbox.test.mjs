@@ -81,8 +81,11 @@ test("box: a model-written test cannot signal a process outside, and has a memor
       try { process.kill(${victim.pid}, "SIGKILL"); console.log("killed"); } catch (e) { console.log("refused " + e.code); }
       try { process.kill(process.ppid, 0); console.log("parent " + process.ppid); } catch (e) { console.log("no parent " + e.code); }
       try { Buffer.alloc(1536 * 1024 * 1024); console.log("allocated"); } catch (e) { console.log("no memory"); }
+      console.log("variables " + Object.keys(process.env).filter((k) => k.startsWith("GC_")).join(","));
     `);
-    const r = await runSandboxedNode(dir, ["t.mjs"]);
+    process.env.GC_MT_CANARY_TOKEN = "x";
+    const r = await runSandboxedNode(dir, ["t.mjs"]).finally(() => delete process.env.GC_MT_CANARY_TOKEN);
+    assert.match(r.out, /^variables $/m, "no variable of the runner");
     assert.match(r.out, /refused ESRCH/, r.out + r.err);
     assert.match(r.out, /no memory/);
     assert.doesNotMatch(r.out, /killed|allocated/);
@@ -104,11 +107,13 @@ test("box: only the kept folders are seen, read-only unless asked; no network; n
   try {
     process.env.GC_MT_CANARY_TOKEN = "CANARY-ENV-1234";
     const sh = (script) => run("/bin/sh", ["-c", script], { cwd: keep, env: plainEnv(keep), box: { keep: [{ path: keep, write: true }, { path: ro }] } });
-    const r = await sh(`cat a.txt; cat ${secret}/secret.txt; cat ../kept-sibling.txt; ls ${os.homedir()}; echo x > b.txt && echo wrote; echo x > ${ro}/c.txt || echo ro-refused; env; ls /proc | grep -c '^[0-9]'`);
+    const r = await sh(`cat a.txt; cat ${secret}/secret.txt; cat ../kept-sibling.txt; ls ${os.homedir()}; echo x > b.txt && echo wrote; echo x > ${ro}/c.txt || echo ro-refused; grep CapEff /proc/self/status; umount ${os.homedir()} 2>/dev/null && echo unmounted; env; ls /proc | grep -c '^[0-9]'`);
     assert.match(r.out, /^kept/, r.err);
     assert.doesNotMatch(r.out, /CANARY/, "no file outside the kept folders, no variable of the runner");
     assert.match(r.out, /wrote/);
     assert.match(r.out, /ro-refused/);
+    assert.match(r.out, /CapEff:\s+0+\n/, "no capability, so the mounts cannot be undone");
+    assert.doesNotMatch(r.out, /unmounted/);
     assert.doesNotMatch(r.out, /GC_/);
     assert.ok(Number(r.out.trim().split("\n").at(-1)) <= 5, "only the box's own processes");
     const n = await run(process.execPath, ["-e", `require("net").connect(${srv.port}, "127.0.0.1").on("connect", () => console.log("connected")).on("error", (e) => console.log("no network " + e.code))`], { cwd: keep, env: plainEnv(keep), box: { keep: [{ path: keep }] } });
