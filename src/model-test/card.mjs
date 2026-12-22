@@ -126,8 +126,9 @@ function capabilityRows(cap) {
 function figures(m) {
   const cap = m.capability || {};
   const items = [
-    ["Requests used", `${m.requests}${m.max_requests ? ` of ${m.max_requests}` : ""}`],
-    ["Tries again after 503 or 429", String(m.retries)],
+    ["Requests", String(Math.max(0, (m.requests || 0) - (m.retries || 0)))],
+    ["Retries after a 503, a 429 or a cached answer", String(m.retries || 0)],
+    ["Sent, counted against the cap", `${m.requests || 0}${m.max_requests ? ` of ${m.max_requests}` : ""}`],
   ];
   if (Number.isFinite(cap.speed?.seconds)) items.push(["Short answer took", `${cap.speed.seconds} s`]);
   if (Number.isFinite(cap.long_output?.tokensPerSecond)) items.push(["Long output speed", `${cap.long_output.tokensPerSecond} tokens/s`]);

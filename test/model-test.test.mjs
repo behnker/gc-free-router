@@ -493,6 +493,66 @@ test("ten minutes of 503 is 'model unavailable', without a score", async () => {
   });
 });
 
+// The router's answer when the provider said HTTP 404 for the model behind it.
+const gone = (res) => {
+  res.writeHead(503, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { code: "FREE_POOL_EXHAUSTED", message: "busy", failoverTrail: [`${M}:http-404`] } }));
+};
+
+test("a model that stays unavailable is waited for once; the stages after it are not sent, and are asked again on resume", async () => {
+  const dir = tmp("stop-early");
+  await withRouter((res) => busy(res), async (seen) => {
+    await go(dir, ["probes", "analyse", "decide", "press"]);
+    assert.equal(seen.length, 8, "one wait of ten minutes, then nothing more");
+  });
+  assert.equal(resultOf(dir, "probes").status, "model unavailable");
+  for (const stage of ["analyse", "decide", "press"]) {
+    const r = resultOf(dir, stage);
+    assert.deepEqual([r.status, r.not_sent, r.requests, r.score], ["model unavailable", true, 0, undefined], stage);
+    assert.match(r.reason, /^not sent: the model stayed unavailable in the probes stage of this session \(.*HTTP 503/, stage);
+  }
+  const m = buildResultsJson(dir).models[0];
+  assert.deepEqual([m.requests, m.retries, m.first_requests], [8, 7, 1], "retries are counted apart from requests");
+  await withRouter((res, body) => answerRight(res, body), async (seen) => {
+    await go(dir, ["probes", "analyse", "decide", "press"]);
+    assert.ok(seen.length > 0);
+  });
+  for (const stage of ["analyse", "decide", "press"]) assert.equal(resultOf(dir, stage).score, 100, stage);
+});
+
+test("a lasting 429 is a rate limit, not a model that is gone: the next stage is still asked", async () => {
+  const dir = tmp("lasting-429");
+  await withRouter((res) => busy(res, 429), async (seen) => {
+    await go(dir, ["analyse", "decide"]);
+    assert.equal(seen.length, 16, "eight tries for each stage");
+  });
+  assert.equal(resultOf(dir, "decide").not_sent, undefined);
+});
+
+test("HTTP 404 from the provider is 'model not found at the provider', not 'unavailable', and stops the stages after it", async () => {
+  const dir = tmp("not-found");
+  await withRouter((res, body, n) => (n === 1 ? busy(res) : gone(res)), async (seen) => {
+    await go(dir, ["analyse", "decide"]);
+    assert.equal(seen.length, 8);
+  });
+  const r = resultOf(dir, "analyse");
+  assert.equal(r.status, "model not found at the provider");
+  assert.match(r.reason, /the provider answered HTTP 404 for google\/gemini-3\.5-flash, and the router said HTTP 503 for \d+ minutes \(FREE_POOL_EXHAUSTED .*http-404\)/);
+  assert.deepEqual([resultOf(dir, "decide").status, resultOf(dir, "decide").not_sent], ["model not found at the provider", true]);
+  assert.match(resultOf(dir, "decide").reason, /^not sent: the model stayed not found in the analyse stage/);
+  const md = writeSummary(dir, buildResultsJson(dir));
+  assert.match(md, /failed: model not found at the provider/);
+  assert.doesNotMatch(md, /model unavailable/);
+  // a 404 without the router's 503 around it says the same
+  const direct = tmp("not-found-direct");
+  await withRouter((res) => { res.writeHead(404, served()); res.end('{"error":{"message":"Function not found for account"}}'); }, async (seen) => {
+    await go(direct, ["analyse", "decide"]);
+    assert.equal(seen.length, 1);
+  });
+  assert.equal(resultOf(direct, "analyse").status, "model not found at the provider");
+  assert.equal(resultOf(direct, "decide").not_sent, true);
+});
+
 test("refused tries and pauses do not count as speed", async () => {
   await withRouter((res, body, n) => (n === 1 ? setTimeout(() => busy(res), 600) : answerRight(res, body)), async () => {
     const dir = tmp("speed");
@@ -707,7 +767,7 @@ test("probes: when even a plain question is refused, nothing is said about what 
       const dir = tmp("refused");
       await go(dir, ["probes"]);
       const r = resultOf(dir, "probes");
-      assert.deepEqual([r.status, seen.length], ["model unavailable", 1], String(code));
+      assert.deepEqual([r.status, seen.length], [code === 404 ? "model not found at the provider" : "model unavailable", 1], String(code));
       assert.ok(Object.values(r.capability).every((c) => c.supported === null));
     });
   }
@@ -1014,10 +1074,13 @@ test("summary: one row for each model, failures as failures, no total", async ()
   });
   const md = writeSummary(dir, buildResultsJson(dir));
   const row = (m) => md.split("\n").find((l) => l.startsWith(`| ${m} |`));
-  assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable( \| not run){4} \| not reported \| \d+ of 30 \|$/);
+  assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable( \| not run){4} \| not reported \| 1 \| 7 \| 8 of 30 \|$/);
   assert.match(row(M), /\| not run \| not run \| 100\/100 \| not run \| failed: cut off \|/);
   assert.doesNotMatch(md, /\b0\/100/);
-  assert.match(md, /deepseek-v4\.1-flash-1214: retries among its requests: \d+/);
+  assert.match(md, /\| Speed \| Requests \| Retries \| Sent, of the cap \|/);
+  assert.match(md, /Both count against the cap\./);
+  // the model that stayed busy was asked once, waited, and its later stages were not sent
+  assert.match(md, /deepseek-v4\.1-flash-1214, Press release: failed, not sent: the model stayed unavailable in the probes stage/);
   assert.match(md, /no result: model unavailable/);
   assert.match(md, /The router asks Google models for low reasoning and turns thinking off for Nemotron; DeepSeek runs as it is\./);
   // a result that says "ok" but was cut off is not shown as a score either

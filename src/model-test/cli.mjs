@@ -97,7 +97,7 @@ async function cmdRun(argv) {
     console.log(JSON.stringify({ runId, outDir: dir, results: results.map((m) => ({ model: m.model, label: m.label, requests: m.requests, stages: m.stageResults })) }, null, 2));
   } else {
     for (const m of results) {
-      console.log(`\n== ${m.model} (${m.requests} of ${maxRequests} requests used)`);
+      console.log(`\n== ${m.model} (${m.first_requests} requests and ${m.retries} retries: ${m.requests} of ${maxRequests} under the cap)`);
       for (const [stage, r] of Object.entries(m.stageResults)) {
         console.log(`  ${stage}: ${r.status === "ok" ? (stage === "probes" ? "done" : `${r.score}/100`) : `failed, ${r.reason}`}`);
       }

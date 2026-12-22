@@ -24,7 +24,8 @@ import { STAGE_LIMITS, loadFixture } from "../src/model-test/stages.mjs";
 import { CHAINED_STAGES, PART2_STAGES, STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
 import { buildTestPrompt, checkTestStage, runOneTest, scoreTestStage } from "../src/model-test/testing.mjs";
 import { findCargo, findChrome, findFfmpeg, missingTools } from "../src/model-test/tools.mjs";
-import { buildVideoPrompt, checkVideo, renderVideo, scoreVideo, textContrast, usableScenes, videoSourceText } from "../src/model-test/video.mjs";
+import { stageResultPath } from "../src/model-test/runner.mjs";
+import { buildVideoPrompt, checkVideo, fontProblems, gcdsFontsMissing, layoutProblems, renderVideo, scoreVideo, slimVideoChecks, textContrast, usableScenes, videoSourceText } from "../src/model-test/video.mjs";
 import { buildResultsJson, writeSummary } from "../src/model-test/report.mjs";
 import { GUIDE, PRESS, Q1 } from "./model-test.samples.mjs";
 
@@ -39,12 +40,12 @@ const pointsOf = (r, item) => itemOf(r, item).points;
 
 // ---------- fixtures ----------
 
-test("fixtures of part 2: points add up to 100, revision 1, the facts of the press release", () => {
+test("fixtures of part 2: points add up to 100, revision 1 (video 2), the facts of the press release", () => {
   const press = fx("press").facts;
   for (const name of ["design", "build", "test", "video"]) {
     const f = fx(name);
     assert.equal(Object.values(f.scoring.points).reduce((a, b) => a + b, 0), 100, name);
-    assert.equal(f.revision, 1, name);
+    assert.equal(f.revision, name === "video" ? 2 : 1, name);
     assert.ok(Array.isArray(f.scoring.notes) && f.scoring.notes.length, name);
   }
   // F1 to F9 as in press-v1; F10 (placeholders of a press release) is not needed here
@@ -325,7 +326,10 @@ const videoAnswer = (change = {}) => VIDEO_FILES.map((f) => block(f, change[f] ?
 const goodRender = (over = {}) => async (dir, scenes, fixture) => ({
   loadError: null, frames: Math.round(scenes.reduce((a, s) => a + s.duration, 0) * fixture.frame.fps), distinct: 200, mp4: path.join(dir, "v.mp4"),
   seconds: scenes.reduce((a, s) => a + s.duration, 0), encodeError: null, consoleErrors: [], exceptions: [], outside: [], failed: [],
-  mids: scenes.map((s) => ({ scene: s.id, time: s.start + s.duration / 2, sceneVisible: true, items: s.texts.map((text) => ({ text, px: 40, contrast: { share: 1, worst: 12 } })) })),
+  mids: scenes.map((s) => ({
+    scene: s.id, time: s.start + s.duration / 2, sceneVisible: true, painted: [], faces: [{ family: "Saira", status: "loaded" }], frame: { width: 1280, height: 720 },
+    items: s.texts.map((text, i) => ({ text, px: 40, contrast: { share: 1, worst: 12 }, font: "Saira", idx: i + 1, chain: [i + 1, 0], above: [], lines: [{ x: 100, y: 100 + i * 80, width: 600, height: 50 }] })),
+  })),
   ...over,
 });
 const video = async (answer, render = goodRender()) => {
@@ -355,7 +359,7 @@ test("video: a video that does not render, is too short, or shows small, faint o
   assert.equal(pointsOf((await video(videoAnswer({ "storyboard.json": JSON.stringify(short) }))).r, "duration_in_range"), 0);
 
   const small = await video(videoAnswer(), async (...a) => { const r = await goodRender()(...a); r.mids[0].items[0].px = 20; return r; });
-  assert.equal(pointsOf(small.r, "text_size"), 12);
+  assert.equal(pointsOf(small.r, "text_size"), 8);
   const faint = await video(videoAnswer(), async (...a) => { const r = await goodRender()(...a); r.mids[1].items[0].contrast = { share: 0.5, worst: 1.2 }; return r; });
   assert.equal(pointsOf(faint.r, "text_contrast"), 12);
   const hidden = await video(videoAnswer(), async (...a) => { const r = await goodRender()(...a); r.mids[2].sceneVisible = false; return r; });
@@ -378,6 +382,85 @@ test("video: without a storyboard or a page nothing is rendered and nothing more
   assert.deepEqual(usableScenes({ scenes: [{ id: "a", duration_seconds: 3 }, { id: "", duration_seconds: 3 }] }), []);
   const broken = await video(videoAnswer(), async () => { throw new BrowserFailure("Chrome closed the connection"); });
   assert.match(broken.checks.render.browserFailure, /closed/);
+});
+
+// One sampled frame, as the page probe reports it: a text is { text, idx, chain, lines, above },
+// a box that paints is { idx, chain, kind, edge, desc, rect }.
+const line = (x, y, width, height = 30) => ({ x, y, width, height });
+const textAt = (idx, text, lines, extra = {}) => ({ text, idx, chain: [idx, 1], lines, above: [], font: "Saira", px: 40, ...extra });
+const boxAt = (idx, desc, rect, extra = {}) => ({ idx, chain: [idx, 1], kind: "background", edge: false, desc, rect, ...extra });
+
+test("video layout: texts on each other, bars and edged cards across a text, a box over it; not a background or a soft glow", () => {
+  const frame = { width: 1280, height: 720 };
+  const body = textAt(10, "Concise writing, code review, design", [line(90, 283, 384, 30)]);
+  const ok = (items, painted) => assert.deepEqual(layoutProblems({ items, painted, frame }), []);
+  // lines set close: their boxes share a few pixels above and below the letters
+  ok([textAt(2, "Built for broken-down tasks", [line(90, 170, 480, 48)]), textAt(3, "Structured reasoning", [line(90, 210, 400, 36)])], []);
+  // a card around its own title, and a panel behind the whole line
+  ok([textAt(5, "Reason", [line(110, 322, 70, 25)], { chain: [5, 4, 1] })], [boxAt(4, "div.card", { x: 90, y: 300, width: 250, height: 150 }, { edge: true })]);
+  ok([body], [boxAt(20, "div.panel", { x: 60, y: 260, width: 600, height: 100 })]);
+  // a large soft shape behind part of a text, and a background as large as the frame
+  ok([body], [boxAt(21, "div.glow", { x: 340, y: 60, width: 600, height: 600 })]);
+  ok([body], [boxAt(22, "div.grid", { x: 0, y: 0, width: 1280, height: 720 }, { edge: true })]);
+
+  const problems = (items, painted) => layoutProblems({ items, painted, frame });
+  assert.deepEqual(problems([textAt(2, "Role", [line(400, 210, 80, 30)]), textAt(3, "Objective", [line(410, 212, 120, 30)])], []), ['text "Role" runs into text "Objective"']);
+  // the inkling promo at 4 to 10 s: the body line runs over the top of the cards, a gold tick strikes the card title
+  const cards = problems([body, textAt(5, "Reason", [line(110, 322, 70, 25)], { chain: [5, 4, 1], above: [6] })], [
+    boxAt(4, "div.card.k1", { x: 90, y: 300, width: 250, height: 150 }, { edge: true }),
+    boxAt(6, "div.tick", { x: 108, y: 330, width: 200, height: 6 }, { chain: [6, 4, 1] }),
+  ]);
+  assert.deepEqual(cards, ['div.card.k1 (background with an edge line) crosses text "Concise writing, code review, design"', 'div.tick (background) is drawn over text "Reason"']);
+  // a thin bar behind a text, and another card the text runs into
+  assert.match(problems([body], [boxAt(7, "div.underline", { x: 90, y: 298, width: 620, height: 6 })])[0], /div\.underline \(background, a bar\) crosses text/);
+  const doc = problems([textAt(2, "Example of my work: GC Free Router 2.3.1", [line(90, 172, 746, 44)]), textAt(9, "GC Free Router 2.3.1", [line(806, 216, 220, 30)], { chain: [9, 8, 1] })], [boxAt(8, "div.doc", { x: 770, y: 180, width: 380, height: 420 })]);
+  assert.deepEqual(doc, ['div.doc (background with text of its own) crosses text "Example of my work: GC Free Router 2.3.1"']);
+  // a filled box that holds the line but is drawn over it hides it
+  assert.deepEqual(problems([body], [boxAt(11, "div.cover", { x: 60, y: 260, width: 600, height: 100 })]), [], "behind it, the same box is its background");
+  assert.deepEqual(problems([{ ...body, above: [11] }], [boxAt(11, "div.cover", { x: 60, y: 260, width: 600, height: 100 })]), ['div.cover (background) is drawn over text "Concise writing, code review, design"']);
+});
+
+test("video fonts: every text names a font first that loaded", () => {
+  const faces = [{ family: "Saira", status: "loaded" }, { family: "Space Grotesk", status: "loaded" }, { family: "IBM Plex Mono", status: "unloaded" }];
+  assert.deepEqual(fontProblems({ faces, items: [{ text: "a", font: "Saira" }, { text: "b", font: "space grotesk" }] }), []);
+  assert.deepEqual(fontProblems({ faces, items: [{ text: "Promo", font: "Georgia" }, { text: "x", font: "Georgia" }, { text: "y", font: "sans-serif" }, { text: "z", font: "IBM Plex Mono" }] }), [
+    '"Promo" asks for Georgia, which did not load, so another font was drawn',
+    '"y" names no font, only the generic sans-serif',
+    '"z" asks for IBM Plex Mono, which did not load, so another font was drawn',
+  ]);
+});
+
+test("video: a frame with texts on each other or fonts that did not load is scored down and named with its time", async () => {
+  const broken = await video(videoAnswer(), async (...a) => {
+    const r = await goodRender()(...a);
+    r.mids[1].items[1].lines = [{ ...r.mids[1].items[0].lines[0], y: r.mids[1].items[0].lines[0].y + 5 }];
+    r.mids[3].faces = [];
+    return r;
+  });
+  assert.equal(pointsOf(broken.r, "text_layout"), 8);
+  assert.deepEqual(itemOf(broken.r, "text_layout").failing, ['catalogue: at 7.50 s: text "37 models" runs into text "11 providers"']);
+  assert.equal(pointsOf(broken.r, "fonts_loaded"), 4);
+  assert.match(itemOf(broken.r, "fonts_loaded").failing[0], /^private: at 17\.50 s: "Private projects stay private" asks for Saira, which did not load/);
+  assert.equal(broken.r.score, 100 - 2 - 1);
+  // the result file keeps what a reader needs, not the page geometry
+  const slim = slimVideoChecks(broken.checks);
+  assert.equal(slim.render.mids[0].painted, undefined);
+  assert.equal(slim.render.mids[0].painted_boxes, 0);
+  assert.deepEqual(slim.render.mids[0].fonts_loaded, ["Saira"]);
+  assert.equal(slim.render.mids[0].items[0].lines, undefined);
+  assert.equal(slim.render.mids[0].items[0].text, "GC Free Router 2.3.1");
+  assert.ok(broken.checks.render.mids[0].items[0].lines, "the checks themselves are not changed");
+});
+
+test("video: the Gas City fonts are put next to the page, and the prompt asks for them", async () => {
+  const workDir = tmp("video-fonts");
+  await checkVideo(videoAnswer(), fx("video"), { workDir, render: goodRender() });
+  assert.ok(fs.existsSync(path.join(workDir, "page", "gcds", "fonts.css")));
+  assert.ok(fs.readdirSync(path.join(workDir, "page", "gcds", "fonts")).some((f) => f.startsWith("saira-latin-400")));
+  const p = buildVideoPrompt(fx("video"));
+  for (const s of ['href="gcds/fonts.css"', "Space Grotesk", "Saira", "IBM Plex Mono", "crosses a text"]) assert.ok(p.includes(s), s);
+  assert.equal(gcdsFontsMissing(), null);
+  assert.match(gcdsFontsMissing(tmp("no-gcds")), /the Gas City fonts are missing/);
 });
 
 test("video: contrast is read from the pixels behind the text", () => {
@@ -410,7 +493,8 @@ function rightAnswer(text) {
   throw new Error(`unknown question: ${text.slice(0, 80)}`);
 }
 
-async function withRouter(fn) {
+// `busy`: every question gets the router's 503, as when the model stays unavailable.
+async function withRouter(fn, { busy = false } = {}) {
   const seen = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
@@ -418,6 +502,11 @@ async function withRouter(fn) {
     const body = JSON.parse(raw);
     const text = typeof body.messages[0].content === "string" ? body.messages[0].content : body.messages[0].content[0].text;
     seen.push(text);
+    if (busy) {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "FREE_POOL_EXHAUSTED", message: "busy" } }));
+      return;
+    }
     const answer = rightAnswer(text);
     res.writeHead(200, { "content-type": "text/event-stream", "x-gc-provider": body.model.split("/")[0], "x-gc-model": body.model.split("/").slice(1).join("/") });
     res.end([
@@ -460,7 +549,7 @@ test("runner: Design, Build, Test, Video, then the showcase page and promo video
     for (const stage of [...PART2_STAGES, ...CHAINED_STAGES]) {
       const r = resultOf(dir, stage);
       assert.ok(typeof r.answer_text === "string" && r.answer_text.length > 100, stage);
-      assert.equal(r.fixture_revision, 1, stage);
+      assert.equal(r.fixture_revision, ["video", "promo"].includes(stage) ? 2 : 1, stage);
       // what is made from an answer is kept beside it
       if (stage !== "design") assert.ok(fs.existsSync(path.join(dir, "runs", folder(M), stage, "answer.md")), stage);
     }
@@ -548,6 +637,29 @@ test("chain: the measured facts come from the results, and the model's own words
   assert.deepEqual(CHAINED, ["showcase", "promo"]);
 });
 
+test("runner: after a model stays unavailable, an answer that waits only for its checks is still checked; nothing more is sent", async () => {
+  const dir = tmp("down-recheck");
+  const file = stageResultPath(dir, M, "video");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ stage: "video", status: "not finished", reason: "the answer could not be checked: headless Chrome: gone", recheck: true, answer_text: videoAnswer(), finish_reason: "stop", requests: 1, retries: 0 }));
+  await withRouter(async (seen) => {
+    await go(dir, ["design", "video", "test"], mockOpts());
+    assert.equal(seen.length, 8, "the ten minutes of waiting for design, nothing after");
+  }, { busy: true });
+  assert.equal(resultOf(dir, "design").status, "model unavailable");
+  assert.deepEqual([resultOf(dir, "video").status, resultOf(dir, "video").score, resultOf(dir, "video").checked_again], ["ok", 100, true]);
+  assert.deepEqual([resultOf(dir, "test").status, resultOf(dir, "test").not_sent], ["model unavailable", true]);
+});
+
+test("runner: without the Gas City fonts the video stages send nothing", async () => {
+  await withRouter(async (seen) => {
+    const dir = tmp("no-fonts");
+    await go(dir, ["video", "promo"], mockOpts({ gcds: tmp("no-gcds") }));
+    assert.equal(seen.length, 0);
+    assert.match(resultOf(dir, "video").reason, /^tools missing, nothing was sent: the Gas City fonts are missing/);
+  });
+});
+
 // ---------- report and model card ----------
 
 test("report: the new stages in results.json and the summary; chained outputs apart, without a score of the model", async () => {
@@ -557,7 +669,7 @@ test("report: the new stages in results.json and the summary; chained outputs ap
     const results = buildResultsJson(dir);
     const m = results.models[0];
     for (const stage of [...PART2_STAGES, ...CHAINED_STAGES]) assert.equal(m.stageResults[stage].status, "ok", stage);
-    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [1, 1, 1, 1]);
+    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [1, 1, 1, 2]);
     const md = writeSummary(dir, results);
     assert.match(md, /\| Design \| Build \| Test \| Release video \|/);
     assert.match(md, /## Made from its own answers \(not scored\)/);
@@ -582,8 +694,10 @@ test("model card: the model's text is escaped and nothing on the card leads away
   assert.match(html, /<strong>bold<\/strong>/);
   assert.match(html, /link \(https:\/\/example\.com\)/);
   assert.match(html, /<table class="gc-table">/);
-  const card = renderCard({ model: M, label: "<b>Evil</b> (x)", modelFile: "m", requests: 3, max_requests: 30, retries: 0, capability: null, stageResults: {} }, { runId: "r", generatedAt: "t" });
+  const card = renderCard({ model: M, label: "<b>Evil</b> (x)", modelFile: "m", requests: 30, max_requests: 30, retries: 21, capability: null, stageResults: {} }, { runId: "r", generatedAt: "t" });
   assert.doesNotMatch(card, /<b>Evil/);
+  // requests and retries apart; both count against the cap
+  assert.match(card, /<dt>Requests<\/dt><dd>9<\/dd>[\s\S]*<dt>Retries after a 503, a 429 or a cached answer<\/dt><dd>21<\/dd>[\s\S]*<dt>Sent, counted against the cap<\/dt><dd>30 of 30<\/dd>/);
   assert.match(card, /No finished Self-guide in this run/);
   const brief = researchHtml({ status: "ok", answer: { answer: "It has <b>1M</b>.", claims: [{ claim: "c", source_id: "S2", confidence: "high", evidence_quote: "<q>" }] } });
   assert.match(brief, /<p>It has &lt;b&gt;1M&lt;\/b&gt;\.<\/p>/);
@@ -628,6 +742,46 @@ test("real Chrome and ffmpeg: a video that does not render is seen as such", { s
   assert.match(checks.render.loadError, /seek breaks/);
   assert.equal(pointsOf(r, "renders"), 0);
   assert.equal(pointsOf(r, "no_errors"), 0);
+});
+
+test("real Chrome and ffmpeg: a body line over the cards, a bar through a title and a font that did not load are seen in the frame", { skip: (!chrome || !ff) && "no headless Chrome or ffmpeg here" }, async () => {
+  const storyboard = { title: "Layout", scenes: [
+    { id: "broken", duration_seconds: 2, on_screen_text: ["Built for broken-down tasks", "Concise writing, code review"], visual: "cards" },
+    { id: "clean", duration_seconds: 2, on_screen_text: ["GC Free Router", "Runs on your machine"], visual: "glow" },
+  ] };
+  const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>x</title><link rel="stylesheet" href="gcds/fonts.css"><style>
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; background: #f5f3ee; color: #1b1c2e; font-family: "Saira", sans-serif; }
+  section { position: absolute; inset: 0; display: none; } section.on { display: block; }
+  .t { position: absolute; left: 90px; font-size: 40px; }
+  .serif { font-family: Georgia, serif; }
+  .card { position: absolute; top: 300px; width: 250px; height: 150px; background: #fff; border: 2px solid #1b1c2e; border-radius: 14px; }
+  .card h3 { margin: 18px; font-size: 32px; }
+  .tick { position: absolute; left: 18px; top: 34px; width: 200px; height: 6px; background: #d7b35d; }
+  .glow { position: absolute; left: 340px; top: 60px; width: 600px; height: 600px; border-radius: 50%; background: #e9e4d8; }
+  .clean .t { font-family: "Space Grotesk", sans-serif; }
+</style></head><body>
+<section data-scene="broken"><div class="t serif" style="top:170px">Built for broken-down tasks</div><div class="t" style="top:275px">Concise writing, code review</div>
+<div class="card" style="left:90px"><h3>Reason</h3><div class="tick"></div></div><div class="card" style="left:370px"><h3>Write</h3></div></section>
+<section data-scene="clean" class="clean"><div class="glow"></div><div class="t" style="top:300px">GC Free Router</div><div class="t" style="top:380px">Runs on your machine</div></section>
+<script>
+  window.seek = function (t) { document.querySelectorAll("section").forEach((el, i) => el.classList.toggle("on", t >= i * 2 && t < i * 2 + 2)); };
+  window.seek(0);
+</script></body></html>`;
+  // the inline style attributes only place the lines; the page's own CSP allows them
+  const { checks, r } = await video(videoAnswer({ "storyboard.json": JSON.stringify(storyboard), "video.html": page }), renderVideo);
+  assert.ok(checks.render.mp4, checks.render.encodeError || checks.render.loadError);
+  const layout = itemOf(r, "text_layout");
+  assert.equal(layout.points, 5, JSON.stringify(layout));
+  assert.equal(layout.failing.length, 1);
+  assert.match(layout.failing[0], /^broken: at 1\.00 s: /);
+  // drawn over the line or crossing it, depending on where the hit test meets it
+  assert.match(layout.failing[0], /div\.card \([^)]*\) (crosses|is drawn over) text "Concise writing, code review"/);
+  assert.match(layout.failing[0], /div\.tick \([^)]*\) (crosses|is drawn over) text "Reason"/);
+  assert.doesNotMatch(layout.failing[0], /glow|GC Free Router/);
+  const fonts = itemOf(r, "fonts_loaded");
+  assert.deepEqual(fonts.failing, ['broken: at 1.00 s: "Built for broken-down tasks" asks for Georgia, which did not load, so another font was drawn']);
+  const clean = checks.render.mids.find((m) => m.scene === "clean");
+  assert.ok(clean.faces.some((f) => f.family === "Space Grotesk" && f.status === "loaded"), JSON.stringify(clean.faces));
 });
 
 test("real cargo: a Rust module that does not compile, and one that does and gives the right values", { skip: !cargo && "no Rust toolchain here" }, async () => {

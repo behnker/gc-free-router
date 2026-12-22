@@ -15,7 +15,7 @@ import { promoBrief, showcaseBrief } from "./chain.mjs";
 import { buildDesignPrompt, extractDesign, scoreDesign } from "./design.mjs";
 import { buildTestPrompt, checkTestStage, scoreTestStage } from "./testing.mjs";
 import { missingTools } from "./tools.mjs";
-import { buildVideoPrompt, checkVideo, scoreVideo, videoSourceText, videoToolProblem } from "./video.mjs";
+import { buildVideoPrompt, checkVideo, gcdsFontsMissing, scoreVideo, slimVideoChecks, videoSourceText, videoToolProblem } from "./video.mjs";
 
 // Part 1, the text stages; part 2, the stages that make and check code, pages and video;
 // then the chained run on the model's own answers, which is not scored.
@@ -97,6 +97,7 @@ async function runProbes(ctx) {
     try {
       const answer = await ctx.runner.request("probes", body, { allow: PROBE_ENDS[key] });
       if (!answer.httpError) capability[key] = { ...JUDGE_PROBE[key](answer), finishReason: answer.finish };
+      else if (key === "speed" && answer.httpError === 404) throw new StageFailure(FAILED.notFound, `model not found at the provider, a plain question got ${answer.reason}`, { modelDown: true });
       else if (key === "speed") throw new StageFailure(FAILED.unavailable, `model unavailable, a plain question was refused: ${answer.reason}`);
       else if ([400, 404, 415, 422].includes(answer.httpError)) capability[key] = { supported: false, evidence: answer.reason };
       else capability[key] = { supported: null, status: FAILED.notFinished, evidence: answer.reason };
@@ -104,18 +105,19 @@ async function runProbes(ctx) {
       if (!(err instanceof StageFailure) || err instanceof RouterNotReachable) throw err;
       capability[key] = { supported: null, status: err.status, evidence: err.reason };
       // these would happen again with the next probe
-      if ([FAILED.cap, FAILED.unavailable, FAILED.cached].includes(err.status)) stopped = err;
+      if ([FAILED.cap, FAILED.unavailable, FAILED.notFound, FAILED.cached].includes(err.status)) stopped = err;
     }
   }
   const open = Object.entries(capability).filter(([, c]) => c.supported === null);
   if (open.length === 0) return { status: "ok", capability };
   const main = open.find(([, c]) => c.evidence !== "not asked")[1];
-  return { status: main.status, reason: `no result for ${open.map(([k]) => k).join(", ")}: ${main.evidence}`, capability };
+  return { status: main.status, reason: `no result for ${open.map(([k]) => k).join(", ")}: ${main.evidence}`, capability, ...(stopped?.modelDown ? { stop: stopped } : {}) };
 }
 
 // Asks a text question; an HTTP error ends the stage.
 async function answerOf(ctx, stage, body) {
   const answer = await ctx.runner.request(stage, body);
+  if (answer.httpError === 404) throw new StageFailure(FAILED.notFound, `model not found at the provider: ${answer.reason}`, { modelDown: true });
   if (answer.httpError) throw new StageFailure(FAILED.notFinished, answer.reason);
   return answer;
 }
@@ -195,8 +197,10 @@ function trimChecks(checks) {
 // A stage whose answer is made into something and checked by tools. Tools that are
 // missing stop it before anything is sent. An answer whose checks could not be made
 // (a tool broke, not the answer) is kept, and checked again on resume without a new request.
-async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () => null, before }) {
+async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () => null, before, slim = (c) => c, needs = () => null }) {
   const missing = missingTools(stage, ctx.opts.found);
+  const need = needs();
+  if (need) missing.push(need);
   if (missing.length) throw new StageFailure(FAILED.notFinished, `tools missing, nothing was sent: ${missing.join("; ")}`);
   const prepared = before ? await before() : null;
   const work = path.join(modelDir(ctx.dir, ctx.model), stage);
@@ -217,8 +221,8 @@ async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () 
     return { status: FAILED.notFinished, reason: `the answer could not be checked: ${err.message}`, ...keep, recheck: true };
   }
   const problem = toolProblem(checks);
-  if (problem) return { status: FAILED.notFinished, reason: `the answer could not be checked: ${problem}`, ...keep, recheck: true, checks: trimChecks(checks) };
-  return { status: "ok", ...keep, checks: trimChecks(checks), ...score(checks) };
+  if (problem) return { status: FAILED.notFinished, reason: `the answer could not be checked: ${problem}`, ...keep, recheck: true, checks: trimChecks(slim(checks)) };
+  return { status: "ok", ...keep, checks: trimChecks(slim(checks)), ...score(checks) };
 }
 
 async function toolchainFor(ctx, fixture) {
@@ -251,9 +255,11 @@ function runVideoStage(ctx, stage = "video", brief, sourceText) {
   const fixture = loadFixture("video-v1");
   return runArtifact(ctx, stage, {
     prompt: () => buildVideoPrompt(fixture, brief),
-    check: (text, workDir) => checkVideo(text, fixture, { workDir, ...(ctx.opts.render ? { render: ctx.opts.render } : {}) }),
+    check: (text, workDir) => checkVideo(text, fixture, { workDir, ...(ctx.opts.render ? { render: ctx.opts.render } : {}), ...(ctx.opts.gcds ? { gcds: ctx.opts.gcds } : {}) }),
     score: (checks) => scoreVideo(checks, fixture, sourceText ?? videoSourceText(fixture)),
     toolProblem: videoToolProblem,
+    slim: slimVideoChecks,
+    needs: () => gcdsFontsMissing(ctx.opts.gcds),
   });
 }
 
@@ -276,30 +282,43 @@ const RUN = {
 
 const fixtureRevision = (stage) => (FIXTURE_OF[stage] ? loadFixture(FIXTURE_OF[stage]).revision ?? null : null);
 
-// `opts` replaces tools in tests: { found, ensureToolchain, buildTools, runTest, render }.
+// `opts` replaces tools in tests: { found, ensureToolchain, buildTools, runTest, render, gcds }.
 export async function runAllStages({ dir, model, maxRequests = 30, stages = STAGES, catalogLabel = model, clock, opts = {} }) {
   const runner = new Runner({ dir, model, maxRequests, clock });
   writeJsonAtomic(path.join(modelDir(dir, model), "model.json"), { model, label: catalogLabel, max_requests: maxRequests });
 
+  // a stage after which the model stayed unavailable or was not found
+  let down = null;
   for (const stage of stages) {
     if (!RUN[stage]) throw new Error(`unknown stage ${stage}`);
     const file = stageResultPath(dir, model, stage);
     const previous = readJson(file);
     // only a finished stage is skipped; a failed one is tried again
     if (isDone(previous)) continue;
-    let result;
-    let stop = null;
-    try {
-      result = await RUN[stage]({ dir, model, label: catalogLabel, runner, previous, opts });
-    } catch (err) {
-      if (err instanceof RouterNotReachable) stop = err;
-      result = err instanceof StageFailure ? { status: err.status, reason: err.reason } : { status: FAILED.notFinished, reason: `fault in the test set: ${err.message}` };
+    const keepFrom = (result) => {
       if (previous?.capability) result.capability = previous.capability;
       if (previous?.q1) result.q1 = previous.q1;
       // an answer still waiting for its checks is not thrown away by a later failure
       if (previous?.recheck && typeof previous.answer_text === "string") Object.assign(result, { answer_text: previous.answer_text, finish_reason: previous.finish_reason, recheck: true });
+      return result;
+    };
+    // an answer waiting only for its checks needs no request, so it is still checked
+    const onlyChecks = previous?.recheck && typeof previous.answer_text === "string" && !["probes", "selfguide"].includes(stage);
+    let result;
+    let stop = null;
+    if (down && !onlyChecks) {
+      result = keepFrom({ status: down.err.status, reason: `not sent: the model stayed ${down.err.status === FAILED.notFound ? "not found" : "unavailable"} in the ${down.stage} stage of this session (${down.err.reason})`, not_sent: true });
+    } else {
+      try {
+        result = await RUN[stage]({ dir, model, label: catalogLabel, runner, previous, opts });
+      } catch (err) {
+        if (err instanceof RouterNotReachable) stop = err;
+        if (err instanceof StageFailure && err.modelDown) down ??= { stage, err };
+        result = keepFrom(err instanceof StageFailure ? { status: err.status, reason: err.reason } : { status: FAILED.notFinished, reason: `fault in the test set: ${err.message}` });
+      }
     }
     if (result.stop instanceof RouterNotReachable) stop = result.stop;
+    if (result.stop instanceof StageFailure && result.stop.modelDown) down ??= { stage, err: result.stop };
     delete result.stop;
     // figures and events of earlier tries of this stage stay visible
     const now = runner.takeStageFigures();

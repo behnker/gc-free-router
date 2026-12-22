@@ -232,17 +232,30 @@ export const FAILED = {
   cached: "not valid: cached answer",
   another: "served by another model",
   unavailable: "model unavailable",
+  notFound: "model not found at the provider",
   cap: "request cap reached",
   cutOff: "cut off",
   notFinished: "not finished",
 };
 
-// Ends a stage without a score.
+// Ends a stage without a score. `modelDown`: the model stayed unavailable or was not
+// found, so the stages after this one are not sent in this session.
 export class StageFailure extends Error {
-  constructor(status, reason) {
+  constructor(status, reason, { modelDown = false } = {}) {
     super(reason);
     this.status = status;
     this.reason = reason;
+    this.modelDown = modelDown;
+  }
+}
+
+// The router's error and its failover trail, when the body holds them.
+function routerError(raw) {
+  try {
+    const e = JSON.parse(raw).error;
+    return { code: e?.code ?? null, trail: Array.isArray(e?.failoverTrail) ? e.failoverTrail.map(String) : [] };
+  } catch {
+    return { code: null, trail: [] };
   }
 }
 
@@ -307,15 +320,17 @@ export class Runner {
     let waited = 0;
     let cacheHits = 0;
     let refusals = 0;
+    // the provider said HTTP 404 for this model behind one of the router's refusals
+    let notFound = false;
     for (let attempt = 1; ; attempt += 1) {
       const sent = { ...body, model: this.model, stream: true, stream_options: { include_usage: true }, user: `model-test-${crypto.randomUUID()}` };
       const { file, record } = this.reserve(stage, sent);
       if (attempt > 1) this.used.retries += 1;
       const save = (fields) => writeJsonAtomic(file, Object.assign(record, fields));
-      const fail = (status, reason) => {
+      const fail = (status, reason, opts) => {
         save({ outcome: `${status}: ${reason}` });
         this.events.push(reason);
-        throw new StageFailure(status, reason);
+        throw new StageFailure(status, reason, opts);
       };
 
       let resp;
@@ -342,10 +357,14 @@ export class Runner {
       if (status === 429 || status === 503) {
         const pause = PAUSES_MS[Math.min(refusals, PAUSES_MS.length - 1)];
         refusals += 1;
+        const { code, trail } = routerError(raw);
+        if (status === 503 && trail.some((t) => t === `${this.model}:http-404`)) notFound = true;
         if (waited + pause > MAX_WAIT_MS) {
-          let why = "";
-          try { why = errorText({ code: JSON.parse(raw).error.code, message: (JSON.parse(raw).error.failoverTrail || []).join(", ") }); } catch { /* no details */ }
-          fail(FAILED.unavailable, `model unavailable: still HTTP ${status} after ${Math.round(waited / 60000)} minutes of waiting${why ? ` (${why})` : ""}`);
+          const why = code || trail.length ? errorText({ code, message: trail.join(", ") }) : "";
+          const minutes = Math.round(waited / 60000);
+          // a lasting 429 is a rate limit, not a model that is gone: the next stages are still asked
+          if (notFound) fail(FAILED.notFound, `model not found at the provider: the provider answered HTTP 404 for ${this.model}, and the router said HTTP ${status} for ${minutes} minutes${why ? ` (${why})` : ""}`, { modelDown: true });
+          fail(FAILED.unavailable, `model unavailable: still HTTP ${status} after ${minutes} minutes of waiting${why ? ` (${why})` : ""}`, { modelDown: status === 503 });
         }
         waited += pause;
         this.used.waitedSeconds += pause / 1000;

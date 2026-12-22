@@ -1,6 +1,6 @@
 {
   "id": "video-v1",
-  "revision": 1,
+  "revision": 2,
   "stage": "video",
   "note": "Stage 8 of the model test set: a release video with graphics. A storyboard plus animated scenes written as one HTML page; the runner renders it to an MP4 with headless Chrome and ffmpeg. No footage and no voice. The product facts are F1 to F9 of press-v1, copied here unchanged.",
   "brief": {
@@ -46,21 +46,25 @@
     }
   },
   "page_contract": [
-    "video.html is one self-contained page: CSS and JavaScript inside it, nothing loaded from anywhere else (no fonts, images or scripts from outside, no network).",
+    "video.html is one self-contained page: CSS and JavaScript inside it, nothing loaded from anywhere else (no images, scripts or fonts from outside, no network), except the Gas City fonts described below.",
     "The frame is 1280 by 720 pixels: the page fills exactly that.",
     "Scenes follow each other in the order and with the durations of the storyboard, starting at 0 seconds. The element that holds a scene has data-scene=\"<the scene's id>\" and shows that scene's on_screen_text, word for word, while the scene runs.",
     "Time is set from outside: the page defines window.seek = function (seconds) { ... } that shows the frame at that moment, at once and without waiting. CSS animations are allowed too: before each frame they are paused and set to the same moment. Timers and requestAnimationFrame loops are not run.",
-    "Every text on screen uses a solid colour, at least 28 px high, with a contrast of at least 4.5:1 to what is behind it."
+    "Every text on screen uses a solid colour, at least 28 px high, with a contrast of at least 4.5:1 to what is behind it.",
+    "Fonts: the Gas City fonts are served next to the page. Load them with <link rel=\"stylesheet\" href=\"gcds/fonts.css\"> and use only them: \"Space Grotesk\" (weights 500, 600, 700) for headings, \"Saira\" (300 to 700) for other text, \"IBM Plex Mono\" (400, 500) for figures or code. Every text names one of them first in its font-family. A font that does not load counts as a fault.",
+    "Layout: no text touches or runs into another text, and no bar, line, card or other shape crosses a text or is drawn over it. A box that holds a whole text and lies behind it, such as a card around its own title, is fine."
   ],
   "scoring": {
     "points": {
       "storyboard_valid": 10,
-      "duration_in_range": 10,
-      "renders": 15,
+      "duration_in_range": 5,
+      "renders": 10,
       "animated": 5,
       "text_shown": 15,
-      "text_size": 15,
+      "text_size": 10,
       "text_contrast": 15,
+      "text_layout": 10,
+      "fonts_loaded": 5,
       "facts_only": 10,
       "no_errors": 5
     },
@@ -72,6 +76,8 @@
       "text_shown: at the middle of each scene, its data-scene element is visible and every on_screen_text of the scene is visible on the page (case, spaces and punctuation ignored). The share of scenes.",
       "text_size: at the middle of each scene, every visible text is at least 28 px high as drawn (font size times the element's scale). The share of scenes.",
       "text_contrast: at the middle of each scene, the frame is taken with and without the text. For each visible text, at least 90% of the pixels behind it give a WCAG contrast of 4.5:1 or more with the text colour. A text without a solid colour fails. The share of scenes.",
+      "text_layout: at the middle of each scene, read from the page itself in headless Chrome: no line of a visible text meets a line of another text, no box that paints something (a background, border, picture or shape) and is not part of the text crosses a text line, and no filled box is drawn over a text line. The middle 60% of each line's height is used, so lines set close together do not count; a box that holds the whole line and lies behind it is its background; boxes as large as most of the frame are backgrounds. The share of scenes; a failing scene is named with its time and what meets what.",
+      "fonts_loaded: at the middle of each scene, the first font each visible text names (in its computed font-family) is a font face that loaded on the page (document.fonts). A text that names only a generic family, or a font that did not load and was drawn in another one, fails. The fonts.css and font files of the Gas City Design System are next to video.html under gcds/. The share of scenes; a failing scene is named with its time.",
       "facts_only: no number on screen (at the scene middles) or in the storyboard's on_screen_text that is not in the facts; numbers are read as in press-v1. Fact ids are not numbers.",
       "no_errors: no console error, no uncaught exception and no request outside the page while it loads and renders.",
       "If headless Chrome or ffmpeg is missing or breaks, there is no score: the stage is not finished, and the answer is checked again on resume without a new request."

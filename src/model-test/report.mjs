@@ -49,14 +49,18 @@ export function buildResultsJson(runDir, opts = {}) {
       if (fs.existsSync(file)) stageResults[stage] = checked(stage, readJson(file));
     }
     const results = Object.values(stageResults);
+    const requests = countPriorRequests(runDir, model);
+    const retries = results.reduce((a, r) => a + (r.retries || 0), 0);
     return {
       model,
       label: info.label || model,
       modelFile: folder,
       capability: stageResults.probes?.capability || null,
-      requests: countPriorRequests(runDir, model),
+      requests,
       max_requests: info.max_requests ?? meta.maxRequests ?? null,
-      retries: results.reduce((a, r) => a + (r.retries || 0), 0),
+      retries,
+      // the questions themselves, without the tries again; both count against the cap
+      first_requests: Math.max(0, requests - retries),
       events: results.flatMap((r) => (r.events || []).map((e) => `${STAGE_NAMES[r.stage] || r.stage}: ${e}`)),
       stageResults,
     };
@@ -184,9 +188,10 @@ export function writeSummary(runDir, results) {
   const lines = [
     `# Model test ${results.run_id ?? ""}`.trim(), "",
     "Scores are points out of 100, given by machine. \"failed\" is not a score: the stage has no valid answer and is tried again when the run is resumed.", "",
-    ...table(["Model", ...SCORED.map((s) => STAGE_NAMES[s]), "Speed", "Requests"], models.map((m) => [
-      m.model, ...SCORED.map((s) => scoreCell(m.stageResults?.[s])), speedOf(m), `${m.requests ?? 0}${m.max_requests ? ` of ${m.max_requests}` : ""}`,
+    ...table(["Model", ...SCORED.map((s) => STAGE_NAMES[s]), "Speed", "Requests", "Retries", "Sent, of the cap"], models.map((m) => [
+      m.model, ...SCORED.map((s) => scoreCell(m.stageResults?.[s])), speedOf(m), String(m.first_requests ?? 0), String(m.retries ?? 0), `${m.requests ?? 0}${m.max_requests ? ` of ${m.max_requests}` : ""}`,
     ])),
+    "", "Requests are the questions; retries are the same question sent again after a 503, a 429 or a cached answer. Both count against the cap.",
     "", "## Made from its own answers (not scored)", "",
     "The showcase page is the Build stage and the promo video the Video stage, each on the model's own Self-guide, press release and measured figures instead of the fixed inputs. The machine checks of those stages were run on them; their points are shown, but they are no score of the model.", "",
     ...table(["Model", ...CHAINED.map((s) => STAGE_NAMES[s]), "Model card"], models.map((m) => [
@@ -209,7 +214,6 @@ export function writeSummary(runDir, results) {
       for (const e of r.remarks || []) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
       for (const e of new Set(r.events || [])) if (!String(r.reason || "").includes(e)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
     }
-    if (m.retries) notes.push(`${m.model}: retries among its requests: ${m.retries}`);
   }
   if (results.sources) {
     const missing = results.sources.filter((s) => !s.available);
