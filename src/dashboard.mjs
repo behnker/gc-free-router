@@ -1285,24 +1285,36 @@ let latestData = null;
       }).join("");
     }
 
+    // The router takes changes only with this header, which another web site cannot send.
+    const CHANGE_HEADERS = { "content-type": "application/json", "x-gc-local-admin": "1" };
+
+    async function changePolicy(url, options) {
+      try {
+        const r = await fetch(url, { ...options, headers: CHANGE_HEADERS });
+        if (r.ok) return true;
+        const d = await r.json();
+        alert("The policy was not changed: " + (d?.error?.message || "HTTP " + r.status));
+      } catch (e) {
+        alert("The policy was not changed: " + e.message);
+      }
+      return false;
+    }
+
     async function saveProjectPolicy() {
       const project = document.getElementById("pol-project").value.trim();
       if (!project) return alert("Enter a Project / Rig name (e.g. Gas_City_Tutor)");
       const mode = document.getElementById("pol-mode").value;
       const preferredSubscription = document.getElementById("pol-sub").value;
       const requireNoDataTraining = document.getElementById("pol-notrain").checked;
-      await fetch("/v1/policies", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ project, mode, preferredSubscription, requireNoDataTraining }),
-      });
+      const body = JSON.stringify({ project, mode, preferredSubscription, requireNoDataTraining });
+      if (!(await changePolicy("/v1/policies", { method: "POST", body }))) return;
       document.getElementById("pol-project").value = "";
       await refresh(false);
       await loadRecommendation();
     }
 
     async function deleteProjectPolicy(project) {
-      await fetch("/v1/policies?project=" + encodeURIComponent(project), { method: "DELETE" });
+      if (!(await changePolicy("/v1/policies?project=" + encodeURIComponent(project), { method: "DELETE" }))) return;
       await refresh(false);
       await loadRecommendation();
     }
@@ -1391,7 +1403,7 @@ let latestData = null;
       const btn = document.getElementById("sync-models-btn");
       btn.textContent = "Syncing /models...";
       try {
-        await fetch("/v1/models/sync", { method: "POST" });
+        await fetch("/v1/models/sync", { method: "POST", headers: CHANGE_HEADERS });
         await refresh(false);
       } finally {
         btn.textContent = "Sync Provider Models";
@@ -1919,7 +1931,7 @@ let latestData = null;
       };
       const r = await fetch("/v1/dream-team", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: CHANGE_HEADERS,
         body: JSON.stringify(payload)
       });
       const d = await r.json();
@@ -1975,7 +1987,7 @@ let latestData = null;
       try {
         const resp = await fetch("/v1/accounts/calibrate", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: CHANGE_HEADERS,
           body: JSON.stringify({ provider, text }),
         });
         const data = await resp.json();

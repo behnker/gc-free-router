@@ -863,7 +863,7 @@ async function runCalibrate() {
   try {
     const resp = await fetch(`http://127.0.0.1:${daemonPort}/v1/accounts/calibrate`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({ provider, text }),
     });
     if (resp.ok) {

@@ -31,6 +31,7 @@ import { SpreadState } from "./spread.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
+import { corsHeadersFor, isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 import {
   PolicyError,
@@ -43,6 +44,14 @@ import {
   LocalAiSupervisor,
   estimateChatTokens,
 } from "./local-ai-heavy.mjs";
+
+function parseRequestUrl(target) {
+  try {
+    return new URL(target || "/", "http://127.0.0.1");
+  } catch {
+    throw Object.assign(new Error("Malformed address"), { statusCode: 400, code: "malformed_address" });
+  }
+}
 
 async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   const chunks = [];
@@ -139,35 +148,38 @@ export function createRouterServer(options = {}) {
     return false;
   }
 
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1");
-    const urlContext = extractRequestRoutingPath(url.pathname);
-    const pathname = urlContext.pathname;
-    const env = loadEnv(envFilePath, envOverrides);
-
-    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/") || pathname === "/v1/refusals/clear";
-    if (!isLocalAdminRoute) {
-      res.setHeader("access-control-allow-origin", "*");
-      res.setHeader(
-        "access-control-allow-headers",
-        "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-tolerance, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
-      );
-      res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
-    }
-
-    if (req.method === "OPTIONS") {
-      res.writeHead(isLocalAdminRoute ? 403 : 204);
-      res.end();
-      return;
-    }
-
+  // Everything stays inside the try: an error that leaves this function would end the process.
+  async function handleRequest(req, res) {
     try {
+      const url = parseRequestUrl(req.url);
+      const urlContext = extractRequestRoutingPath(url.pathname);
+      const pathname = urlContext.pathname;
+      const env = loadEnv(envFilePath, envOverrides);
+
+      const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/") || pathname === "/v1/refusals/clear";
+      const refused = refuseRequest(req, pathname, { ownCheck: isLocalAdminRoute });
+      if (refused) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: refused }));
+        return;
+      }
+
+      const cors = corsHeadersFor(pathname);
+      for (const [name, value] of Object.entries(cors || {})) res.setHeader(name, value);
+      if (req.method === "OPTIONS") {
+        res.writeHead(cors ? 204 : 403);
+        res.end();
+        return;
+      }
+
       if (
         (req.method === "GET" || req.method === "HEAD") &&
         (pathname === "/" ||
           (pathname === "/v1" &&
             String(req.headers.accept || "").includes("text/html")))
       ) {
+        // Inside another site's frame, a click meant for that site could press "Remove" on a policy here.
+        res.setHeader("x-frame-options", "DENY");
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(req.method === "HEAD" ? "" : renderDashboardHtml());
         return;
@@ -354,13 +366,6 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "POST" && pathname === "/v1/accounts/calibrate") {
-        const remote = req.socket?.remoteAddress || "";
-        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-        if (!isLoopback) {
-          res.writeHead(403, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { code: "loopback_only", message: "Calibration is loopback-only." } }));
-          return;
-        }
         try {
           const body = await readJsonBody(req);
           const cal = saveSubscriptionCalibration(body.provider, body.text, accountsCache?.calibrationFile);
@@ -432,9 +437,7 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "POST" && pathname === "/v1/local-ai/evict") {
-        const remote = req.socket?.remoteAddress || "";
-        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+        if (!isLoopbackCaller(req) || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
           res.writeHead(403, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -455,9 +458,7 @@ export function createRouterServer(options = {}) {
 
       // For `gc freerouter clear-refusals` and `add-key`: this process holds the ledger, so an edit of the file is lost.
       if (req.method === "POST" && pathname === "/v1/refusals/clear") {
-        const remote = req.socket?.remoteAddress || "";
-        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+        if (!isLoopbackCaller(req) || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
           res.writeHead(403, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -720,6 +721,11 @@ export function createRouterServer(options = {}) {
         })
       );
     }
+  }
+
+  const server = http.createServer((req, res) => {
+    // Only an error while the error itself was being answered comes here.
+    handleRequest(req, res).catch(() => res.destroy());
   });
 
   return {
