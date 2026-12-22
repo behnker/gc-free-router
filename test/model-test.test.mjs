@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
@@ -344,7 +344,16 @@ test("probes leave a thinking model room to think", () => {
 
 // ---------- a mock of the router ----------
 
-const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `gfr-mt-${name}-`));
+// every temporary folder of this file is removed when its tests are done
+const madeFolders = [];
+const tmp = (name) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gfr-mt-${name}-`));
+  madeFolders.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of madeFolders) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+});
 const M = "google/gemini-3.5-flash";
 const CF = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
 const NV = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
@@ -529,15 +538,15 @@ test("a lasting 429 is a rate limit, not a model that is gone: the next stage is
   assert.equal(resultOf(dir, "decide").not_sent, undefined);
 });
 
-test("HTTP 404 from the provider is 'model not found at the provider', not 'unavailable', and stops the stages after it", async () => {
+test("HTTP 404 from the provider is 'model not found at the provider', not 'unavailable', at once, and stops the stages after it", async () => {
   const dir = tmp("not-found");
   await withRouter((res, body, n) => (n === 1 ? busy(res) : gone(res)), async (seen) => {
     await go(dir, ["analyse", "decide"]);
-    assert.equal(seen.length, 8);
+    assert.equal(seen.length, 2, "no wait after the first 503 that holds the provider's 404");
   });
   const r = resultOf(dir, "analyse");
   assert.equal(r.status, "model not found at the provider");
-  assert.match(r.reason, /the provider answered HTTP 404 for google\/gemini-3\.5-flash, and the router said HTTP 503 for \d+ minutes \(FREE_POOL_EXHAUSTED .*http-404\)/);
+  assert.match(r.reason, /the provider answered HTTP 404 for google\/gemini-3\.5-flash, and the router said HTTP 503 \(FREE_POOL_EXHAUSTED .*http-404\)/);
   assert.deepEqual([resultOf(dir, "decide").status, resultOf(dir, "decide").not_sent], ["model not found at the provider", true]);
   assert.match(resultOf(dir, "decide").reason, /^not sent: the model stayed not found in the analyse stage/);
   const md = writeSummary(dir, buildResultsJson(dir));

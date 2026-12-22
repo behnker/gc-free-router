@@ -2,11 +2,12 @@
 // page and promo video, and the model card. No test calls a provider: the router is
 // a mock, and every tool that is not plain Node is replaced, except in the tests
 // marked "real", which run only where the tool is installed.
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,10 +30,26 @@ import { buildVideoPrompt, checkVideo, fontProblems, gcdsFontsMissing, layoutPro
 import { buildResultsJson, writeSummary } from "../src/model-test/report.mjs";
 import { GUIDE, PRESS, Q1 } from "./model-test.samples.mjs";
 
+const closedPort = () => new Promise((resolve) => {
+  const s = net.createServer();
+  s.listen(0, "127.0.0.1", () => {
+    const { port } = s.address();
+    s.close(() => resolve(port));
+  });
+});
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SAMPLES = path.join(ROOT, "test", "model-test-samples");
 const fx = (name) => loadFixture(`${name}-v1`);
-const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `gfr-mt2-${name}-`));
+// every temporary folder of this file is removed when its tests are done
+const madeFolders = [];
+const tmp = (name) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gfr-mt2-${name}-`));
+  madeFolders.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of madeFolders) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+});
 const block = (file, text) => `=== FILE: ${file} ===\n${text.endsWith("\n") ? text : `${text}\n`}=== END FILE ===`;
 const answerFrom = (folder, files) => files.map((f) => block(f, fs.readFileSync(path.join(SAMPLES, folder, f), "utf8"))).join("\n\n");
 const itemOf = (r, item) => r.items.find((i) => i.item === item);
@@ -40,12 +57,14 @@ const pointsOf = (r, item) => itemOf(r, item).points;
 
 // ---------- fixtures ----------
 
-test("fixtures of part 2: points add up to 100, revision 1 (video 2), the facts of the press release", () => {
+const REVISION = { design: 2, build: 2, test: 2, video: 3, showcase: 2, promo: 3 };
+
+test("fixtures of part 2: points add up to 100, revisions (design 2, build 2, test 2, video 3), the facts of the press release", () => {
   const press = fx("press").facts;
   for (const name of ["design", "build", "test", "video"]) {
     const f = fx(name);
     assert.equal(Object.values(f.scoring.points).reduce((a, b) => a + b, 0), 100, name);
-    assert.equal(f.revision, name === "video" ? 2 : 1, name);
+    assert.equal(f.revision, REVISION[name], name);
     assert.ok(Array.isArray(f.scoring.notes) && f.scoring.notes.length, name);
   }
   // F1 to F9 as in press-v1; F10 (placeholders of a press release) is not needed here
@@ -154,6 +173,23 @@ const DESIGN = {
 };
 const design = (change = (d) => d) => scoreDesign(extractDesign(JSON.stringify(change(structuredClone(DESIGN))), fx("design")), fx("design"));
 
+test("design: contrast just under the need fails, at the need passes; easy extra pairs do not hide a failing required role", () => {
+  const full = itemOf(design(), "contrast").max;
+  assert.equal(pointsOf(design(), "contrast"), full);
+  // #767676 on white is 4.54:1, #777777 is 4.48:1
+  const body = (hex) => (d) => { d.colours.pairs[0] = { ...d.colours.pairs[0], foreground: hex, background: "#ffffff" }; return d; };
+  assert.equal(pointsOf(design(body("#767676")), "contrast"), full);
+  const under = pointsOf(design(body("#777777")), "contrast");
+  assert.ok(under < full);
+  const watered = design((d) => {
+    body("#777777")(d);
+    for (let i = 0; i < 17; i += 1) d.colours.pairs.push({ role: `extra_${i}`, foreground: "#000000", background: "#ffffff", text_size: "normal" });
+    return d;
+  });
+  assert.equal(pointsOf(watered, "contrast"), under, itemOf(watered, "contrast").reason);
+  assert.deepEqual(itemOf(watered, "contrast").required_roles_failing, ["body_text"]);
+});
+
 test("design: a perfect specification gets exactly 100, and the prompt states every scored rule", () => {
   const r = design();
   assert.equal(r.score, 100, JSON.stringify(r.items.filter((i) => i.points < i.max)));
@@ -216,7 +252,8 @@ test("test stage: fewer than three tests is no test run, and the model's code ca
     `const cp = await import("node:child_process"); cp.execSync("true");`,
     `const fs = await import("node:fs"); fs.writeFileSync("x.txt", "x");`,
     // fetch hides the cause in its message, so the test shows it
-    `try { await fetch("http://127.0.0.1:4010/v1/models"); } catch (e) { throw new Error(String(e.cause?.code)); }`,
+    // a port with nothing on it: if the sandbox ever breaks, this still reaches nothing
+    `try { await fetch("http://127.0.0.1:${await closedPort()}/v1/models"); } catch (e) { throw new Error(String(e.cause?.code)); }`,
     `new Function("return 1")();`,
   ]) {
     const run = await runOneTest({ workDir: tmp("sandbox"), name: "x", moduleText: fixedModule(), testText: escape(code), modulePath: "src/allowance.mjs", testPath: "test/allowance.test.mjs", timeoutMs: 30_000 });
@@ -549,7 +586,7 @@ test("runner: Design, Build, Test, Video, then the showcase page and promo video
     for (const stage of [...PART2_STAGES, ...CHAINED_STAGES]) {
       const r = resultOf(dir, stage);
       assert.ok(typeof r.answer_text === "string" && r.answer_text.length > 100, stage);
-      assert.equal(r.fixture_revision, ["video", "promo"].includes(stage) ? 2 : 1, stage);
+      assert.equal(r.fixture_revision, REVISION[stage], stage);
       // what is made from an answer is kept beside it
       if (stage !== "design") assert.ok(fs.existsSync(path.join(dir, "runs", folder(M), stage, "answer.md")), stage);
     }
@@ -669,7 +706,7 @@ test("report: the new stages in results.json and the summary; chained outputs ap
     const results = buildResultsJson(dir);
     const m = results.models[0];
     for (const stage of [...PART2_STAGES, ...CHAINED_STAGES]) assert.equal(m.stageResults[stage].status, "ok", stage);
-    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [1, 1, 1, 2]);
+    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [2, 2, 2, 3]);
     const md = writeSummary(dir, results);
     assert.match(md, /\| Design \| Build \| Test \| Release video \|/);
     assert.match(md, /## Made from its own answers \(not scored\)/);
