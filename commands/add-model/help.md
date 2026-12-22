@@ -21,3 +21,6 @@ freerouter add-model groq qwen/qwen3.8-27b
 ```
 
 Every model added here is counted as `$0`. A model its provider is known to bill (`BILLED_MODELS` in `src/catalog.mjs`, for example `zai glm-5.3-flash`) is refused and nothing is saved.
+
+- **Z.AI** bills most of its models, so only the ones its price page lists as free are accepted: `glm-4.7-flash`, `glm-4.5-flash`, `glm-4.6v-flash`.
+- **Cloudflare**: a model without a known Neuron rate is counted at the highest published rate, so the daily stop comes early rather than late.

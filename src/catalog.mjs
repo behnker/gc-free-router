@@ -663,6 +663,7 @@ export const PROVIDERS = {
 
 // Models a provider of the free rings bills for, with the published price. They are never called: they are not
 // in PROVIDERS, and add-model and the custom models file, which count every model as $0, do not take them (gfr-8mq).
+// For Z.AI the rule is stricter, see FREE_ONLY_MODELS.
 // Another provider's free offer of the same model is not affected.
 export const BILLED_MODELS = [
   {
@@ -675,10 +676,31 @@ export const BILLED_MODELS = [
   },
 ];
 
-// The BILLED_MODELS entry for this model, or null. Case and the separators . _ - do not matter.
+// Providers that bill most of their models: only these ids, the ones the price page lists as Free, may be added.
+export const FREE_ONLY_MODELS = {
+  zai: {
+    ids: ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"],
+    source: "https://docs.z.ai/guides/overview/pricing",
+    checkedOn: "2026-12-22",
+  },
+};
+
+// Case, spaces around the id, a path before it (z-ai/..., models/...) and the separators . _ - do not matter.
+const bareModelId = (id) => String(id || "").trim().replace(/\/+$/, "").split("/").pop().trim().toLowerCase().replace(/[._-]+/g, "-");
+
+// The BILLED_MODELS entry for this model, or null.
 export function findBilledModel(providerId, modelId) {
-  const norm = (id) => String(id || "").toLowerCase().replace(/[._-]+/g, "-");
-  return BILLED_MODELS.find((m) => m.providerId === providerId && norm(m.id) === norm(modelId)) || null;
+  return BILLED_MODELS.find((m) => m.providerId === providerId && bareModelId(m.id) === bareModelId(modelId)) || null;
+}
+
+// The id under which a model may be added as $0, or null when it may not. For a provider in FREE_ONLY_MODELS
+// that is the id as its price page writes it, whatever spelling was given.
+export function addableModelId(providerId, modelId) {
+  const id = String(modelId || "").trim();
+  if (!id || findBilledModel(providerId, id)) return null;
+  const freeOnly = FREE_ONLY_MODELS[providerId];
+  if (!freeOnly) return id;
+  return freeOnly.ids.find((free) => bareModelId(free) === bareModelId(id)) || null;
 }
 
 // Opt-in paid OpenRouter models (ONLY unlocked when GC_PAID_DAILY_CAP_USD > 0)
@@ -845,9 +867,11 @@ export function syncCustomModelsIntoCatalog() {
     if (!fs.existsSync(customFile)) return;
     const parsed = JSON.parse(fs.readFileSync(customFile, "utf8"));
     if (!Array.isArray(parsed.models)) return;
-    for (const item of parsed.models) {
-      const prov = PROVIDERS[item.providerId];
-      if (!prov || !item.id || findBilledModel(prov.id, item.id)) continue;
+    for (const entry of parsed.models) {
+      const prov = PROVIDERS[entry?.providerId];
+      const id = prov && addableModelId(prov.id, entry.id);
+      if (!id) continue;
+      const item = { ...entry, id };
       if (!prov.models.some((m) => m.id === item.id)) {
         prov.models.unshift({
           id: item.id,
@@ -920,9 +944,14 @@ export function isProviderConfigured(provider, env) {
   return { configured: false, mode: "missing" };
 }
 
+// A Cloudflare model without a known rate (added with add-model) is counted at the highest text rates on the
+// pricing page (read 2026-12-22): glm-5.3 for input, llama-2-7b-chat-fp16 for output. Too high stops early, too
+// low is billed.
+export const CF_HIGHEST_NEURONS_PER_1K = { in: 127.273, out: 606.061 };
+
 export function estimateCloudflareNeurons(modelDef, inputTokens, outputTokens) {
-  const inRate = modelDef.neuronsPer1kIn || 30.0;
-  const outRate = modelDef.neuronsPer1kOut || 100.0;
+  const inRate = modelDef.neuronsPer1kIn || CF_HIGHEST_NEURONS_PER_1K.in;
+  const outRate = modelDef.neuronsPer1kOut || CF_HIGHEST_NEURONS_PER_1K.out;
   const inN = (Math.max(1, inputTokens) / 1000) * inRate;
   const outN = (Math.max(1, outputTokens) / 1000) * outRate;
   return Number((inN + outN).toFixed(4));

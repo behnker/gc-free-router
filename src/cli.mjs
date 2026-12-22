@@ -4,8 +4,11 @@ import { AccountsTelemetryCache, formatSubscriptionBucket, saveSubscriptionCalib
 import { VERSION } from "./version.mjs";
 import { AuditStore, DEFAULT_AUDIT_FILE } from "./audit.mjs";
 import {
+  CF_HIGHEST_NEURONS_PER_1K,
+  FREE_ONLY_MODELS,
   PROVIDERS,
   VIRTUAL_MODELS,
+  addableModelId,
   findBilledModel,
   listAllAllowlistedModels,
   providerApiKey,
@@ -685,6 +688,15 @@ async function runAddModel() {
     );
     process.exit(1);
   }
+  const addableId = addableModelId(providerId, resolvedId);
+  if (!addableId) {
+    const free = FREE_ONLY_MODELS[providerId];
+    console.error(
+      `ERROR: '${resolvedId}' is not a model that ${provider.name} lists as free. Free there: ${free?.ids.join(", ")} (${free?.source}, ${free?.checkedOn}). Nothing saved.`
+    );
+    process.exit(1);
+  }
+  resolvedId = addableId;
 
   const ringIdx = rest.indexOf("--ring");
   const ring = ringIdx >= 0 && rest[ringIdx + 1] ? rest[ringIdx + 1] : "coding";
@@ -717,6 +729,11 @@ async function runAddModel() {
   console.log(`PASS: Provisioned '${providerId}/${resolvedId}'${verifiedUpstream ? " (verified live on upstream /models!)" : ""} into ${customFile}`);
   if (slugAlias && slugAlias !== resolvedId) {
     console.log(`  Auto-resolved URL slug '${slugAlias}' -> exact API model ID '${resolvedId}'`);
+  }
+  if (providerId === "cloudflare" && !provider.models.some((m) => m.id === resolvedId && m.neuronsPer1kIn)) {
+    console.log(
+      `  Neuron rate not known: counted at the highest published rate (${CF_HIGHEST_NEURONS_PER_1K.in} in / ${CF_HIGHEST_NEURONS_PER_1K.out} out per 1,000 tokens), so the daily stop comes early for this model.`
+    );
   }
   console.log(`  Gas City virtual waterfall rings: ${entry.rings.join(", ")} | Direct model ID: ${providerId}/${resolvedId}`);
 }

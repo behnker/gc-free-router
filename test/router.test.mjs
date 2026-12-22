@@ -7,8 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createRouterServer } from "../src/server.mjs";
+import { CF_DEFAULT_MAX_TOKENS } from "../src/router.mjs";
 import {
+  addableModelId,
   BILLED_MODELS,
+  CF_HIGHEST_NEURONS_PER_1K,
   estimateCloudflareNeurons,
   findBilledModel,
   inferCriticalEligibility,
@@ -2556,7 +2559,7 @@ test("54. F3 race: reservation never exceeds Cloudflare neuron watermark", async
       GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${nvidiaPort}/v1`,
     },
   });
-  ledger.state.cloudflareNeuronsUsed = 7400; // two requests fit
+  ledger.state.cloudflareNeuronsUsed = 6700; // two requests of 900 in and the default limit out (447) fit
   const port = await startServer(server);
 
   try {
@@ -2745,7 +2748,7 @@ async function spreadRig(
         .trim()
         .split("\n")
         .map((l) => JSON.parse(l)),
-    ask: async (model, { agent = "a", tokens = 5, headers = {}, stream = false, extra = [], signal } = {}) => {
+    ask: async (model, { agent = "a", tokens = 5, headers = {}, stream = false, extra = [], signal, body = {} } = {}) => {
       const resp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
         method: "POST",
         signal,
@@ -2755,6 +2758,7 @@ async function spreadRig(
           stream,
           max_tokens: 700,
           messages: [{ role: "user", content: "x".repeat(tokens * 4) }, ...extra],
+          ...body,
         }),
       });
       let text = "";
@@ -2923,6 +2927,9 @@ test("120. No model with a price above $0 is in a free ring, and a billed one is
   }
 
   const glm = findBilledModel("zai", "glm-5.3-flash");
+  for (const spelling of [" glm-5.3-flash ", "z-ai/GLM-5-3-Flash", "models/ glm-5.3-flash", "z-ai/glm-5.3-flash/ "]) {
+    assert.equal(findBilledModel("zai", spelling), glm, spelling);
+  }
   assert.deepEqual([glm.inputCostPer1MUsd, glm.outputCostPer1MUsd], [0.15, 0.5]);
   for (const m of BILLED_MODELS) {
     assert.ok(m.inputCostPer1MUsd > 0 || m.outputCostPer1MUsd > 0, m.id);
@@ -2946,7 +2953,16 @@ test("120. No model with a price above $0 is in a free ring, and a billed one is
   }
 });
 
-test("121. add-model and the custom models file cannot bring a billed model back as $0", async () => {
+// A provider without a model list. (Port 9 is not refused at once on every machine, see gfr-0j4.)
+async function noModelList(t) {
+  const server = http.createServer((_req, res) => res.writeHead(404).end());
+  const port = await startServer(server);
+  t.after(() => stopServer(server));
+  return `http://127.0.0.1:${port}`;
+}
+
+test("121. add-model and the custom models file cannot bring a billed model back as $0", async (t) => {
+  const upstream = await noModelList(t);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-121-"));
   const customFile = path.join(tmpDir, "freerouter-custom-models.json");
   const env = {
@@ -2954,8 +2970,8 @@ test("121. add-model and the custom models file cannot bring a billed model back
     HOME: tmpDir,
     GC_FREEROUTER_CONFIG_DIR: tmpDir,
     GC_FREEROUTER_ENV_FILE: path.join(tmpDir, ".env"),
-    GC_MOCK_ZAI_BASE_URL: "http://127.0.0.1:9",
-    GC_MOCK_NVIDIA_BASE_URL: "http://127.0.0.1:9",
+    GC_MOCK_ZAI_BASE_URL: upstream,
+    GC_MOCK_NVIDIA_BASE_URL: upstream,
   };
   const cli = (...args) => runScript(process.execPath, ["src/cli.mjs", ...args], env);
   for (const args of [["zai", "glm-5.3-flash"], ["zhipu", "GLM-5-3-Flash"], ["zai", "https://z.ai/glm-5.3-flash"]]) {
@@ -2964,18 +2980,38 @@ test("121. add-model and the custom models file cannot bring a billed model back
     assert.match(r.out, /bills 'glm-5\.3-flash': \$0\.15 in \/ \$0\.5 out per 1M tokens .*Nothing saved/);
     assert.equal(fs.existsSync(customFile), false);
   }
+  const spellings = ["z-ai/glm-5.3-flash", "models/glm-5.3-flash", " glm-5.3-flash ", "https://docs.z.ai/guides/llm/glm-5.3-flash"];
+  for (const [spelling, r] of await Promise.all(spellings.map(async (s) => [s, await cli("add-model", "zai", s)]))) {
+    assert.equal(r.code, 1, `${spelling}: ${r.out}`);
+    assert.match(r.out, /bills 'glm-5\.3-flash'.*Nothing saved/);
+  }
+  // Z.AI bills most of its models: only the ids its price page lists as Free are taken, written as they are there.
+  const notFree = ["glm-5.3", "glm-5.3-flashx", "glm-4.7-flashx", "z-ai/glm-4.6v", "glm-4.7-flash:free"];
+  for (const [id, r] of await Promise.all(notFree.map(async (m) => [m, await cli("add-model", "zai", m)]))) {
+    assert.equal(r.code, 1, `${id}: ${r.out}`);
+    assert.match(r.out, /not a model that .* lists as free.*glm-4\.7-flash, glm-4\.5-flash, glm-4\.6v-flash.*Nothing saved/);
+  }
+  assert.equal(fs.existsSync(customFile), false);
+  assert.equal((await cli("add-model", "zai", "https://docs.z.ai/guides/llm/GLM-4-5-Flash")).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(customFile, "utf8")).models[0].id, "glm-4.5-flash");
+  // Z.AI's prices say nothing about another provider's offer of the same model.
+  for (const id of Object.keys(PROVIDERS).filter((p) => p !== "zai")) {
+    assert.equal(findBilledModel(id, "glm-5.3-flash"), null, id);
+    assert.equal(addableModelId(id, " z-ai/glm-5.3-flash "), "z-ai/glm-5.3-flash", id);
+  }
   assert.equal((await cli("add-model", "nvidia", "z-ai/glm-5.3-flash")).code, 0);
 
   // A file written before this rule, or by hand.
-  const models = ["glm-5.3-flash", "GLM-5.3-Flash", "glm-9-test"].map((id) => ({ providerId: "zai", id, rings: ["coding", "dgk"] }));
+  const ids = ["glm-5.3-flash", "GLM-5.3-Flash", " glm-5.3-flash ", "z-ai/glm-5.3-flash", "glm-5.3", "glm-9-test", "models/GLM-4.5-Flash "];
+  const models = [null, {}, ...ids.map((id) => ({ providerId: "zai", id, rings: ["coding", "dgk"] }))];
   fs.writeFileSync(customFile, JSON.stringify({ models }));
   const listed = JSON.parse((await cli("models", "--json")).out).models.filter((m) => m.providerId === "zai");
-  assert.deepEqual(listed.map((m) => m.id).sort(), ["glm-4.7-flash", "glm-9-test"]);
+  assert.deepEqual(listed.map((m) => m.id).sort(), ["glm-4.5-flash", "glm-4.7-flash"]);
   const script = `import { RING_PRIORITIES, resolveCandidates } from "./src/catalog.mjs";
     resolveCandidates("auto");
     console.log(Object.values(RING_PRIORITIES).flat().filter(([p]) => p === "zai").map(([, m]) => m).sort().join());`;
   const rings = await runScript(process.execPath, ["--input-type=module", "-e", script], env);
-  assert.equal(rings.out.trim(), "glm-4.7-flash,glm-4.7-flash,glm-9-test,glm-9-test");
+  assert.equal(rings.out.trim(), "glm-4.5-flash,glm-4.5-flash,glm-4.7-flash,glm-4.7-flash");
 });
 
 test("122. Cloudflare neuron rates are the published ones", () => {
@@ -2991,6 +3027,157 @@ test("122. Cloudflare neuron rates are the published ones", () => {
   assert.deepEqual(Object.fromEntries(ours), published);
   const glm = PROVIDERS.cloudflare.models.find((m) => m.id === "@cf/zai-org/glm-5.3");
   assert.equal(estimateCloudflareNeurons(glm, 1_000_000, 1_000_000), 527273);
+});
+
+// A Cloudflare that answers as long as it is allowed to, and says what that took.
+const CF_GLM = "cloudflare/@cf/zai-org/glm-5.3";
+const longAnswers = (answerTokens, seen = []) => (_provider, _model, body) => {
+  seen.push(body);
+  const { model, stream, max_tokens, max_completion_tokens, n = 1, ...input } = body;
+  const limit = Math.max(max_tokens ?? 0, max_completion_tokens ?? 0) || Infinity;
+  return { usage: { prompt_tokens: Math.floor(JSON.stringify(input).length / 4), completion_tokens: Math.min(answerTokens, limit) * n } };
+};
+
+test("123. The 9,500 stop holds for long answers, tools, several choices and requests in flight together", async (t) => {
+  const tools = [{ type: "function", function: { name: "f", description: "d".repeat(80000) } }];
+  const cases = [
+    // [model, neurons used before, request, length of the answer, served?]
+    [CF_GLM, 8600, { max_tokens: 16000 }, 16000, false],
+    [CF_GLM, 0, { max_tokens: 30000 }, 30000, false],
+    [CF_GLM, 8600, { max_tokens: undefined }, 8000, false],
+    [CF_GLM, 7000, { max_tokens: undefined }, 8000, true],
+    [CF_GLM, 8600, { max_tokens: undefined, max_completion_tokens: 16000 }, 16000, false],
+    [CF_GLM, 8600, { max_tokens: 100, max_completion_tokens: 16000 }, 16000, false],
+    [CF_GLM, 8600, { max_tokens: 1000, n: 4 }, 1000, false],
+    [CF_GLM, 9200, { tools }, 10, false],
+    [CF_GLM, 9200, { functions: tools }, 10, false],
+    [CF_GLM, 9200, { response_format: { type: "json_schema", json_schema: tools } }, 10, false],
+    [CF_GLM, 2900, { max_tokens: 16000 }, 16000, true],
+    [CF_DEEPSEEK, 9200, { max_tokens: 16000 }, 16000, false],
+    [CF_DEEPSEEK, 7500, { max_tokens: 16000 }, 16000, true],
+  ];
+  const rig = await spreadRig(t, { keys: ["cloudflare"] });
+  for (const [model, before, body, answer, served] of cases) {
+    const name = JSON.stringify([model, before, { ...body, tools: undefined, functions: undefined }]).slice(0, 160);
+    rig.behave = longAnswers(answer);
+    rig.hits.length = 0;
+    rig.ledger.state.cloudflareNeuronsUsed = before;
+    assert.equal((await rig.ask(model, { body })).status, served ? 200 : 503, name);
+    assert.equal(rig.hits.length, served ? 1 : 0, name);
+    const used = rig.ledger.state.cloudflareNeuronsUsed;
+    assert.ok(used <= 9500 && (served ? used > before : used === before), `${name}: ${used} neurons`);
+  }
+
+  // Eight at once, 8,000 tokens (3,200 neurons) each: two fit.
+  const hold = gate();
+  const answer = longAnswers(8000);
+  rig.behave = (...args) => ({ ...answer(...args), hold: hold.promise });
+  rig.hits.length = 0;
+  rig.ledger.state.cloudflareNeuronsUsed = 2900;
+  const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(CF_GLM, { agent: `r${i}`, body: { max_tokens: 8000 } })));
+  await until(() => rig.hits.length >= 2);
+  hold.open();
+  assert.equal((await all).filter((r) => r.status === 200).length, 2);
+  assert.equal(rig.hits.length, 2);
+  assert.ok(rig.ledger.state.cloudflareNeuronsUsed <= 9500, `${rig.ledger.state.cloudflareNeuronsUsed} neurons`);
+  assert.equal(rig.ledger.reservedNeurons, 0);
+});
+
+test("124. Cloudflare always gets the output limit that was reserved; other providers get the request unchanged", async (t) => {
+  const seen = [];
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], behave: longAnswers(10, seen) });
+  const limits = () => [seen.at(-1).max_tokens, seen.at(-1).max_completion_tokens];
+  for (const none of [undefined, null, 0, -1, "many"]) {
+    assert.equal((await rig.ask(CF_DEEPSEEK, { body: { max_tokens: none } })).status, 200);
+    assert.deepEqual(limits(), [CF_DEFAULT_MAX_TOKENS, undefined], String(none));
+  }
+  await rig.ask(CF_DEEPSEEK, { body: { max_tokens: 9000 } });
+  assert.deepEqual(limits(), [9000, undefined]);
+  await rig.ask(CF_DEEPSEEK, { body: { max_tokens: -1, max_completion_tokens: "9000" } });
+  assert.deepEqual(limits(), [undefined, 9000]);
+  await rig.ask(CF_DEEPSEEK, { stream: true, body: { max_tokens: undefined } });
+  assert.deepEqual(limits(), [CF_DEFAULT_MAX_TOKENS, undefined]);
+  await rig.ask("nvidia/z-ai/glm-5.3-flash", { body: { max_tokens: undefined } });
+  assert.deepEqual(limits(), [undefined, undefined]);
+  await rig.ask("nvidia/z-ai/glm-5.3-flash", { body: { max_tokens: -1 } });
+  assert.deepEqual(limits(), [-1, undefined]);
+
+  // An answer without usage figures is booked at what was reserved.
+  rig.behave = () => ({});
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  await rig.ask(CF_DEEPSEEK, { body: { max_tokens: 16000 } });
+  assert.ok(rig.ledger.state.cloudflareNeuronsUsed >= 16 * 109.091, `${rig.ledger.state.cloudflareNeuronsUsed} neurons`);
+});
+
+test("125. A Cloudflare model without a known rate is counted at the highest published rate", async (t) => {
+  // The highest text rates on https://developers.cloudflare.com/workers-ai/platform/pricing/ (2026-12-22), per 1M tokens:
+  // 127273 in (glm-5.3) and 606061 out (llama-2-7b-chat-fp16).
+  assert.deepEqual(CF_HIGHEST_NEURONS_PER_1K, { in: 127.273, out: 606.061 });
+  assert.equal(estimateCloudflareNeurons({}, 1_000_000, 1_000_000), 733334);
+  for (const m of PROVIDERS.cloudflare.models) {
+    assert.ok(m.neuronsPer1kIn <= CF_HIGHEST_NEURONS_PER_1K.in && m.neuronsPer1kOut <= CF_HIGHEST_NEURONS_PER_1K.out, m.id);
+  }
+
+  const models = PROVIDERS.cloudflare.models;
+  const unknown = { id: "@cf/meta/llama-2-7b-chat-fp16", rings: ["coding"], inputCostUsd: 0, outputCostUsd: 0 };
+  models.push(unknown);
+  t.after(() => models.splice(models.indexOf(unknown), 1));
+  const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ usage: { prompt_tokens: 1000, completion_tokens: 2000 } }) });
+  let served = 0;
+  const ask = () => rig.ask(`cloudflare/${unknown.id}`, { tokens: 1000, body: { max_tokens: 2000 } });
+  while (served < 50 && (await ask()).status === 200) served += 1;
+  assert.equal(served, 7);
+  const published = served * (71.4 + 2 * 606.061); // no more than this is billed for llama-2-7b-chat-fp16
+  assert.ok(published <= 9500, `${published} neurons by the published rates`);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-125-"));
+  const env = {
+    PATH: process.env.PATH,
+    HOME: tmpDir,
+    GC_FREEROUTER_CONFIG_DIR: tmpDir,
+    GC_FREEROUTER_ENV_FILE: path.join(tmpDir, ".env"),
+    GC_MOCK_CLOUDFLARE_BASE_URL: await noModelList(t),
+  };
+  const added = await runScript(process.execPath, ["src/cli.mjs", "add-model", "cloudflare", "@cf/moonshotai/kimi-k2.6"], env);
+  assert.equal(added.code, 0, added.out);
+  assert.match(added.out, /Neuron rate not known: counted at the highest published rate \(127\.273 in \/ 606\.061 out/);
+});
+
+test("126. A model with a price is skipped by every free ring and refused by name, even when it is in both lists", async (t) => {
+  const models = PROVIDERS.nvidia.models;
+  const rings = Object.values(RING_PRIORITIES);
+  for (const [inputCostUsd, outputCostUsd] of [[0.15, 0], [0, 0.5]]) {
+    const priced = { id: "test/priced", rings: ["coding"], tierClass: "frontier", criticalEligible: true, inputCostUsd, outputCostUsd };
+    models.unshift(priced);
+    for (const pairs of rings) pairs.unshift(["nvidia", priced.id]);
+    try {
+      const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false });
+      for (const virtual of ["gc-free-coding", "gc-free-patrol", "gc-free-private", "gc-free-private-patrol", "gc-free-dgk", "gc-critical"]) {
+        const { candidates } = resolveCandidates(virtual);
+        assert.ok(candidates.length > 0 && !candidates.some((c) => c.model === priced), virtual);
+        assert.equal((await rig.ask(virtual)).status, 200, virtual);
+      }
+      const byName = await rig.ask("nvidia/test/priced");
+      assert.deepEqual([byName.status, byName.error.code], [403, "PAID_MODEL_BLOCKED"]);
+      assert.ok(rig.hits.length > 0 && !rig.hits.includes("nvidia/test/priced"), rig.hits.join());
+    } finally {
+      models.splice(models.indexOf(priced), 1);
+      for (const pairs of rings) pairs.splice(pairs.findIndex(([, m]) => m === priced.id), 1);
+    }
+  }
+});
+
+test("127. A request that does not fit under the stop is skipped by the check before the reservation", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"] });
+  rig.ledger.state.cloudflareNeuronsUsed = 9499;
+  let reservations = 0;
+  const reserve = rig.ledger.reserveCloudflareNeurons;
+  rig.ledger.reserveCloudflareNeurons = (...args) => ((reservations += 1), reserve.apply(rig.ledger, args));
+  const r = await rig.ask(CF_DEEPSEEK);
+  assert.equal(r.status, 503);
+  assert.match(r.error.failoverTrail.join(), /:skipped\(neuron-watermark-9499\/9500\)/);
+  assert.equal((await rig.ask("gc-free-patrol")).status, 200);
+  assert.equal(reservations, 0);
 });
 
 test("62. Patrol floor is the ring's own: fast models share the load although the frontier entry is listed first", async (t) => {
