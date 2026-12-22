@@ -171,6 +171,23 @@ test("strict stops instead of using another model, and says why", async (t) => {
   assert.ok(![ULTRA, KIMI].includes(fallback.by));
 });
 
+test("strict also stops when the request is too big for the preferred model, or it has no request left", async (t) => {
+  const SMALL = "nvidia/qwen/qwen2.5-coder-32b-instruct"; // 32,768 tokens
+  for (const spread of ["1", "0"]) {
+    const r = await router(t, { env: { GC_ROUTER_SPREAD: spread }, policy: { preferences: { prefer: [SMALL], strict: true } } });
+    const big = await r.ask({ content: tokens(34000) });
+    assert.deepEqual([big.status, big.code], [503, "PREFERRED_MODEL_UNAVAILABLE"]);
+    assert.match(big.json.error.message, /qwen2\.5-coder-32b-instruct cannot take a request this big/);
+    Object.assign(r.ledger.state.providers.nvidia, { remainingRequestsHeader: "0", remainingRequestsModel: split(SMALL)[1], resetRequestsAtMs: Date.now() + 60_000 });
+    const none = await r.ask();
+    assert.deepEqual([none.status, none.code], [503, "PREFERRED_MODEL_UNAVAILABLE"]);
+    assert.match(none.json.error.message, /was out of allowance/);
+    assert.deepEqual(r.asked, [], "nobody was asked");
+    r.ledger.state.providers.nvidia.resetRequestsAtMs = Date.now() - 1;
+    assert.equal((await r.ask()).by, SMALL);
+  }
+});
+
 test("the privacy rule wins over preferences", async (t) => {
   const r = await router(t, { policy: { requireNoDataTraining: true } });
   const refused = (preferences, project = "shop") => assert.throws(() => r.policyStore.setPolicy(project, { preferences }), (e) => e.code === "PREFERENCE_AGAINST_PRIVACY" && /may train on your data/.test(e.message));

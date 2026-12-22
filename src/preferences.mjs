@@ -178,10 +178,9 @@ export function refuseOpenModelChoice(prefs, modelId, body) {
 }
 
 // Puts the preferred models that can answer now in front, in the order given. `skips` says why the others wait.
-// With strict, no other model is left in the list. `wholeCatalogue`: also preferred models from outside the ring count.
+// With strict, only those are left in the list. `wholeCatalogue`: also preferred models from outside the ring count.
 export function orderByPreference({ prefs, candidateList, wholeCatalogue, isPrivate, isStrongEnough, fitsContext, hasAllowance, precheck }) {
   const first = [];
-  const later = []; // may be tried, but not ahead of others
   const skips = [];
   for (const id of prefs.prefer) {
     const hit = findModel(id);
@@ -204,12 +203,11 @@ export function orderByPreference({ prefs, candidateList, wholeCatalogue, isPriv
       (!hasAllowance(candidate) ? "skipped(headroom)" : null);
     if (skip) {
       skips.push({ id, candidate, skip });
-      later.push(candidate);
     } else {
       first.push(candidate);
     }
   }
-  const others = prefs.strict ? later : candidateList.filter((c) => !first.some((f) => f.provider === c.provider && f.model === c.model));
+  const others = prefs.strict ? [] : candidateList.filter((c) => !first.some((f) => f.provider === c.provider && f.model === c.model));
   return { first, skips, ordered: [...first, ...others] };
 }
 
