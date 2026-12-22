@@ -57,9 +57,9 @@ const pointsOf = (r, item) => itemOf(r, item).points;
 
 // ---------- fixtures ----------
 
-const REVISION = { design: 2, build: 2, test: 3, video: 3, showcase: 2, promo: 3 };
+const REVISION = { design: 2, build: 2, test: 4, video: 4, showcase: 2, promo: 4 };
 
-test("fixtures of part 2: points add up to 100, revisions (design 2, build 2, test 3, video 3), the facts of the press release", () => {
+test("fixtures of part 2: points add up to 100, revisions (design 2, build 2, test 4, video 4), the facts of the press release", () => {
   const press = fx("press").facts;
   for (const name of ["design", "build", "test", "video"]) {
     const f = fx(name);
@@ -326,6 +326,7 @@ test("build: a Rust module that does not compile, a page that does not load, a b
   const broken = await build(buildAnswer(), { page: async () => { throw new BrowserFailure("Chrome closed the connection"); } });
   assert.match(buildToolProblem(broken.checks), /headless Chrome/);
   assert.equal(buildToolProblem((await build(buildAnswer(), { cargo: async () => ({ ok: false, tool_missing: "cargo" }) })).checks), "cargo: cargo is missing");
+  assert.equal(buildToolProblem({ cargo: { ok: true }, wasm: { ok: false, tool_missing: "the sandbox did not start: exit 1" } }), "wasm: the sandbox did not start: exit 1");
   assert.equal(buildToolProblem(rust.checks), null, "a compile error is the answer's fault, not the tool's");
 });
 
@@ -644,6 +645,28 @@ test("runner: when a tool breaks during the checks the answer is kept and checke
   });
 });
 
+test("runner: a busy host costs no points: a render or a test run that was cut off is set aside and checked again without a request", async () => {
+  await withRouter(async (seen) => {
+    const dir = tmp("busy-host");
+    const slow = async (...a) => ({ ...(await goodRender()(...a)), loadError: "while rendering frame 149: too slow", tooSlow: "frame 149 took more than the 5 s a frame may take, 3 times (load 58 on 12 processors)" });
+    const fine = { code: 0, timedOut: false, tests: 4, pass: 4, fail: 0, skipped: 0, todo: 0, planned: 4, output: "" };
+    const failed = { ...fine, code: 1, pass: 3, fail: 1 };
+    const result = (cut) => async ({ name, expected }) => {
+      if (!/on-fault/.test(name)) return { ...fine, name, passed: true, ...(name.startsWith("hidden") ? { tests: expected, pass: expected } : {}) };
+      return cut ? { name, passed: false, code: null, timedOut: true, tests: null, pass: null, fail: null, output: "" } : { ...failed, name, passed: false };
+    };
+    await go(dir, ["test", "video"], mockOpts({ render: slow, runTest: result(true) }));
+    const [t, v] = ["test", "video"].map((stage) => resultOf(dir, stage));
+    for (const r of [t, v]) assert.deepEqual([r.status, r.recheck, r.score], ["not finished", true, undefined], r.reason);
+    assert.match(t.reason, /could not be checked: the tests ran on the reference version, but a run \(model-tests-on-fault\d\) was stopped after the time limit/);
+    assert.match(v.reason, /could not be checked: the host was too busy: frame 149 took more than the 5 s a frame may take, 3 times \(load 58/);
+    assert.equal(seen.length, 2);
+    await go(dir, ["test", "video"], mockOpts({ runTest: result(false) }));
+    for (const stage of ["test", "video"]) assert.deepEqual([resultOf(dir, stage).status, resultOf(dir, stage).score], ["ok", 100], stage);
+    assert.equal(seen.length, 2, "no new request");
+  });
+});
+
 test("runner: the plan counts one request for each new stage", () => {
   const dir = tmp("plan");
   const plan = planRun({ dir, models: [M], stages: STAGES, maxRequests: 30 });
@@ -706,7 +729,7 @@ test("report: the new stages in results.json and the summary; chained outputs ap
     const results = buildResultsJson(dir);
     const m = results.models[0];
     for (const stage of [...PART2_STAGES, ...CHAINED_STAGES]) assert.equal(m.stageResults[stage].status, "ok", stage);
-    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [2, 2, 3, 3]);
+    assert.deepEqual(["design-v1", "build-v1", "test-v1", "video-v1"].map((id) => results.fixture_revision[id]), [2, 2, 4, 4]);
     const md = writeSummary(dir, results);
     assert.match(md, /\| Design \| Build \| Test \| Release video \|/);
     assert.match(md, /## Made from its own answers \(not scored\)/);

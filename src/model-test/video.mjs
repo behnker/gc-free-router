@@ -4,9 +4,10 @@
 // function of what they recorded.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { BrowserFailure, launchBrowser } from "./chrome.mjs";
+import { BrowserFailure, TimeLimit, launchBrowser } from "./chrome.mjs";
 import { contrastRatio, over, parseCssColour } from "./colour.mjs";
 import { fileFormatText, filesInAnswer } from "./files.mjs";
 import { extractFirstJsonObject, isObject, normText, stripOuterFence } from "./normalize.mjs";
@@ -52,9 +53,15 @@ export function buildVideoPrompt(fixture, brief = defaultVideoBrief(fixture)) {
   ].join("\n");
 }
 
-const SEEK = (t) => `(async () => {
+// A seek that only waits (for a timer, for something that never comes) is the page's own
+// fault, also on a busy host: the page says so itself, after the limit.
+const SEEK = (t, limitMs) => `(async () => {
   const t = ${Number(t)};
-  if (typeof window.seek === "function") await window.seek(t);
+  if (typeof window.seek === "function") {
+    let timer;
+    const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("window.seek was still waiting after ${limitMs / 1000} s")), ${Number(limitMs)}); });
+    try { await Promise.race([window.seek(t), late]); } finally { clearTimeout(timer); }
+  }
   if (document.fonts) await document.fonts.ready;
   for (const a of document.getAnimations()) { try { a.pause(); a.currentTime = t * 1000; } catch (e) {} }
   await new Promise((r) => requestAnimationFrame(() => r()));
@@ -378,9 +385,26 @@ async function probeSeconds(ffprobe, file) {
 }
 
 // The time a render may take: in all (frames and the reading of every scene), and for
-// one frame (seek and screenshot). A frame that takes longer stops the render.
+// one frame (seek and screenshot). A frame that takes longer is tried again, and stops
+// the render when it stays too slow.
 export const RENDER_BUDGET_MS = 240_000;
-export const FRAME_LIMIT_MS = 1500;
+export const FRAME_LIMIT_MS = 5000;
+export const FRAME_TRIES = 3;
+// A render that is too slow is held against the page only if the page itself had the
+// processor for this share of the time. Otherwise the host was busy: no score, and the
+// answer is checked again.
+export const PAGE_BUSY_SHARE = 0.8;
+
+class TooSlow extends Error {}
+
+// What a render that was too slow says, and whether the host is to blame: `share` is the
+// part of that time that the page itself worked.
+export function tooSlow(message, share) {
+  const known = Number.isFinite(share);
+  const err = new TooSlow(`${message}${known ? `; the page itself worked for ${Math.round(share * 100)}% of that time` : ""}`);
+  err.host = !(known && share >= PAGE_BUSY_SHARE);
+  return err;
+}
 
 // Opens the page, renders it, and reads it at the middle of every scene.
 export async function renderVideo(folder, scenes, fixture, { chrome = findChrome(), ff = findFfmpeg(), outFile, budgetMs = RENDER_BUDGET_MS, frameMs = FRAME_LIMIT_MS } = {}) {
@@ -392,29 +416,57 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
   try {
     browser = await launchBrowser({ chrome });
     const page = await browser.newPage({ width, height, origin: server.origin });
-    const out = { loadError: null, frames: 0, distinct: 0, mp4: null, seconds: null, encodeError: null, mids: [] };
+    const out = { loadError: null, tooSlow: null, frames: 0, distinct: 0, mp4: null, seconds: null, encodeError: null, mids: [] };
     try {
       await page.goto(`${server.origin}/video.html`, { timeoutMs: 20_000 });
     } catch (err) {
       out.loadError = err.message;
     }
+    const renderStart = Date.now();
+    const cpuAtStart = out.loadError ? 0 : await page.cpuSeconds();
+    const overall = async () => tooSlow(`the render took more than the ${budgetMs / 1000} s it may take in all`, ((await page.cpuSeconds()) - cpuAtStart) * 1000 / (Date.now() - renderStart));
+    const slow = (err) => {
+      if (err instanceof TooSlow && err.host) out.tooSlow ??= `${err.message} (load ${os.loadavg()[0].toFixed(0)} on ${os.availableParallelism()} processors)`;
+    };
+    // Runs `work`, again if it was too slow, and gives its value. The tries after the
+    // first are measured, for the share of the time that the page itself worked.
+    const inTime = async (what, work) => {
+      const spent = { ms: 0, cpu: 0 };
+      for (let n = 1; ; n += 1) {
+        const cpu = n > 1 ? await page.cpuSeconds() : 0;
+        const t0 = Date.now();
+        try {
+          const value = await work();
+          if (Date.now() - t0 <= frameMs) return value;
+        } catch (err) {
+          if (!(err instanceof TimeLimit)) throw err;
+        }
+        if (overBudget()) throw await overall();
+        if (n > 1) {
+          spent.ms += Date.now() - t0;
+          spent.cpu += ((await page.cpuSeconds()) - cpu) * 1000;
+        }
+        if (n === FRAME_TRIES) throw tooSlow(`${what} took more than the ${frameMs / 1000} s a frame may take, ${n} times`, spent.cpu / spent.ms);
+      }
+    };
     const total = Math.min(scenes.reduce((a, s) => a + s.duration, 0), fixture.duration_seconds.max + 5);
     if (!out.loadError && total > 0) {
       const enc = encode(ff.ffmpeg, fps, outFile);
       const hashes = new Set();
       try {
         for (let i = 0; i < Math.round(total * fps); i += 1) {
-          const t0 = Date.now();
-          await page.evaluate(SEEK(i / fps), { timeoutMs: frameMs });
-          const shot = await page.screenshot({ format: "jpeg", quality: 92 });
-          if (Date.now() - t0 > frameMs) throw new Error(`frame ${i} took ${((Date.now() - t0) / 1000).toFixed(1)} s, more than the ${frameMs / 1000} s a frame may take`);
-          if (overBudget()) throw new Error(`the render took more than the ${budgetMs / 1000} s it may take in all`);
+          const shot = await inTime(`frame ${i}`, async () => {
+            await page.evaluate(SEEK(i / fps, frameMs), { timeoutMs: frameMs });
+            return page.screenshot({ format: "jpeg", quality: 92 });
+          });
+          if (overBudget()) throw await overall();
           hashes.add(crypto.createHash("sha1").update(shot).digest("hex"));
           await enc.write(shot);
           out.frames += 1;
         }
       } catch (err) {
         if (err instanceof BrowserFailure && /closed the connection/.test(err.message)) throw err;
+        slow(err);
         out.loadError = `while rendering frame ${out.frames}: ${err.message}`;
       }
       const e = await enc.end();
@@ -426,21 +478,20 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
       }
       for (const s of scenes) {
         const mid = s.start + s.duration / 2;
-        if (overBudget()) {
-          out.mids.push({ scene: s.id, time: mid, error: `not read: the render took more than the ${budgetMs / 1000} s it may take in all`, items: [] });
-          continue;
-        }
+        const seekMid = () => inTime(`the middle of scene ${s.id}`, () => page.evaluate(SEEK(mid, frameMs), { timeoutMs: frameMs }));
         try {
-          await page.evaluate(SEEK(mid), { timeoutMs: 5000 });
+          if (overBudget()) throw await overall();
+          await seekMid();
           const probe = await page.evaluateIsolated(PROBE(s.id));
           const drawn = await page.drawnFonts("globalThis.__gcJudgeItems", probe.items.length);
           probe.items.forEach((it, k) => { it.drawn = drawn[k]; });
           await page.evaluateIsolated(HIDE_TEXT);
-          await page.evaluate(SEEK(mid), { timeoutMs: 5000 });
+          await seekMid();
           const bg = decodePng(await page.screenshot());
           await page.evaluateIsolated(SHOW_TEXT);
           out.mids.push({ scene: s.id, time: mid, sceneVisible: probe.sceneVisible, items: probe.items.map((it) => ({ ...it, contrast: textContrast(it, bg, fixture.text.contrast) })), painted: probe.painted, faces: probe.faces, frame: probe.frame });
         } catch (err) {
+          slow(err);
           out.mids.push({ scene: s.id, time: mid, error: err.message, items: [] });
         }
       }
@@ -575,6 +626,8 @@ export function slimVideoChecks(checks) {
   return { ...checks, render: { ...checks.render, mids } };
 }
 
+// The host's fault, not the answer's: no score, the answer is checked again.
 export function videoToolProblem(checks) {
-  return checks.render?.browserFailure ? `headless Chrome: ${checks.render.browserFailure}` : null;
+  if (checks.render?.browserFailure) return `headless Chrome: ${checks.render.browserFailure}`;
+  return checks.render?.tooSlow ? `the host was too busy: ${checks.render.tooSlow}` : null;
 }

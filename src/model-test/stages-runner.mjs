@@ -13,7 +13,7 @@ import { scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } 
 import { buildBuildPrompt, buildToolProblem, checkBuild, ensureToolchain, scoreBuild } from "./build.mjs";
 import { promoBrief, showcaseBrief } from "./chain.mjs";
 import { buildDesignPrompt, extractDesign, scoreDesign } from "./design.mjs";
-import { buildTestPrompt, checkTestStage, scoreTestStage } from "./testing.mjs";
+import { buildTestPrompt, checkTestStage, scoreTestStage, testToolProblem } from "./testing.mjs";
 import { missingTools } from "./tools.mjs";
 import { buildVideoPrompt, checkVideo, gcdsFontsMissing, scoreVideo, slimVideoChecks, videoSourceText, videoToolProblem } from "./video.mjs";
 
@@ -248,6 +248,7 @@ function runTestStage(ctx) {
     prompt: () => buildTestPrompt(fixture),
     check: (text, workDir) => checkTestStage(text, fixture, { workDir, ...(ctx.opts.runTest ? { runTest: ctx.opts.runTest } : {}) }),
     score: (checks) => scoreTestStage(checks, fixture),
+    toolProblem: testToolProblem,
   });
 }
 

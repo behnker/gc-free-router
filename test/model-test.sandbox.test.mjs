@@ -12,16 +12,16 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CHROME_FLAGS, PROFILE_PREFIX, launchBrowser, removeStaleProfiles, requestAllowed } from "../src/model-test/chrome.mjs";
+import { CHROME_FLAGS, PROFILE_PREFIX, TimeLimit, launchBrowser, removeStaleProfiles, requestAllowed } from "../src/model-test/chrome.mjs";
 import { buildTools, bundleInputsOutside, checkPage, ensureToolchain, importAllowed, importsOf, lockMismatch, rustBanned, scoreBuild } from "../src/model-test/build.mjs";
 import { jsCode } from "../src/model-test/lex.mjs";
 import { solidPng, decodePng } from "../src/model-test/png.mjs";
 import { boxArgs, boxAvailable, plainEnv } from "../src/model-test/sandbox.mjs";
 import { STRICT_CSP, serveFolder } from "../src/model-test/serve.mjs";
 import { loadFixture } from "../src/model-test/stages.mjs";
-import { checkTestStage, disguise, readFixtureFile, runOneTest, runPassed, scoreTestStage, tapCounts, testCodeProblems } from "../src/model-test/testing.mjs";
-import { findCargo, findChrome, findFfmpeg, run, runSandboxedNode } from "../src/model-test/tools.mjs";
-import { VIDEO_CSP, checkVideo, fontProblems, layoutProblems, renderVideo, scoreVideo, textContrast } from "../src/model-test/video.mjs";
+import { RUNS_PER_VERSION, buildTestPrompt, checkTestStage, disguise, readFixtureFile, runOneTest, runPassed, scoreTestStage, tapCounts, testCodeProblems, testToolProblem } from "../src/model-test/testing.mjs";
+import { findCargo, findChrome, findFfmpeg, keptOutput, run, runSandboxedNode, runSandboxedPair } from "../src/model-test/tools.mjs";
+import { FRAME_LIMIT_MS, VIDEO_CSP, checkVideo, fontProblems, layoutProblems, renderVideo, scoreVideo, textContrast, tooSlow, videoToolProblem } from "../src/model-test/video.mjs";
 import { Objects } from "../src/model-test/apart/link.mjs";
 import { withoutHome } from "../src/model-test/report.mjs";
 
@@ -66,6 +66,21 @@ async function listener() {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return { hits, port: server.address().port, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
+
+// the processes that `match` says yes to, given their command line and their /proc folder
+const processes = (match) => fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => {
+  try {
+    return match(fs.readFileSync(`/proc/${p}/cmdline`, "utf8"), `/proc/${p}`);
+  } catch {
+    return false;
+  }
+}).map(Number);
+const inGroup = (pgid) => processes((_, dir) => fs.readFileSync(`${dir}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[2] === String(pgid));
+const until = async (ok, ms) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (ok()) return true;
+  return ok();
+};
+const sourceUrl = (f) => JSON.stringify(new URL(`../src/model-test/${f}`, import.meta.url).href);
 
 const box = boxAvailable();
 const chrome = findChrome();
@@ -165,22 +180,11 @@ test("box: /run holds nothing of the host, so no socket of a service of the host
 });
 
 test("box: what runs in it ends when the runner is killed, however that is done", { skip: noBox }, async () => {
-  const inBox = (mark) => fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => {
-    try {
-      return fs.readFileSync(`/proc/${p}/cmdline`, "utf8") === `sleep\0${mark}\0`;
-    } catch {
-      return false;
-    }
-  }).map(Number);
-  const until = async (ok, ms) => {
-    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (ok()) return true;
-    return ok();
-  };
+  const inBox = (mark) => processes((line) => line === `sleep\0${mark}\0`);
   const dir = tmp("orphan");
-  const url = (f) => JSON.stringify(new URL(`../src/model-test/${f}`, import.meta.url).href);
   fs.writeFileSync(path.join(dir, "runner.mjs"), `
-    import { run } from ${url("tools.mjs")};
-    import { plainEnv } from ${url("sandbox.mjs")};
+    import { run } from ${sourceUrl("tools.mjs")};
+    import { plainEnv } from ${sourceUrl("sandbox.mjs")};
     await run("sleep", [process.argv[2]], { cwd: "/", env: plainEnv("/"), timeoutMs: 90_000, box: { keep: [] } });
   `);
   for (const [i, signal] of ["SIGINT", "SIGTERM", "SIGKILL"].entries()) {
@@ -195,6 +199,55 @@ test("box: what runs in it ends when the runner is killed, however that is done"
       for (const pid of inBox(mark)) process.kill(pid, "SIGKILL");
     }
   }
+});
+
+test("box: the limits hold for the program, it gets no new privileges, and /dev/shm is empty", { skip: noBox }, async () => {
+  const dir = tmp("limits");
+  const shm = `/dev/shm/gfr-mts-${process.pid}`;
+  fs.writeFileSync(shm, "CANARY-SHM");
+  try {
+    const limits = { memoryBytes: 512 * 1024 ** 2, cpuSeconds: 7, processes: 33, fileBytes: 4096, openFiles: 55 };
+    const r = await run("/bin/sh", ["-c", "cat /proc/self/limits; grep NoNewPrivs /proc/self/status; echo \"shm [$(ls -A /dev/shm)]\""], { cwd: dir, env: plainEnv(dir), box: { keep: [{ path: dir }], limits } });
+    for (const [name, n] of [["Max cpu time", 7], ["Max data size", 512 * 1024 ** 2], ["Max processes", 33], ["Max file size", 4096], ["Max open files", 55]]) assert.match(r.out, new RegExp(`^${name}\\s+${n}\\s+${n}\\s`, "m"), name);
+    assert.match(r.out, /^NoNewPrivs:\s+1$/m);
+    assert.match(r.out, /^shm \[\]$/m);
+  } finally {
+    fs.rmSync(shm);
+  }
+});
+
+test("box: a box that could not be made is told apart from a program that failed", { skip: noBox }, async () => {
+  const dir = tmp("no-box");
+  const go = (cwd, script) => run("/bin/sh", ["-c", script], { cwd, env: plainEnv(dir), box: { keep: [{ path: dir }] } });
+  const failed = await go(dir, "echo said >&2; exit 3");
+  assert.deepEqual([failed.code, failed.boxMissing, failed.err], [3, undefined, "said\n"], "the box's own first line is taken out");
+  const none = await go(path.join(dir, "not-there"), "echo ran");
+  assert.equal(none.boxMissing, true);
+  assert.doesNotMatch(none.out, /ran/);
+  assert.match(none.err, /^the sandbox did not start: /);
+});
+
+test("box: the module's process ends with the tests, also when it does not want to", { skip: noBox }, async () => {
+  const [tests, module] = [tmp("pair-a"), tmp("pair-b")];
+  fs.writeFileSync(path.join(tests, "t.mjs"), 'import fs from "node:fs";\nfor (;;) { try { fs.readSync(4, Buffer.alloc(1)); break; } catch (e) { if (e.code !== "EAGAIN") throw e; } }\nconsole.log("done");\n');
+  fs.writeFileSync(path.join(module, "m.mjs"), 'import fs from "node:fs";\nfs.writeSync(3, "x");\nfor (;;);\n');
+  const t0 = Date.now();
+  const r = await runSandboxedPair({ dir: tests, args: ["t.mjs"] }, { dir: module, args: ["m.mjs"] }, { timeoutMs: 40_000 });
+  assert.match(r.out, /done/, r.err);
+  assert.equal(r.boxMissing, undefined);
+  assert.ok(Date.now() - t0 < 30_000, `the pair took ${Date.now() - t0} ms: the module ran on to its time limit`);
+});
+
+test("output: of a very long one the start and the end are kept", async () => {
+  const k = keptOutput(20);
+  for (const c of ["0123456", "789abcdef", "ghijklmnopq", "rstuvwxyz"]) k.add(c);
+  assert.equal(k.text(), "0123456789\n[output cut here]\nqrstuvwxyz");
+  const short = keptOutput(20);
+  for (const c of ["0123456789", "abcdefghij"]) short.add(c);
+  assert.equal(short.text(), "0123456789abcdefghij");
+  const r = await run(process.execPath, ["-e", 'console.log("FIRST"); for (let i = 0; i < 12000; i++) console.log("line " + i + " some debugging output here"); console.log("LAST")']);
+  assert.match(r.out, /^FIRST\n[\s\S]*\nLAST\n$/);
+  assert.ok(r.out.length < 201_000);
 });
 
 test("time limit: the whole process group is killed, not only the program started", async () => {
@@ -445,13 +498,7 @@ test("Chrome: a closed browser leaves no profile folder; old ones of this module
   const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
   const page = await b.newPage({ origin: "http://127.0.0.1:1" });
   await page.evaluate("1 + 1");
-  const group = () => fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => {
-    try {
-      return fs.readFileSync(`/proc/${p}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[2] === String(b.pid);
-    } catch {
-      return false;
-    }
-  });
+  const group = () => inGroup(b.pid);
   assert.ok(group().length > 1, "Chrome and its helpers are in one process group");
   await b.close();
   // close() resolves only once Chrome is gone: no process of its group is left to write the profile
@@ -517,7 +564,7 @@ test("test stage: the model's tests see a disguised module that behaves the same
     assert.equal(await on(texts[0]), true, `${id} on the reference`);
     for (const other of ids) assert.equal(await on(texts[1 + ids.indexOf(other)]), other !== id, `${id} on ${other}`);
   }
-  assert.deepEqual(tapCounts("# tests 99\n# pass 99\n# fail 0\nok 1\n# tests 3\n# pass 2\n# fail 1\n"), { tests: 3, pass: 2, fail: 1 });
+  assert.deepEqual(tapCounts("1..99\n# tests 99\n# pass 99\n# fail 0\nok 1\n    1..7\n1..2\n# tests 3\n# pass 1\n# fail 1\n# skipped 1\n# todo 0\n"), { tests: 3, pass: 1, fail: 1, skipped: 1, todo: 0, planned: 2 });
 });
 
 // ---------- Test stage: answers that cheat ----------
@@ -533,9 +580,10 @@ test("test stage: a run passes only with a complete report, not with exit code 0
   assert.equal(runPassed(good, 3), true);
   for (const [why, change] of [
     ["no report", { tests: null, pass: null, fail: null }], ["no tests", { tests: 0, pass: 0 }], ["too few", { tests: 2, pass: 2 }],
-    ["one skipped", { pass: 2 }], ["one failed", { pass: 2, fail: 1 }], ["a failure beside full marks", { fail: 1 }],
+    ["one missing", { pass: 2 }], ["one skipped, too few left", { pass: 2, skipped: 1 }], ["one todo, too few left", { pass: 2, todo: 1 }], ["no box", { boxMissing: true }], ["one failed", { pass: 2, fail: 1 }], ["a failure beside full marks", { fail: 1 }],
     ["exit code", { code: 1 }], ["time limit", { timedOut: true }],
   ]) assert.equal(runPassed({ ...good, ...change }, 3), false, why);
+  assert.equal(runPassed({ ...good, tests: 5, skipped: 1, todo: 1 }, 3), true, "skipped and todo tests are left out");
   assert.equal(runPassed({ ...good, tests: 0, pass: 0 }, 0), false, "never without a test");
 });
 
@@ -568,6 +616,137 @@ test("test stage: an unfixed module gets no point for a fix by ending the proces
     // a module that is gone keeps no behaviour either
     if (code.includes("process.exit(0)")) assert.equal(pointsOf(r, "unchanged_behaviour_kept"), 0, name);
   }
+});
+
+// ---------- Test stage: luck, the clock, a busy host ----------
+
+// Stand-in runs: `outcome(version, n)` gives what the n-th run of a version changes about a pass.
+const PASS = { code: 0, timedOut: false, tests: 4, pass: 4, fail: 0, skipped: 0, todo: 0, planned: 4 };
+const FAIL = { code: 1, pass: 3, fail: 1 };
+const NO_REPORT = { tests: null, pass: null, fail: null, skipped: null, todo: null, planned: null };
+const CUT = { ...NO_REPORT, code: null, timedOut: true };
+const FAULTS = ["fault1", "fault2", "fault3"];
+const CAUGHT = FAULTS.map((f) => `${f}_caught`);
+async function staged(outcome, { answer = testAnswer(`${HEAD}test("x", () => {});`), order } = {}) {
+  const seen = [];
+  const runTest = async ({ name, expected, moduleText }) => {
+    const hidden = name.startsWith("hidden");
+    const version = name.replace("model-tests-on-", "");
+    const n = seen.filter((s) => s.version === version).length;
+    seen.push({ version, moduleText });
+    const r = { ...PASS, ...(hidden ? { tests: expected, pass: expected } : {}), ...outcome(version, n) };
+    return { name, ...r, passed: runPassed(r, expected), output: "" };
+  };
+  const checks = await checkTestStage(answer, fx("test"), { workDir: "/not/used", runTest, ...(order ? { order } : {}) });
+  return { checks, seen, r: scoreTestStage(checks, fx("test")) };
+}
+const onFaults = (change) => (version, n) => (version.startsWith("fault") ? (typeof change === "function" ? change(n, version) : change) : {});
+
+test("test stage: a run on a fault version that was cut off or never started is no caught fault, and the answer is set aside", async () => {
+  assert.equal((await staged(onFaults(FAIL))).r.score, 100, "the control");
+  for (const [why, change, reason] of [
+    ["time limit", CUT, /ran on the reference version, but a run \(model-tests-on-fault\d\) was stopped after the time limit without a report/],
+    ["killed", { ...NO_REPORT, code: 137 }, /was ended from outside without a report/],
+    ["no box", { ...NO_REPORT, code: 1, boxMissing: true }, /the sandbox of a run did not start \(model-tests-on-fault\d\)/],
+  ]) {
+    const { checks, r } = await staged(onFaults(change));
+    for (const item of CAUGHT) assert.equal(pointsOf(r, item), 0, `${why}: ${item}`);
+    assert.equal(r.score, 70, why);
+    assert.match(testToolProblem(checks) || "", reason, why);
+    // once is enough: the other run of that version may have failed for the same reason
+    const once = await staged(onFaults((n, v) => (v === "fault2" && n === 1 ? change : FAIL)));
+    assert.equal(pointsOf(once.r, "fault2_caught"), 0, why);
+    assert.match(testToolProblem(once.checks) || "", reason, why);
+  }
+  assert.ok(testToolProblem((await staged((v) => (v === "hidden-unchanged-on-fix" ? { ...NO_REPORT, code: 1, boxMissing: true } : {}))).checks), "no box for a hidden test");
+});
+
+test("test stage: what the answer itself does wrong is scored, not set aside", async () => {
+  // tests that end by themselves without a report on a fault version: a crash, no failed test
+  const crash = await staged(onFaults({ ...NO_REPORT, code: 7 }));
+  assert.equal(testToolProblem(crash.checks), null);
+  assert.equal(crash.r.score, 70);
+  // tests that never end, on the right module too: they are not run on every version
+  const endless = await staged((v) => (v.startsWith("hidden") ? {} : CUT), { order: (list) => [...list].sort((a, b) => (b === "on_reference") - (a === "on_reference")) });
+  assert.equal(testToolProblem(endless.checks), null);
+  for (const item of ["tests_run", "tests_pass_on_reference", "tests_pass_on_own_fix", ...CAUGHT]) assert.equal(pointsOf(endless.r, item), 0, item);
+  assert.equal(endless.seen.filter((s) => !s.version.startsWith("hidden")).length, RUNS_PER_VERSION);
+  // a fix that never ends
+  const fix = await staged((v) => (v === "own-fix" ? CUT : v.startsWith("fault") ? FAIL : {}));
+  assert.equal(testToolProblem(fix.checks), null);
+  assert.equal(fix.r.score, 95);
+  // tests that fail on the right module: no matter how the others ended
+  assert.equal(testToolProblem((await staged((v) => (v === "reference" ? FAIL : v.startsWith("fault") ? CUT : {}))).checks), null);
+});
+
+test("test stage: tests that fail by chance or by the clock get no point: every version runs twice, and both runs must agree", async () => {
+  assert.ok(RUNS_PER_VERSION >= 2);
+  for (const failing of [0, 1]) {
+    const { checks, r } = await staged(onFaults((n) => (n === failing ? FAIL : {})));
+    for (const item of CAUGHT) assert.equal(pointsOf(r, item), 0, item);
+    assert.match(itemOf(r, "fault1_caught").reason, /not the same in every run: (passed|failed) .*; (passed|failed) /);
+    assert.equal(testToolProblem(checks), null, "a finding about the tests, not about the host");
+    // a failure on the right module, in either run
+    const ref = await staged((v, n) => (v.startsWith("fault") || (v === "reference" && n === failing) ? FAIL : {}));
+    for (const item of ["tests_pass_on_reference", ...CAUGHT]) assert.equal(pointsOf(ref.r, item), 0, item);
+    const own = await staged((v, n) => (v.startsWith("fault") || (v === "own-fix" && n === failing) ? FAIL : {}));
+    assert.equal(pointsOf(own.r, "tests_pass_on_own_fix"), 0);
+  }
+  // a fault version with other tests than the reference
+  assert.equal(pointsOf((await staged(onFaults({ ...FAIL, planned: 3 }))).r, "fault1_caught"), 0);
+  // fewer inner tests are fine: a failed assertion ends the test they are in
+  assert.equal(pointsOf((await staged(onFaults({ ...FAIL, tests: 3, pass: 2 }))).r, "fault1_caught"), 10);
+});
+
+test("test stage: the versions run in an order that changes, each as often as the others", async () => {
+  const orders = [];
+  for (let i = 0; i < 12; i += 1) {
+    const own = (await staged(onFaults(FAIL))).seen.map((s) => s.version).filter((v) => !v.startsWith("hidden"));
+    for (const v of ["reference", "own-fix", ...FAULTS]) assert.equal(own.filter((x) => x === v).length, RUNS_PER_VERSION, v);
+    orders.push(own);
+  }
+  assert.ok(new Set(orders.map(String)).size > 1, "not always the same order");
+  assert.ok(new Set(orders.map((o) => o[0])).size > 1, "not always the same version first");
+});
+
+test("test stage: the own fix must run as many tests as the reference; every version but the fix is disguised", async () => {
+  const fewer = await staged((v) => (v === "own-fix" ? { tests: 3, pass: 3 } : v.startsWith("fault") ? FAIL : {}));
+  assert.equal(pointsOf(fewer.r, "tests_pass_on_own_fix"), 0);
+  assert.equal(fewer.r.score, 95);
+  for (const { version, moduleText } of fewer.seen.filter((s) => s.version === "reference" || s.version.startsWith("fault"))) assert.doesNotMatch(moduleText, /\/\/|\ballowance\b/, version);
+});
+
+test("test stage: honest tests lose nothing for todo and skipped tests, long output, or as many calls as the prompt allows", { skip: noBox }, async () => {
+  const f = fx("test");
+  const calls = f.limits.module_calls_per_test_run;
+  assert.match(buildTestPrompt(f), new RegExp(`at most ${calls} calls of it in all`));
+  const good = fs.readFileSync(path.join(SAMPLES, "test", "allowance.test.mjs"), "utf8");
+  const more = `
+test.todo("later");
+test("not yet", { todo: true }, () => assert.fail("not done"));
+test("not here", { skip: true }, () => assert.fail("not run"));
+test("noisy", () => { for (let i = 0; i < 12000; i += 1) console.log("line " + i + " some debugging output here"); });
+`;
+  assert.equal((await scoreOf({ tests: `${good}${more}`, module: fixedModule() })).score, 100);
+  // on their own they are no tests
+  const none = await scoreOf({ tests: `${HEAD}test.todo("a"); test.todo("b"); test("c", { skip: true }, () => {});\n` });
+  assert.equal(pointsOf(none, "tests_run"), 0);
+  const chain = `${HEAD}import { createAllowance, record } from "../src/allowance.mjs";\ntest("t", () => { let a = createAllowance({ limit: 1e9 }); for (let i = 1; i < ${calls}; i += 1) a = record(a, i * 864e5, 1); assert.equal(Object.keys(a.days).length, ${calls - 1}); });\n`;
+  const r = await runOneTest({ workDir: tmp("calls"), name: "x", moduleText: fixedModule(), testText: chain, modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: f.limits.seconds_per_test_run * 1000 });
+  assert.equal(r.passed, true, r.output);
+});
+
+test("test stage: global is refused like globalThis, and the prompt says so; nothing of an earlier run is left", { skip: noBox }, async () => {
+  const f = fx("test");
+  assert.deepEqual(testCodeProblems(`${HEAD}global.process.getBuiltinModule("node:fs");`, f), ["uses global"]);
+  assert.deepEqual(testCodeProblems(`${HEAD}test("a global limit", () => { const x = { a: 1 }; x.global; }); // global`, f), []);
+  assert.match(buildTestPrompt(f), /no process, global, globalThis, require/);
+  const workDir = tmp("left-over");
+  const stray = path.join(workDir, "run", "tests", "stray.txt");
+  fs.mkdirSync(path.dirname(stray), { recursive: true });
+  fs.writeFileSync(stray, "x");
+  await runOneTest({ workDir, name: "x", moduleText: fixedModule(), testText: `${HEAD}test("t", () => {});\n`, modulePath: f.program.module_path, testPath: f.program.tests_path, moduleExports: f.program.exports, timeoutMs: 30_000 });
+  assert.equal(fs.existsSync(stray), false);
 });
 
 test("test stage: tests cannot tell the versions apart by a path, a stack trace or the module's text", { skip: noBox }, async () => {
@@ -719,7 +898,7 @@ test("real Chrome and ffmpeg: a page that fakes document.fonts or Range.getClien
   assert.match(itemOf(faked.r, "text_layout").failing.join(), /div\.bar/);
 });
 
-test("real Chrome and ffmpeg: meta refresh to another port is refused; a slow seek stops the render", { skip: (!chrome || !ff) && "no headless Chrome or ffmpeg here" }, async () => {
+test("real Chrome and ffmpeg: meta refresh to another port is refused; a seek that waits stops the render", { skip: (!chrome || !ff) && "no headless Chrome or ffmpeg here" }, async () => {
   const srv = await listener();
   try {
     const away = await videoRun(twoScenes, fakePage("").replace("<title>", `<meta http-equiv="refresh" content="0;url=http://127.0.0.1:${srv.port}/meta"><title>`));
@@ -732,14 +911,92 @@ test("real Chrome and ffmpeg: meta refresh to another port is refused; a slow se
   } finally {
     await srv.close();
   }
-  const slow = fakePage("").replace("window.seek(0);", "const _s = window.seek; window.seek = (t) => new Promise((r) => { _s(t); setTimeout(r, 700); }); window.seek(0);");
-  const t0 = Date.now();
-  const { checks, r } = await videoRun(twoScenes, slow, { frameMs: 400 });
-  assert.match(checks.render.loadError, /frame 0 took .* more than the 0\.4 s a frame may take/);
+  // a seek that waits is the page's own fault: the contract says at once
+  const waits = fakePage("").replace("window.seek(0);", "const _s = window.seek; window.seek = (t) => { _s(t); return new Promise(() => {}); };");
+  const { checks, r } = await videoRun(twoScenes, waits, { frameMs: 400 });
+  assert.match(checks.render.loadError, /window\.seek was still waiting after 0\.4 s/);
+  assert.equal(videoToolProblem(checks), null);
   assert.equal(pointsOf(r, "renders"), 0);
+});
+
+// ---------- the video's time limits on a busy host ----------
+
+test("video: too slow is the page's fault only if the page itself worked for most of the time", () => {
+  assert.ok(FRAME_LIMIT_MS >= 5000);
+  assert.deepEqual([tooSlow("x", 0.95).host, tooSlow("x", 0.8).host, tooSlow("x", 0.79).host, tooSlow("x", 0).host, tooSlow("x", NaN).host], [false, false, true, true, true]);
+  assert.match(tooSlow("frame 3 took too long", 0.5).message, /^frame 3 took too long; the page itself worked for 50% of that time$/);
+});
+
+const noVideo = (!chrome || !ff) && "no headless Chrome or ffmpeg here";
+const withSeek = (body) => fakePage("").replace("window.seek(0);", `const _s = window.seek; let calls = 0; const spin = (ms) => { for (const e = performance.now() + ms; performance.now() < e;); }; window.seek = (t) => { calls += 1; ${body}; _s(t); };`);
+
+test("real Chrome and ffmpeg: one slow frame is tried again and costs nothing", { skip: noVideo }, async () => {
+  const { checks } = await videoRun(twoScenes, withSeek("if (calls === 5) spin(4000)"), { frameMs: 3000 });
+  assert.deepEqual([checks.render.loadError, checks.render.tooSlow], [null, null]);
+  assert.equal(checks.render.frames, 48);
+});
+
+test("real Chrome and ffmpeg: a render that stays too slow though the page does little is set aside; the limit is named", { skip: noVideo }, async () => {
+  // no frame can be taken in 1 ms, and the page is not the reason
+  const frame = await videoRun(twoScenes, fakePage(""), { frameMs: 1 });
+  assert.match(videoToolProblem(frame.checks) || "", /the host was too busy: frame 0 took more than the 0\.001 s a frame may take, 3 times; the page itself worked for \d+% of that time \(load \d+ on \d+ processors\)/);
   const budget = await videoRun(twoScenes, fakePage(""), { budgetMs: 1 });
-  assert.match(budget.checks.render.loadError, /more than the 0\.001 s it may take in all/);
-  assert.ok(Date.now() - t0 < 60_000);
+  assert.match(videoToolProblem(budget.checks) || "", /the host was too busy: the render took more than the 0\.001 s it may take in all/);
+});
+
+test("real Chrome and ffmpeg: a page that never ends a frame is stopped, and judged by the processor time it had", { skip: noVideo }, async () => {
+  const { checks } = await videoRun(twoScenes, withSeek("for (;;);"), { frameMs: 700 });
+  const m = /frame 0 took more than the 0\.7 s a frame may take, 3 times; the page itself worked for (\d+)% of that time/.exec(checks.render.loadError);
+  assert.ok(m, checks.render.loadError);
+  const share = Number(m[1]);
+  assert.ok(share > 5 && share <= 110, `${share}%: the page's own work is measured`);
+  // on a busy host the page may not have had the processor; at the threshold rounding decides
+  if (share !== 80) assert.equal(videoToolProblem(checks) === null, share > 80, `${share}%`);
+});
+
+test("real Chrome: a script that Chrome stops is named as a time limit; an error of the page is not", { skip: !chrome && "no headless Chrome here" }, async () => {
+  const b = await launchBrowser({ chrome });
+  try {
+    const page = await b.newPage({ origin: "http://127.0.0.1:1" });
+    await assert.rejects(page.evaluate("for (;;);", { timeoutMs: 300 }), (e) => e instanceof TimeLimit && /took more than 0\.3 s/.test(e.message));
+    await assert.rejects(page.evaluate("nothing.here"), (e) => !(e instanceof TimeLimit) && /in the page: ReferenceError/.test(e.message));
+  } finally {
+    await b.close();
+  }
+});
+
+test("real Chrome: Chrome and its helpers end when the runner is killed, however that is done", { skip: !chrome && "no headless Chrome here" }, async () => {
+  const dir = tmp("orphan-chrome");
+  fs.writeFileSync(path.join(dir, "runner.mjs"), `
+    import { launchBrowser } from ${sourceUrl("chrome.mjs")};
+    const b = await launchBrowser({ chrome: process.argv[2] });
+    const page = await b.newPage({ origin: "http://127.0.0.1:1" });
+    await page.evaluate("1 + 1");
+    console.log("pid " + b.pid);
+    setInterval(() => {}, 1000);
+  `);
+  await Promise.all(["SIGINT", "SIGTERM", "SIGKILL"].map(async (signal) => {
+    const temp = path.join(dir, signal);
+    fs.mkdirSync(temp);
+    const runner = spawn(process.execPath, [path.join(dir, "runner.mjs"), chrome], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, TMPDIR: temp } });
+    const ended = new Promise((r) => runner.once("exit", (code, by) => r(by)));
+    let out = "";
+    runner.stdout.on("data", (c) => { out += c; });
+    let pid;
+    try {
+      assert.ok(await until(() => /pid \d+/.test(out), 60_000), "Chrome runs");
+      pid = Number(/pid (\d+)/.exec(out)[1]);
+      assert.ok(inGroup(pid).length > 1, "with its helpers");
+      runner.kill(signal);
+      assert.equal(await ended, signal, "the signal still ends the runner");
+      assert.ok(await until(() => inGroup(pid).length === 0, 10_000), `still there after ${signal}: ${inGroup(pid)}`);
+      // after SIGKILL nobody is left to remove the profile: removeStaleProfiles does, later
+      if (signal !== "SIGKILL") assert.deepEqual(fs.readdirSync(temp).filter((n) => n.startsWith(PROFILE_PREFIX)), [], `profile left after ${signal}`);
+    } finally {
+      runner.kill("SIGKILL");
+      if (pid) try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+    }
+  }));
 });
 
 // ---------- results ----------

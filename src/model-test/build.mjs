@@ -487,6 +487,7 @@ async function runWasmCheck(wasmFile, fixture) {
   fs.writeFileSync(path.join(dir, "check.mjs"), WASM_CHECK);
   const pairs = fixture.rust_samples.map((s) => [parseInt(s.foreground.slice(1), 16), parseInt(s.background.slice(1), 16)]);
   const r = await runSandboxedNode(dir, ["check.mjs", JSON.stringify(pairs)], { timeoutMs: 10_000 });
+  if (r.boxMissing) return { ok: false, tool_missing: r.err };
   try {
     const out = JSON.parse(r.out.trim().split("\n").at(-1));
     if (out.error) return { ok: false, errors: out.error };
@@ -562,7 +563,10 @@ export function scoreBuild(checks, fixture) {
 
 // A check that could not be made because a tool is missing or broke: no score.
 export function buildToolProblem(checks) {
-  for (const [name, c] of [["cargo", checks.cargo], ["tsc", checks.tsc], ["bundle", checks.bundle]]) if (c?.tool_missing) return `${name}: ${c.tool_missing} is missing`;
+  for (const [name, c] of [["cargo", checks.cargo], ["tsc", checks.tsc], ["bundle", checks.bundle], ["wasm", checks.wasm]]) {
+    // the name of a tool, or why the sandbox did not start
+    if (c?.tool_missing) return `${name}: ${c.tool_missing}${/\s/.test(c.tool_missing) ? "" : " is missing"}`;
+  }
   if (checks.page?.browserFailure) return `headless Chrome: ${checks.page.browserFailure}`;
   return null;
 }

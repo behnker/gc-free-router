@@ -9,13 +9,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { endsWithRunner } from "./sandbox.mjs";
 
 const START_TIMEOUT_MS = 30_000;
 export const PROFILE_PREFIX = "gc-model-test-chrome-";
 const COMMAND_TIMEOUT_MS = 60_000;
 
 export class BrowserFailure extends Error {}
+// Something in the browser took longer than its limit: the page's doing or a busy host's.
+export class TimeLimit extends BrowserFailure {}
 
 // Every name but 127.0.0.1 fails to resolve; no background traffic of Chrome's own.
 export const CHROME_FLAGS = [
@@ -27,6 +30,31 @@ export const CHROME_FLAGS = [
 
 let swept = false;
 
+let canEndWithRunner;
+// setpriv has the kernel kill Chrome when the runner is gone, however it ended. Chrome's
+// helpers (zygote, renderers, GPU) end themselves once Chrome is gone.
+function chromeCommand(command) {
+  canEndWithRunner ??= spawnSync("setpriv", ["--pdeathsig", "SIGKILL", "--", "/bin/true"], { stdio: "ignore", timeout: 20_000 }).status === 0;
+  return canEndWithRunner ? endsWithRunner(command) : command;
+}
+
+// SIGINT and SIGTERM end the runner without running any `finally`, so every open browser
+// and its profile folder are removed here first; then the signal does what it does.
+const open = new Set();
+const SIGNALS = ["SIGINT", "SIGTERM"];
+function onSignal(signal) {
+  for (const stop of open) stop();
+  open.clear();
+  watchSignals();
+  if (!process.listenerCount(signal)) process.kill(process.pid, signal);
+}
+function watchSignals() {
+  for (const s of SIGNALS) {
+    process.off(s, onSignal);
+    if (open.size) process.on(s, onSignal);
+  }
+}
+
 export async function launchBrowser({ chrome, timeoutMs = START_TIMEOUT_MS } = {}) {
   if (!chrome) throw new BrowserFailure("no headless Chrome");
   if (!swept) {
@@ -34,7 +62,8 @@ export async function launchBrowser({ chrome, timeoutMs = START_TIMEOUT_MS } = {
     removeStaleProfiles();
   }
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
-  const child = spawn(chrome, [`--user-data-dir=${profile}`, ...CHROME_FLAGS, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });
+  const [cmd, ...args] = chromeCommand([chrome, `--user-data-dir=${profile}`, ...CHROME_FLAGS, "about:blank"]);
+  const child = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"], detached: true });
   const exited = new Promise((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) resolve();
     child.once("exit", () => resolve());
@@ -44,14 +73,25 @@ export async function launchBrowser({ chrome, timeoutMs = START_TIMEOUT_MS } = {
   // then remove the folder, trying again for a moment; never throw from here.
   // Chrome runs in a process group of its own, so its helpers (zygote, renderers, GPU)
   // are killed with it.
-  const cleanup = async () => {
+  const kill = () => {
     try { process.kill(-child.pid, "SIGKILL"); } catch { /* gone */ }
     try { child.kill("SIGKILL"); } catch { /* gone */ }
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 10_000))]);
-    await new Promise((r) => setTimeout(r, 50));
+  };
+  const removeProfile = () => {
     try {
       fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     } catch { /* left for removeStaleProfiles */ }
+  };
+  const stopNow = () => { kill(); removeProfile(); };
+  open.add(stopNow);
+  watchSignals();
+  const cleanup = async () => {
+    kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 10_000))]);
+    await new Promise((r) => setTimeout(r, 50));
+    removeProfile();
+    open.delete(stopNow);
+    watchSignals();
   };
   let wsUrl;
   try {
@@ -145,7 +185,7 @@ class Connection {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new BrowserFailure(`${method} took more than ${timeoutMs / 1000} s`));
+        reject(new TimeLimit(`${method} took more than ${timeoutMs / 1000} s`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
@@ -276,9 +316,13 @@ class Page {
     await loaded;
   }
 
-  // The value of an expression; a promise is awaited. Throws with the page's error text.
+  // The value of an expression; a promise is awaited. Throws with the page's error text,
+  // or TimeLimit when Chrome stopped the script (it then says only "Internal error").
   async evaluate(expression, { timeoutMs = 20_000 } = {}) {
-    const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: timeoutMs }, timeoutMs + 5000);
+    const t0 = Date.now();
+    const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: timeoutMs }, timeoutMs + 5000).catch((err) => {
+      throw Date.now() - t0 >= timeoutMs && !/closed the connection/.test(err.message) ? new TimeLimit(`a script in the page took more than ${timeoutMs / 1000} s`) : err;
+    });
     if (r.exceptionDetails) throw new BrowserFailure(`in the page: ${String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split("\n")[0]}`);
     return r.result.value;
   }
@@ -291,6 +335,21 @@ class Page {
     const r = await this.send("Runtime.evaluate", { expression, contextId, awaitPromise: true, returnByValue, timeout: timeoutMs }, timeoutMs + 5000);
     if (r.exceptionDetails) throw new BrowserFailure(`in the judge's world: ${String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split("\n")[0]}`);
     return returnByValue ? r.result.value : r.result;
+  }
+
+  // The processor time that the page's main thread has used so far, in seconds: with the
+  // time on the clock it tells a page that works too long from a host that is busy. NaN
+  // when Chrome does not say.
+  async cpuSeconds() {
+    try {
+      if (!this.timed) await this.send("Performance.enable", { timeDomain: "threadTicks" }, 5000);
+      this.timed = true;
+      const { metrics } = await this.send("Performance.getMetrics", {}, 5000);
+      return metrics.find((m) => m.name === "TaskDuration")?.value ?? NaN;
+    } catch (err) {
+      if (err instanceof TimeLimit) return NaN;
+      throw err;
+    }
   }
 
   async isolatedWorld() {

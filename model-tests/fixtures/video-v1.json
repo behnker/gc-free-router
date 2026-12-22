@@ -1,6 +1,6 @@
 {
   "id": "video-v1",
-  "revision": 3,
+  "revision": 4,
   "stage": "video",
   "note": "Stage 8 of the model test set: a release video with graphics. A storyboard plus animated scenes written as one HTML page; the runner renders it to an MP4 with headless Chrome and ffmpeg. No footage and no voice. The product facts are F1 to F9 of press-v1, copied here unchanged.",
   "brief": {
@@ -81,7 +81,8 @@
       "facts_only: no number on screen (at the scene middles) or in the storyboard's on_screen_text that is not in the facts; numbers are read as in press-v1. Fact ids are not numbers.",
       "no_errors: no console error, no uncaught exception and no request outside the page while it loads and renders.",
       "If headless Chrome or ffmpeg is missing or breaks, there is no score: the stage is not finished, and the answer is checked again on resume without a new request.",
-      "Revision 3 (points unchanged): the page is read in a world of its own that its JavaScript cannot reach. text_layout also fails a text that runs off the frame or is cut off by the box it is in, and no longer fails a bar hidden under the text's own opaque background. fonts_loaded also asks Chrome which font it really drew (CSS.getPlatformFontsForNode). A frame may take 1.5 s and the whole render 240 s; a slower page stops the render. A request outside the page or a new window is refused by Chrome and loses no_errors; leaving the page also loses renders."
+      "Revision 3 (points unchanged): the page is read in a world of its own that its JavaScript cannot reach. text_layout also fails a text that runs off the frame or is cut off by the box it is in, and no longer fails a bar hidden under the text's own opaque background. fonts_loaded also asks Chrome which font it really drew (CSS.getPlatformFontsForNode). A frame may take 1.5 s and the whole render 240 s; a slower page stops the render. A request outside the page or a new window is refused by Chrome and loses no_errors; leaving the page also loses renders.",
+      "Revision 4 (points and prompt unchanged): a frame may take 5 s and is tried up to three times; the whole render may still take 240 s. When that is not enough, the page loses its points only if it kept the processor busy itself for at least 80% of the time (or if window.seek only waits). Otherwise the host was busy: no score, and the answer is kept and checked again."
     ]
   }
 }

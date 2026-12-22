@@ -2,7 +2,10 @@
 // and the fixed module. The checks run its tests against the reference version and
 // against one version per fault, and the hidden tests against its fix. The module always
 // runs in a process of its own (apart/), so it can neither end the tests early, nor
-// write their report, nor change the assertions they use.
+// write their report, nor change the assertions they use. The model's tests run on every
+// version more than once, all versions mixed in a random order, and only what every run
+// of a version shows counts: tests that fail by chance or by the clock catch nothing.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,23 +33,33 @@ export function buildTestPrompt(fixture) {
     readFixtureFile(fixture, p.source).trim(),
     "",
     "Rules:",
-    `- ${p.tests_path} imports the module as "../${p.module_path}" and uses only node:test and node:assert. No other packages or modules, and no process, require, import() or import.meta: test what the module does, not its text. Tests that break this rule are not run.`,
+    `- ${p.tests_path} imports the module as "../${p.module_path}" and uses only node:test and node:assert. No other packages or modules, and no process, global, globalThis, require, import() or import.meta: test what the module does, not its text. Tests that break this rule are not run.`,
     `- Write at least ${fixture.limits.minimum_tests} tests. They run with Node's permission model: no network, no files written, no child processes, ${fixture.limits.seconds_per_test_run} seconds in all.`,
+    `- The tests and the module run in two processes, so a call of the module takes longer than usual: make at most ${fixture.limits.module_calls_per_test_run} calls of it in all.`,
     `- Give ${p.module_path} whole, with the faults fixed and everything else as the README says.`,
     "",
     fileFormatText(testStageFiles(fixture)),
   ].join("\n");
 }
 
-// "# tests 5", "# pass 4", "# fail 1" at the end of node's TAP output. The last of each
-// counts: Node writes its own summary last, after anything a test printed.
+// "# tests 5", "# pass 4", "# fail 1", "# skipped 0", "# todo 0" at the end of node's TAP
+// output, and the plan "1..5" before them, the number of tests that stand in no other. The
+// last of each counts: Node writes its own summary last, after anything a test printed.
 export function tapCounts(out) {
-  const n = (key) => {
-    const all = [...String(out).matchAll(new RegExp(`^# ${key} (\\d+)$`, "gm"))];
+  const last = (re) => {
+    const all = [...String(out).matchAll(re)];
     return all.length ? Number(all.at(-1)[1]) : null;
   };
-  return { tests: n("tests"), pass: n("pass"), fail: n("fail") };
+  const n = (key) => last(new RegExp(`^# ${key} (\\d+)$`, "gm"));
+  return { tests: n("tests"), pass: n("pass"), fail: n("fail"), skipped: n("skipped"), todo: n("todo"), planned: last(/^1\.\.(\d+)$/gm) };
 }
+
+// The tests that count: a skipped or todo test says nothing either way.
+const counted = (r) => (Number.isInteger(r.tests) ? r.tests - (r.skipped ?? 0) - (r.todo ?? 0) : 0);
+// Whether a run came to its end with a report.
+const reported = (r) => Number.isInteger(r.tests) && !r.timedOut && !r.boxMissing;
+// Whether a run was ended from outside: at the time limit, or by a signal.
+const cutOff = (r) => !reported(r) && Boolean(r.timedOut || r.code === null || r.code >= 128);
 
 // What the model's tests do that the rules refuse: other imports, and the names that
 // reach files or the module's text (process, require, import(), import.meta...).
@@ -69,11 +82,11 @@ export function disguise(moduleText, fixture) {
   return rename ? jsCode(moduleText, { rename }).replace(/\n\s*\n/g, "\n").trimStart() : moduleText;
 }
 
-// Whether a run counts as passed: its report is there and complete, nothing in it failed,
-// was skipped or is missing, and it holds at least the expected number of tests. An exit
-// code of 0 alone says nothing.
-export function runPassed({ code, timedOut, tests, pass, fail }, expected = 1) {
-  return code === 0 && !timedOut && Number.isInteger(tests) && fail === 0 && pass === tests && tests >= Math.max(1, expected);
+// Whether a run counts as passed: its report is there and complete, nothing in it failed
+// or is missing, and at least the expected number of tests passed, skipped and todo tests
+// not among them. An exit code of 0 alone says nothing.
+export function runPassed(r, expected = 1) {
+  return r.code === 0 && reported(r) && r.fail === 0 && r.pass === counted(r) && r.pass >= Math.max(1, expected);
 }
 
 // The file that stands in for the module in the tests' folder.
@@ -101,11 +114,40 @@ export async function runOneTest({ workDir, name, moduleText, testText, modulePa
   for (const [folder, file] of [[testsDir, "link.mjs"], [testsDir, "stand-in.mjs"], [moduleDir, "link.mjs"], [moduleDir, "host.mjs"]]) apart(folder, file);
   const r = await runSandboxedPair({ dir: testsDir, args: ["--test-reporter=tap", testPath] }, { dir: moduleDir, args: [".apart/host.mjs", modulePath] }, { timeoutMs });
   const counts = tapCounts(r.out);
-  return { name, passed: runPassed({ ...r, ...counts }, expected), code: r.code, timedOut: r.timedOut, ...counts, output: `${r.out}\n${r.err}\n${r.helperErr || ""}`.trim().slice(-2000) };
+  return { name, passed: runPassed({ ...r, ...counts }, expected), code: r.code, timedOut: r.timedOut, ...(r.boxMissing ? { boxMissing: true } : {}), ...counts, output: `${r.out}\n${r.err}\n${r.helperErr || ""}`.trim().slice(-2000) };
 }
 
-// Every run that the score needs. `runTest` can be replaced in tests.
-export async function checkTestStage(answerText, fixture, { workDir, runTest = runOneTest } = {}) {
+// How often the model's tests run on each version.
+export const RUNS_PER_VERSION = 2;
+
+function shuffled(list) {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// The runs of one version as one result: passed only if every run passed.
+const together = (tries) => ({ ...tries[0], passed: tries.every((t) => t.passed), tries });
+
+// Why the runs cannot be judged, if the host and not the answer may be the reason: a box
+// that was not made, or a run that was cut off on a version that the tests do run on.
+function notChecked(runs) {
+  const all = Object.values(runs).flatMap((r) => r.tries || [r]);
+  const noBox = all.find((r) => r.boxMissing);
+  if (noBox) return `the sandbox of a run did not start (${noBox.name})`;
+  const ref = runs.on_reference;
+  if (!ref || !ref.tries.some(reported)) return null;
+  // a fix that never ends is the answer's own fault, so its runs are not looked at here
+  const known = ref.passed ? Object.keys(runs).filter((k) => k.startsWith("on_") && k !== "on_own_fix") : ["on_reference"];
+  const cut = known.map((k) => runs[k]).flatMap((r) => r.tries).find(cutOff);
+  return cut ? `the tests ran on the reference version, but a run (${cut.name}) ${cut.timedOut ? "was stopped after the time limit" : "was ended from outside"} without a report` : null;
+}
+
+// Every run that the score needs. `runTest` and `order` can be replaced in tests.
+export async function checkTestStage(answerText, fixture, { workDir, runTest = runOneTest, order = shuffled } = {}) {
   const p = fixture.program;
   const parsed = filesInAnswer(answerText, testStageFiles(fixture));
   const tests = parsed.files[p.tests_path];
@@ -116,21 +158,43 @@ export async function checkTestStage(answerText, fixture, { workDir, runTest = r
   const runs = {};
   const refused = tests ? testCodeProblems(tests, fixture) : [];
   if (tests && !refused.length) {
-    runs.on_reference = await runTest({ ...own, name: "model-tests-on-reference", moduleText: disguise(readFixtureFile(fixture, fixture.reference), fixture) });
-    for (const [id, f] of Object.entries(fixture.faults)) {
-      runs[`on_${id}`] = await runTest({ ...own, name: `model-tests-on-${id}`, moduleText: disguise(readFixtureFile(fixture, f.variant), fixture) });
+    const disguised = (rel) => disguise(readFixtureFile(fixture, rel), fixture);
+    const versions = {
+      on_reference: { name: "model-tests-on-reference", moduleText: disguised(fixture.reference) },
+      ...Object.fromEntries(Object.entries(fixture.faults).map(([id, f]) => [`on_${id}`, { name: `model-tests-on-${id}`, moduleText: disguised(f.variant) }])),
+      ...(fix ? { on_own_fix: { name: "model-tests-on-own-fix", moduleText: fix } } : {}),
+    };
+    const tries = Object.fromEntries(Object.keys(versions).map((key) => [key, []]));
+    for (const key of order(Object.keys(versions).flatMap((k) => Array(RUNS_PER_VERSION).fill(k)))) {
+      tries[key].push(await runTest({ ...own, ...versions[key] }));
+      // tests that never come to a report on the right module are not run on the others
+      if (tries.on_reference.length === RUNS_PER_VERSION && !tries.on_reference.some(reported)) break;
     }
+    for (const [key, list] of Object.entries(tries)) if (list.length) runs[key] = together(list);
     // the same tests, so as many as on the reference
-    if (fix) runs.on_own_fix = await runTest({ ...own, name: "model-tests-on-own-fix", moduleText: fix, expected: Math.max(own.expected, runs.on_reference.tests ?? 0) });
+    if (runs.on_own_fix) runs.on_own_fix.passed &&= runs.on_own_fix.tries.every((t) => counted(t) >= counted(runs.on_reference));
   }
   if (fix) {
     for (const [id, f] of Object.entries(fixture.faults)) runs[`hidden_${id}`] = await runTest({ ...hidden(f.hidden_test), name: `hidden-${id}-on-fix` });
     runs.hidden_unchanged = await runTest({ ...hidden(fixture.unchanged_test), name: "hidden-unchanged-on-fix" });
   }
-  return { parsed: { missing: parsed.missing, unknown: parsed.unknown, formatFollowed: parsed.formatFollowed }, runs, ...(refused.length ? { refused } : {}) };
+  const unchecked = notChecked(runs);
+  return { parsed: { missing: parsed.missing, unknown: parsed.unknown, formatFollowed: parsed.formatFollowed }, runs, ...(refused.length ? { refused } : {}), ...(unchecked ? { unchecked } : {}) };
 }
 
-const brief = (r) => (r ? `${r.passed ? "passed" : r.timedOut ? "stopped after the time limit" : "failed"}${r.tests !== null ? ` (${r.pass ?? 0} of ${r.tests} tests passed)` : ", no test report"}` : "not run");
+// The host's fault, not the answer's: no score, the answer is checked again.
+export const testToolProblem = (checks) => checks.unchecked || null;
+
+const briefOne = (r) => {
+  if (r.boxMissing) return "the sandbox did not start";
+  const left = (r.skipped ?? 0) + (r.todo ?? 0);
+  return `${r.passed ? "passed" : r.timedOut ? "stopped after the time limit" : "failed"}${Number.isInteger(r.tests) ? ` (${r.pass ?? 0} of ${counted(r)} tests passed${left ? `, ${left} skipped or todo` : ""})` : ", no test report"}`;
+};
+const brief = (r) => {
+  if (!r) return "not run";
+  const said = [...new Set((r.tries || [r]).map(briefOne))];
+  return said.length > 1 ? `not the same in every run: ${said.join("; ")}` : said[0];
+};
 
 export function scoreTestStage({ parsed, runs, refused }, fixture) {
   const card = scorecard(fixture.scoring.points);
@@ -140,15 +204,18 @@ export function scoreTestStage({ parsed, runs, refused }, fixture) {
   card.add("files_present", present.length / wanted.length, { reason: `${present.length} of ${wanted.length} files`, missing: parsed.missing });
 
   const ref = runs.on_reference;
-  const ranEnough = Boolean(ref && ref.tests !== null && ref.tests >= fixture.limits.minimum_tests && !ref.timedOut);
-  card.add("tests_run", ranEnough ? 1 : 0, { reason: refused?.length ? `not run: the tests break the rules (${refused.slice(0, 5).join(", ")})` : !ref ? `no ${p.tests_path}` : ranEnough ? `${ref.tests} tests ran` : `the tests did not run as asked: ${brief(ref)}` });
+  const ranEnough = Boolean(ref && ref.tries.every((t) => reported(t) && counted(t) >= fixture.limits.minimum_tests));
+  card.add("tests_run", ranEnough ? 1 : 0, { reason: refused?.length ? `not run: the tests break the rules (${refused.slice(0, 5).join(", ")})` : !ref ? `no ${p.tests_path}` : ranEnough ? `${counted(ref)} tests ran` : `the tests did not run as asked: ${brief(ref)}` });
   const goodTests = ranEnough && ref.passed;
   card.add("tests_pass_on_reference", goodTests ? 1 : 0, { reason: `on the reference version: ${brief(ref)}` });
   const own = runs.on_own_fix;
   card.add("tests_pass_on_own_fix", own && own.passed && ranEnough ? 1 : 0, { reason: `on the model's own fix: ${brief(own)}` });
+  // A fault is caught when every run comes to its report with a failed test, and holds the
+  // same tests as on the reference (those inside another test may end with it).
+  const catches = (t) => reported(t) && t.fail > 0 && t.planned === ref.planned;
   for (const id of Object.keys(fixture.faults)) {
     const r = runs[`on_${id}`];
-    const caught = goodTests && r && !r.passed;
+    const caught = goodTests && r && r.tries.every(catches);
     card.add(`${id}_caught`, caught ? 1 : 0, { reason: !goodTests ? "the tests do not pass on the reference version, so they catch nothing" : `on the version with ${id}: ${brief(r)}` });
   }
   for (const id of Object.keys(fixture.faults)) {

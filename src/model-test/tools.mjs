@@ -6,21 +6,47 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { boxArgs, boxAvailable, plainEnv } from "./sandbox.mjs";
+import { BOX_READY, boxArgs, boxAvailable, plainEnv } from "./sandbox.mjs";
 
 const OUTPUT_LIMIT = 200_000;
 
+// Output kept up to a limit: its first half and its last. Compilers name the first error
+// at the start, a test report has its summary at the end.
+export function keptOutput(limit = OUTPUT_LIMIT) {
+  const half = Math.floor(limit / 2);
+  let head = "";
+  let tail = "";
+  let cut = false;
+  return {
+    add(chunk) {
+      let s = String(chunk);
+      if (head.length < half) {
+        const n = half - head.length;
+        head += s.slice(0, n);
+        s = s.slice(n);
+      }
+      tail += s;
+      if (tail.length > half) {
+        cut = true;
+        tail = tail.slice(-half);
+      }
+    },
+    text: () => (cut ? `${head}\n[output cut here]\n${tail}` : head + tail),
+  };
+}
+
 // Runs a program without a shell, in a process group of its own. Resolves with its code,
-// its output (cut to a limit) and whether it was stopped for taking too long; never
+// its output (the middle of a very long one cut out) and whether it was stopped for taking too long; never
 // rejects for a failing program. At the time limit the whole group is killed, so the
 // programs it started (rustc under cargo, the native tsc and esbuild under their Node
 // shims) stop too. With `box` ({ keep, limits }), it runs in the box of sandbox.mjs,
-// whose PID namespace dies with it; `env` is then required. `pipes` adds that many pipes
+// whose PID namespace dies with it; `env` is then required, and `boxMissing` in the result
+// says that the box could not be made, so that the program never ran. `pipes` adds that many pipes
 // from file descriptor 3 on, and `onSpawn(child, kill)` gets the program once it runs.
 export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box, pipes = 0, onSpawn } = {}) {
   return new Promise((resolve) => {
-    let out = "";
-    let err = "";
+    const out = keptOutput();
+    const err = keptOutput();
     let timedOut = false;
     let child;
     if (box && !boxAvailable()) {
@@ -43,17 +69,21 @@ export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box, pipe
       timedOut = true;
       killAll();
     }, timeoutMs);
-    child.stdout.on("data", (c) => { if (out.length < OUTPUT_LIMIT) out += c; });
-    child.stderr.on("data", (c) => { if (err.length < OUTPUT_LIMIT) err += c; });
+    child.stdout.on("data", out.add);
+    child.stderr.on("data", err.add);
     child.on("error", (e) => {
       clearTimeout(timer);
-      resolve({ code: null, out, err: `${err}${e.message}`, timedOut, missing: e.code === "ENOENT" });
+      resolve({ code: null, out: out.text(), err: `${err.text()}${e.message}`, timedOut, missing: e.code === "ENOENT", ...(box ? { boxMissing: true } : {}) });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       // nothing it started may outlive it
       if (child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch { /* none left */ }
-      resolve({ code, out, err, timedOut });
+      const said = err.text();
+      if (!box) return resolve({ code, out: out.text(), err: said, timedOut });
+      const ready = `${BOX_READY}\n`;
+      if (said.includes(ready)) return resolve({ code, out: out.text(), err: said.replace(ready, ""), timedOut });
+      resolve({ code, out: out.text(), err: `the sandbox did not start${timedOut ? " within the time limit" : ""}: ${said.trim() || `exit ${code}`}`, timedOut, boxMissing: true });
     });
     child.stdin.on("error", () => {});
     if (child.pid) onSpawn?.(child, killAll);
@@ -130,7 +160,8 @@ export function runSandboxedNode(dir, args, { timeoutMs = 30_000, pipes, onSpawn
 
 // Runs two such scripts, each in a box of its own, with what one writes to file
 // descriptor 3 arriving at the other's 4. The result is the first one's; the second is
-// killed once the first has ended, and only its error output is passed on.
+// killed once the first has ended, and only its error output is passed on, and whether its
+// box could not be made.
 export async function runSandboxedPair(main, helper, { timeoutMs = 30_000 } = {}) {
   const sides = [];
   const start = ({ dir, args }) => runSandboxedNode(dir, args, { timeoutMs, pipes: 2, onSpawn: (child, kill) => sides.push({ child, kill }) });
@@ -147,8 +178,11 @@ export async function runSandboxedPair(main, helper, { timeoutMs = 30_000 } = {}
   const result = await running;
   // the first has ended; the second, if it has not, is not waited for
   const left = sides[0]?.child;
-  if (left && left.exitCode === null && left.signalCode === null) sides[0].kill();
-  return { ...result, helperErr: (await helping).err };
+  const stopped = Boolean(left && left.exitCode === null && left.signalCode === null);
+  if (stopped) sides[0].kill();
+  const other = await helping;
+  // a box stopped here before it was made says nothing
+  return { ...result, helperErr: other.err, ...(other.boxMissing && !stopped ? { boxMissing: true } : {}) };
 }
 
 // A version line of each tool, for the notes of a run.

@@ -15,6 +15,10 @@
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 
+// The first line on the error output of a box, written once the box is made and before the
+// program starts. Without it the program never ran, whatever the exit code says.
+export const BOX_READY = "gcbox: ready";
+
 const HIDE = ["/home", "/tmp", "/var/tmp", "/run", "/dev/shm", "/root", "/srv", "/media"];
 
 // Runs in the new namespaces as root of that user namespace. Arguments: the folder to
@@ -43,6 +47,7 @@ printf '%s' "$kept" | while read -r i mode p; do
 done
 mount -t tmpfs -o mode=755,size=1m gcbox /mnt
 cd "$cwd"
+echo "${BOX_READY}" >&2
 exec "$@"`;
 
 export const DEFAULT_LIMITS = { memoryBytes: 2 * 1024 ** 3, cpuSeconds: 300, processes: 256, fileBytes: 256 * 1024 ** 2, openFiles: 1024 };
@@ -60,6 +65,10 @@ export function boxAvailable() {
   }
   return available;
 }
+
+// The command line that runs `command` and has the kernel kill it when the runner is
+// gone, however the runner ended.
+export const endsWithRunner = (command) => ["setpriv", "--pdeathsig", "SIGKILL", "--", ...command];
 
 // The command line that runs `command` (program and arguments) in the box. `keep` is a
 // list of { path, write }: folders that stay visible, read-only unless write is set.
@@ -80,8 +89,7 @@ export function boxArgs(command, { keep = [], cwd, limits = {} } = {}) {
   return [
     // the kernel kills unshare when the runner is gone, however it ended; --kill-child
     // then takes the whole PID namespace with it
-    "setpriv", "--pdeathsig", "SIGKILL", "--",
-    "unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount", "--mount-proc", "--net", "--",
+    ...endsWithRunner(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount", "--mount-proc", "--net", "--"]),
     "/bin/sh", "-c", SETUP, "gcbox", cwd || "/", String(kept.length), ...kept.flatMap((k) => [k.path, k.write ? "rw" : "ro"]),
     "setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--",
     "prlimit", `--data=${L.memoryBytes}`, `--cpu=${L.cpuSeconds}`, `--nproc=${L.processes}`, `--fsize=${L.fileBytes}`, `--nofile=${L.openFiles}`, "--",
