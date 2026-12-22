@@ -8,14 +8,14 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { renderDashboardHtml } from "../src/dashboard.mjs";
+import vm from "node:vm";
 import { refuseRequest } from "../src/request-guard.mjs";
 import { createRouterServer } from "../src/server.mjs";
 
 const LOCAL = { "x-gc-local-admin": "1" };
-const BAD_ADDRESSES = ["/p/%E0%A4%A/v1/status", "/p/ok/j/%E0%A4%A/v1/status", "/p/%/j/ok/v1/chat/completions", "//", "http://["];
+const BAD_ADDRESSES = ["/p/%E0%A4%A/v1/status", "/p/ok/j/%E0%A4%A/v1/status", "/p/%/j/ok/v1/chat/completions", "//", "http://[", "/cockpit/%E0%A4%A", "/cockpit/%.js"];
 const CHAT = ["/v1/chat/completions", "/chat/completions", "/p/shop/j/a1/v1/chat/completions"];
-const PRIVATE_READS = ["/v1/status", "/status", "/v1", "/v1/audit", "/v1/inflight", "/v1/accounts", "/v1/policies", "/v1/recommend", "/health", "/p/shop/v1/audit"];
+const PRIVATE_READS = ["/v1/status", "/status", "/v1", "/v1/audit", "/v1/inflight", "/v1/accounts", "/v1/policies", "/v1/recommend", "/health", "/p/shop/v1/audit", "/v1/cockpit", "/v1/role-models", "/cockpit/cockpit.js"];
 
 async function startRouter(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-guard-test-"));
@@ -198,7 +198,7 @@ test("5. The other changes have the same lock", async (t) => {
   const synced = [];
   const discoveryStore = { state: {}, syncAll: async () => (synced.push(1), { ok: true }) };
   const { port } = await startRouter(t, { discoveryStore });
-  for (const target of ["/v1/models/sync", "/v1/accounts/calibrate", "/v1/dream-team", "/v1/not-made-yet"]) {
+  for (const target of ["/v1/models/sync", "/v1/accounts/calibrate", "/v1/dream-team", "/v1/role-models", "/v1/not-made-yet"]) {
     for (const headers of [{}, { ...LOCAL, origin: "https://evil.example" }]) {
       assert.equal((await send(port, target, { method: "POST", headers, body: "{}" })).status, 403, target);
     }
@@ -238,40 +238,39 @@ test("7. A change from another machine is refused, also with the right headers",
   for (const address of ["127.0.0.1", "::1", "::ffff:127.0.0.1"]) assert.equal(refuseRequest(req(address), "/v1/policies"), null);
 });
 
-test("8. Every change the page makes carries the local header, and a refused policy change is shown", async () => {
-  const html = renderDashboardHtml();
-  const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
-  const pick = (name) => script.match(new RegExp(`\\n    async function ${name}\\([\\s\\S]*?\\n    }\\n`))[0];
-  const names = ["changePolicy", "saveProjectPolicy", "deleteProjectPolicy", "syncUpstreamModels", "refreshDreamTeam", "calibrateTool"];
-  const calls = [];
-  const alerts = [];
+// public/more.js in a small stand-in for the browser. cockpit-page.test.mjs does the same for public/cockpit.js.
+test("8. Every change the tools behind More make carries the local header, and a refused policy change is shown", async () => {
+  const script = fs.readFileSync(new URL("../public/more.js", import.meta.url), "utf8");
   const fields = new Map();
-  const element = (id) => fields.get(id) || fields.set(id, { value: "shop", checked: true }).get(id);
-  let answer = { ok: true, status: 200, json: async () => ({ ok: true }) };
-  const noop = async () => {};
-  const page = new Function(
-    "fetch", "alert", "document", "window", "refresh", "loadRecommendation", "updateDreamPreview",
-    `${script.match(/\n    const CHANGE_HEADERS = .*\n/)[0]}${names.map(pick).join("")}return { ${names.join(", ")} };`
-  )(async (url, init) => (calls.push([url, init]), answer), (m) => alerts.push(m), { getElementById: element },
-    { prompt: () => "text", alert: (m) => alerts.push(m) }, noop, noop, noop);
+  const listeners = {};
+  const getElementById = (id) => {
+    if (!fields.has(id)) fields.set(id, { value: "shop", checked: true, dataset: {}, focus() {}, addEventListener: (type, fn) => (listeners[`${id} ${type}`] = fn) });
+    return fields.get(id);
+  };
+  const changes = [];
+  let answer = { ok: true, status: 200, json: async () => ({}) };
+  const fetch = async (url, init) => (init ? (changes.push([init.method, url, init.headers]), answer) : { ok: true, status: 200, json: async () => ({}) });
+  const document = { getElementById, addEventListener: (type, fn) => (listeners[type] = fn), querySelector: () => null };
+  vm.runInNewContext(script, { document, fetch, URLSearchParams, location: { search: "" }, setInterval() {}, setTimeout, console });
+  const press = async (selector, dataset = {}) => {
+    listeners.click({ target: { closest: (s) => (s === selector ? { dataset } : null) } });
+    await new Promise((r) => setTimeout(r, 5));
+  };
+  await press("#pol-save-btn");
+  await press("[data-remove-policy]", { removePolicy: "shop" });
+  await press("[data-calibrate]", { calibrate: "claude" });
+  await listeners["dream-name input"]();
+  assert.deepEqual(changes.map(([method, url]) => `${method} ${url}`), ["POST /v1/policies", "DELETE /v1/policies?project=shop", "POST /v1/accounts/calibrate", "POST /v1/dream-team"]);
+  assert.equal(changes.length, script.match(/method: "(POST|DELETE)"/g).length, "a new change in more.js belongs in this test");
+  for (const [method, url, headers] of changes) assert.equal(headers["x-gc-local-admin"], "1", `${method} ${url}`);
 
-  await page.saveProjectPolicy();
-  await page.deleteProjectPolicy("shop");
-  await page.syncUpstreamModels();
-  await page.refreshDreamTeam();
-  await page.calibrateTool("claude");
-  assert.equal(calls.length, 5);
-  assert.equal(calls.length, script.match(/method: "(POST|DELETE)"/g).length, "a new change on the page belongs in this test");
-  for (const [url, init] of calls) assert.equal(init.headers["x-gc-local-admin"], "1", url);
-  assert.deepEqual(alerts, []);
-  assert.equal(element("pol-project").value, "");
-
-  element("pol-project").value = "shop";
   answer = { ok: false, status: 403, json: async () => ({ error: { message: "not from here" } }) };
-  await page.saveProjectPolicy();
-  await page.deleteProjectPolicy("shop");
-  assert.deepEqual(alerts, Array(2).fill("The policy was not changed: not from here"));
-  assert.equal(element("pol-project").value, "shop", "what the operator typed stays");
+  for (const [selector, dataset] of [["#pol-save-btn"], ["[data-remove-policy]", { removePolicy: "shop" }]]) {
+    fields.get("pol-result").textContent = "";
+    await press(selector, dataset);
+    assert.equal(fields.get("pol-result").textContent, "That did not work: not from here");
+  }
+  assert.equal(fields.get("pol-project").value, "shop", "what the operator typed stays");
 });
 
 test("9. gc freerouter calibrate still reaches the running router", async (t) => {

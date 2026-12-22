@@ -772,8 +772,8 @@ test("model card style: GCDS files in order, semantic tokens only, the design sy
   const links = [...card.matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((x) => x[1]);
   assert.deepEqual(links, ["../gcds/fonts.css", "../gcds/tokens.css", "../gcds/base.css", "../gcds/components.css", "../card.css"]);
   const manifest = JSON.parse(fs.readFileSync(path.join(GCDS_DIR, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.0.0");
-  assert.equal(fs.readFileSync(path.join(GCDS_DIR, "VERSION"), "utf8").trim(), "1.0.0");
+  assert.equal(manifest.version, "1.2.0");
+  assert.equal(fs.readFileSync(path.join(GCDS_DIR, "VERSION"), "utf8").trim(), "1.2.0");
   for (const [file, sha] of Object.entries(manifest.files)) assert.equal(crypto.createHash("sha256").update(fs.readFileSync(path.join(GCDS_DIR, file))).digest("hex"), sha, file);
 });
 

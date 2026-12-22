@@ -19,7 +19,7 @@ function sanitizeTag(val, fallback) {
   return cleaned || fallback;
 }
 
-function decodePathTag(raw) {
+export function decodePathTag(raw) {
   try {
     return decodeURIComponent(raw);
   } catch {

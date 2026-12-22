@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic · Free Router (mockup)</title>
+<link rel="stylesheet" href="../../../public/gcds/fonts.css">
+<link rel="stylesheet" href="../../../public/gcds/tokens.css">
+<link rel="stylesheet" href="../../../public/gcds/components.css">
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<div class="fr-app">
+  <header class="gc-topbar">
+    <span class="gc-brand"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-freerouter"/></svg>Free Router</span>
+    <div class="fr-topbar-right">
+      <span class="gc-seal">Mockup · GCDS 1.0.0</span>
+      <p class="gc-status-line" data-state="offline"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg><span class="gc-status-line__text">Snapshot, not live · 21 Dec 2026, 23:33 UTC</span></p>
+    </div>
+  </header>
+  <div class="gc-decision-bar" data-state="decisions">
+    <svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg>
+    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: none of the offered models can be used</span>
+    <a class="gc-decision-bar__open" href="providers.html">Open Providers<svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg></a>
+  </div>
+  <nav class="gc-rail" aria-label="Pages">
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="overview.html" aria-label="Overview"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-city"/></svg><span class="gc-rail__name">Overview</span></a></li>
+        <li><a class="gc-rail__row" href="traffic.html" aria-label="Traffic" aria-current="page"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg><span class="gc-rail__name">Traffic</span></a></li>
+        <li><a class="gc-rail__row" href="models.html" aria-label="Models"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg><span class="gc-rail__name">Models</span></a></li>
+        <li><a class="gc-rail__row" href="providers.html" aria-label="Providers"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><span class="gc-rail__name">Providers</span></a></li>
+    </ul>
+    <p class="gc-rail__label">Other</p>
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="more.html" aria-label="More"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-more"/></svg><span class="gc-rail__name">More</span></a></li>
+        <li><a class="gc-rail__row" href="index.html" aria-label="Page map"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg><span class="gc-rail__name">Page map</span></a></li>
+    </ul>
+    <div class="gc-rail__footer">
+      <p class="gc-status-line" data-state="online"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg><span class="gc-status-line__text">$0.00 spent today</span></p>
+    </div>
+  </nav>
+  <main class="fr-main" id="main">
+    <header class="fr-page-head">
+      <span class="gc-eyebrow">Traffic</span>
+      <h1>Where did requests go, and why?</h1>
+      <p>Every answer today came from one NVIDIA model. Before it got there, each request passed over 14 other models, mostly for a missing key.</p>
+    </header>
+    <div class="fr-range" role="group" aria-label="Time range">
+      <span class="fr-small fr-muted">Show</span>
+      <button class="gc-btn gc-btn--ghost gc-btn--sm" type="button">Last hour</button>
+      <button class="gc-btn gc-btn--sm" type="button" aria-pressed="true"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-check"/></svg>Today</button>
+      <button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" disabled>7 days (history starts 21 Dec)</button>
+    </div>
+    <div class="fr-grid">
+      <section class="gc-pane fr-plate fr-span-12" aria-labelledby="h-in-flight-now">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-in-flight-now"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-play"/></svg>In flight now</h2></div>
+        <div class="gc-empty"><p class="gc-empty__title">Nothing in flight</p><p class="gc-empty__text">0 requests are waiting on a provider. A running request shows its agent, model and wait time here.</p></div>
+      </section>
+      <section class="gc-pane fr-plate fr-span-7" aria-labelledby="h-who-answered">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-who-answered"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-check"/></svg>Who answered</h2><button class="gc-btn gc-btn--primary gc-btn--sm" type="button">List the 62 unanswered requests</button></div>
+        <div class="gc-table-wrap"><table class="gc-table">
+          <thead><tr><th>Provider and model</th><th class="fr-right">Requests</th><th class="fr-right">Answered</th><th class="fr-right">Median wait</th></tr></thead>
+          <tbody>
+            <tr><td><span class="fr-cell-icon"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg>NVIDIA</span><span class="fr-model">nemotron-3.5-lightning-30b-a3b</span></td><td class="fr-num fr-right">214</td><td class="fr-num fr-right">214</td><td class="fr-num fr-right">1.8 s</td></tr>
+            <tr><td><span class="fr-cell-icon"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg>No free model left</span><span class="fr-muted fr-small">Model tests asking for gemini-3.5-flash and nemotron-3-ultra</span></td><td class="fr-num fr-right">62</td><td class="fr-num fr-right">0</td><td class="fr-num fr-right">—</td></tr>
+            <tr><td><span class="fr-cell-icon"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-close"/></svg>Cancelled by the client</span></td><td class="fr-num fr-right">1</td><td class="fr-num fr-right">0</td><td class="fr-num fr-right">—</td></tr>
+          </tbody>
+        </table></div>
+        <p class="fr-note"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-info"/></svg><span>The quota ledger counts 1,390 NVIDIA calls today, but the audit log holds only 277 requests. Why they differ is not known yet.</span></p>
+      </section>
+      <section class="gc-pane fr-plate fr-span-5" aria-labelledby="h-why-other-models-were-skipped">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-why-other-models-were-skipped"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-filter"/></svg>Why other models were skipped</h2></div>
+        <p class="fr-small fr-muted">3,087 skips across 277 requests, a median of 14 for each answer.</p>
+        <ul class="fr-reasons">
+          <li><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-key"/></svg><span>No key set</span><span class="fr-num">1,075</span><progress class="gc-progress gc-progress--info" value="1075" max="3087" aria-label="No key set: 1075 of 3,087 skips">1075</progress><p class="fr-why">Five providers have no API key here.</p></li>
+          <li><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg><span>Cooling down after a rate limit</span><span class="fr-num">511</span><progress class="gc-progress gc-progress--info" value="511" max="3087" aria-label="Cooling down after a rate limit: 511 of 3,087 skips">511</progress><p class="fr-why">The model said “slow down” and gets a rest.</p></li>
+          <li><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-lock"/></svg><span>May train on your data</span><span class="fr-num">448</span><progress class="gc-progress gc-progress--info" value="448" max="3087" aria-label="May train on your data: 448 of 3,087 skips">448</progress><p class="fr-why">Blocked for private projects by policy.</p></li>
+          <li><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-park"/></svg><span>Retired by the provider</span><span class="fr-num">430</span><progress class="gc-progress gc-progress--info" value="430" max="3087" aria-label="Retired by the provider: 430 of 3,087 skips">430</progress><p class="fr-why">The model is no longer offered upstream.</p></li>
+          <li><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-wrench"/></svg><span>Can't use tools in this format</span><span class="fr-num">412</span><progress class="gc-progress gc-progress--info" value="412" max="3087" aria-label="Can't use tools in this format: 412 of 3,087 skips">412</progress><p class="fr-why">The model rejects the tool-call format the client sends.</p></li>
+          <li><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg><span>Request too big for the model's limit</span><span class="fr-num">211</span><progress class="gc-progress gc-progress--info" value="211" max="3087" aria-label="Request too big for the model's limit: 211 of 3,087 skips">211</progress><p class="fr-why">For example 13,588 tokens against Groq's 12,000 a minute.</p></li>
+        </ul>
+      </section>
+      <section class="gc-pane fr-plate fr-span-12" aria-labelledby="h-latest-requests">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-latest-requests"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg>Latest requests</h2></div>
+        <div class="gc-table-wrap"><table class="gc-table">
+          <thead><tr><th>Time (UTC)</th><th>Sent by</th><th>Model</th><th>Result</th><th class="fr-right">Wait</th></tr></thead>
+          <tbody>
+            <tr><td class="fr-num">23:33</td><td>Model test</td><td class="fr-model">nemotron-3-ultra-550b-a55b</td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--warning"></span>No free model</span></td><td class="fr-num fr-right">—</td></tr>
+            <tr><td class="fr-num">23:33</td><td>Model test</td><td class="fr-model">gemini-3.5-flash</td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--idle"></span>Cancelled by client</span></td><td class="fr-num fr-right">—</td></tr>
+            <tr><td class="fr-num">23:15</td><td>Unnamed session</td><td class="fr-model">nemotron-3.5-lightning-30b-a3b</td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--success"></span>Answered</span></td><td class="fr-num fr-right">1.2 s</td></tr>
+            <tr><td class="fr-num">23:15</td><td>Unnamed session</td><td class="fr-model">nemotron-3.5-lightning-30b-a3b</td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--success"></span>Answered</span></td><td class="fr-num fr-right">1.6 s</td></tr>
+            <tr><td class="fr-num">23:15</td><td>Unnamed session</td><td class="fr-model">nemotron-3.5-lightning-30b-a3b</td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--success"></span>Answered</span></td><td class="fr-num fr-right">2.2 s</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

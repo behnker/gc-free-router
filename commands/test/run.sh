@@ -14,4 +14,5 @@ if command -v gc >/dev/null 2>&1; then
 fi
 
 echo "==> Running automated Node test suite..."
-node --test "${PACK_DIR}/test/router.test.mjs" "${PACK_DIR}/test/request-guard.test.mjs"
+node --test "${PACK_DIR}/test/router.test.mjs" "${PACK_DIR}/test/request-guard.test.mjs" \
+  "${PACK_DIR}/test/cockpit.test.mjs" "${PACK_DIR}/test/cockpit-page.test.mjs" "${PACK_DIR}/test/local-ai-heavy.test.mjs"

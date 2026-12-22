@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview · Free Router (mockup)</title>
+<link rel="stylesheet" href="../../../public/gcds/fonts.css">
+<link rel="stylesheet" href="../../../public/gcds/tokens.css">
+<link rel="stylesheet" href="../../../public/gcds/components.css">
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<div class="fr-app">
+  <header class="gc-topbar">
+    <span class="gc-brand"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-freerouter"/></svg>Free Router</span>
+    <div class="fr-topbar-right">
+      <span class="gc-seal">Mockup · GCDS 1.0.0</span>
+      <p class="gc-status-line" data-state="offline"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg><span class="gc-status-line__text">Snapshot, not live · 21 Dec 2026, 23:33 UTC</span></p>
+    </div>
+  </header>
+  <div class="gc-decision-bar" data-state="decisions">
+    <svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg>
+    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: none of the offered models can be used</span>
+    <a class="gc-decision-bar__open" href="providers.html">Open Providers<svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg></a>
+  </div>
+  <nav class="gc-rail" aria-label="Pages">
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="overview.html" aria-label="Overview" aria-current="page"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-city"/></svg><span class="gc-rail__name">Overview</span></a></li>
+        <li><a class="gc-rail__row" href="traffic.html" aria-label="Traffic"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg><span class="gc-rail__name">Traffic</span></a></li>
+        <li><a class="gc-rail__row" href="models.html" aria-label="Models"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg><span class="gc-rail__name">Models</span></a></li>
+        <li><a class="gc-rail__row" href="providers.html" aria-label="Providers"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><span class="gc-rail__name">Providers</span></a></li>
+    </ul>
+    <p class="gc-rail__label">Other</p>
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="more.html" aria-label="More"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-more"/></svg><span class="gc-rail__name">More</span></a></li>
+        <li><a class="gc-rail__row" href="index.html" aria-label="Page map"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg><span class="gc-rail__name">Page map</span></a></li>
+    </ul>
+    <div class="gc-rail__footer">
+      <p class="gc-status-line" data-state="online"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg><span class="gc-status-line__text">$0.00 spent today</span></p>
+    </div>
+  </nav>
+  <main class="fr-main" id="main">
+    <header class="fr-page-head">
+      <span class="gc-eyebrow">Overview</span>
+      <h1>Where is my traffic going, and is it healthy?</h1>
+      <p>Almost all of it goes to one model on NVIDIA. 3 out of 4 requests got an answer, and it cost nothing. Five other providers have a key and sit idle.</p>
+    </header>
+    <div class="fr-grid">
+      <section class="gc-pane fr-plate fr-span-12" aria-labelledby="h-traffic-today">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-traffic-today"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg>Traffic today</h2><a class="gc-btn gc-btn--ghost gc-btn--sm" href="traffic.html">See every request<svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg></a></div>
+        <p class="fr-small fr-muted">Requests sent to each provider since 00:00 UTC, from the quota ledger.</p>
+        <div class="fr-share" role="img" aria-label="NVIDIA 1,390 requests, 99.9%. Groq 1 request. Cloudflare, Google, OpenRouter, OVHcloud: none.">
+          <span class="fr-seg fr-seg--info fr-w-1390"></span><span class="fr-seg fr-seg--success fr-w-1"></span>
+        </div>
+        <ul class="fr-legend">
+            <li><span class="gc-dot gc-dot--info"></span>NVIDIA<span class="fr-num">1,390</span><span class="fr-muted fr-small">99.9%</span></li>
+            <li><span class="gc-dot gc-dot--success"></span>Groq<span class="fr-num">1</span><span class="fr-muted fr-small">0.1%</span></li>
+            <li><span class="gc-dot gc-dot--idle"></span>Cloudflare<span class="fr-num">0</span><span class="fr-muted fr-small">0%</span></li>
+            <li><span class="gc-dot gc-dot--idle"></span>Google<span class="fr-num">0</span><span class="fr-muted fr-small">0%</span></li>
+            <li><span class="gc-dot gc-dot--idle"></span>OpenRouter<span class="fr-num">0</span><span class="fr-muted fr-small">0%</span></li>
+            <li><span class="gc-dot gc-dot--idle"></span>OVHcloud<span class="fr-num">0</span><span class="fr-muted fr-small">0%</span></li>
+        </ul>
+        <p class="fr-note"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-info"/></svg><span>Last 7 days: not known yet. The audit log starts on 21 Dec 2026.</span></p>
+        <div class="fr-stats">
+          <div class="fr-stat"><span class="gc-eyebrow"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-queue"/></svg>Requests</span><span class="fr-num">277</span></div>
+          <div class="fr-stat"><span class="gc-eyebrow"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-check"/></svg>Answered</span><span class="fr-num">77%</span></div>
+          <div class="fr-stat"><span class="gc-eyebrow"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg>Median wait</span><span class="fr-num">1.8 s</span></div>
+          <div class="fr-stat"><span class="gc-eyebrow"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg>Spent</span><span class="fr-num">$0.00</span></div>
+        </div>
+      </section>
+      <section class="gc-pane fr-plate fr-span-7" aria-labelledby="h-who-the-crew-talks-to">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-who-the-crew-talks-to"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-user"/></svg>Who the crew talks to</h2></div>
+        <p class="fr-small fr-muted">Requests in the audit log today, by the agent that sent them. 62 more came from model tests.</p>
+        <ul class="fr-crew">
+          <li class="fr-idle"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-mayor"/></svg></span><span class="fr-crew-name">Mayor<span class="fr-num">0</span></span><span class="fr-crew-model">No requests through Free Router</span></li>
+          <li class="fr-idle"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-polecat"/></svg></span><span class="fr-crew-name">Builders<span class="fr-num">0</span></span><span class="fr-crew-model">No requests through Free Router</span></li>
+          <li class="fr-idle"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-refinery"/></svg></span><span class="fr-crew-name">Reviewers<span class="fr-num">0</span></span><span class="fr-crew-model">No requests through Free Router</span></li>
+          <li><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-witness"/></svg></span><span class="fr-crew-name">Watchers<span class="fr-num">204</span></span><span class="fr-crew-model">nemotron-3.5-lightning-30b-a3b · NVIDIA</span></li>
+          <li class="fr-idle"><span class="fr-character fr-character--pending"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-user"/></svg></span><span class="fr-crew-name">Deacon<span class="fr-num">0</span></span><span class="fr-crew-model">No requests through Free Router</span></li>
+          <li class="fr-idle"><span class="fr-character fr-character--pending"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-wake"/></svg></span><span class="fr-crew-name">Boot<span class="fr-num">0</span></span><span class="fr-crew-model">No requests through Free Router</span></li>
+          <li class="fr-idle"><span class="fr-character fr-character--pending"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-wrench"/></svg></span><span class="fr-crew-name">Dogs<span class="fr-num">0</span></span><span class="fr-crew-model">No requests through Free Router</span></li>
+          <li><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-wisp"/></svg></span><span class="fr-crew-name">Unnamed session<span class="fr-num">11</span></span><span class="fr-crew-model">nemotron-3.5-lightning-30b-a3b · NVIDIA</span></li>
+        </ul>
+        <p class="fr-note"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-info"/></svg><span>Deacon, Boot and Dogs show a stand-in glyph until GCDS 1.2.0 adds their characters.</span></p>
+      </section>
+      <section class="gc-pane fr-plate fr-span-5" aria-labelledby="h-room-for-more-free-use">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-room-for-more-free-use"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg>Room for more free use</h2></div>
+        <ol class="fr-opps">
+          <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-key"/></svg><h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. The key and the account are fine: the catalogue offers only models that cannot be used (gfr-0yl).</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers</a></li>
+          <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-lock"/></svg><h3>Google and OpenRouter are held back on purpose</h3><p>Both have a key and served 0 requests. They may train on your data, so private projects skip them (448 skips today). Public projects could use them.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="more.html">Review project policy</a></li>
+          <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg><h3>62 model-test requests found no free model</h3><p>Every candidate was cooling down, retired or blocked. Their requested models are listed on Traffic.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="traffic.html">See why on Traffic</a></li>
+        </ol>
+        <p class="fr-note"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-info"/></svg><span>Groq isn't listed: it has only 12,000 tokens a minute, and a Watcher request averages 39,900 tokens.</span></p>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

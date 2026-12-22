@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Models · Free Router (mockup)</title>
+<link rel="stylesheet" href="../../../public/gcds/fonts.css">
+<link rel="stylesheet" href="../../../public/gcds/tokens.css">
+<link rel="stylesheet" href="../../../public/gcds/components.css">
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<div class="fr-app">
+  <header class="gc-topbar">
+    <span class="gc-brand"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-freerouter"/></svg>Free Router</span>
+    <div class="fr-topbar-right">
+      <span class="gc-seal">Mockup · GCDS 1.0.0</span>
+      <p class="gc-status-line" data-state="offline"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg><span class="gc-status-line__text">Snapshot, not live · 21 Dec 2026, 23:33 UTC</span></p>
+    </div>
+  </header>
+  <div class="gc-decision-bar" data-state="decisions">
+    <svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg>
+    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: none of the offered models can be used</span>
+    <a class="gc-decision-bar__open" href="providers.html">Open Providers<svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg></a>
+  </div>
+  <nav class="gc-rail" aria-label="Pages">
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="overview.html" aria-label="Overview"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-city"/></svg><span class="gc-rail__name">Overview</span></a></li>
+        <li><a class="gc-rail__row" href="traffic.html" aria-label="Traffic"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg><span class="gc-rail__name">Traffic</span></a></li>
+        <li><a class="gc-rail__row" href="models.html" aria-label="Models" aria-current="page"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg><span class="gc-rail__name">Models</span></a></li>
+        <li><a class="gc-rail__row" href="providers.html" aria-label="Providers"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><span class="gc-rail__name">Providers</span></a></li>
+    </ul>
+    <p class="gc-rail__label">Other</p>
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="more.html" aria-label="More"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-more"/></svg><span class="gc-rail__name">More</span></a></li>
+        <li><a class="gc-rail__row" href="index.html" aria-label="Page map"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg><span class="gc-rail__name">Page map</span></a></li>
+    </ul>
+    <div class="gc-rail__footer">
+      <p class="gc-status-line" data-state="online"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg><span class="gc-status-line__text">$0.00 spent today</span></p>
+    </div>
+  </nav>
+  <main class="fr-main" id="main">
+    <header class="fr-page-head">
+      <span class="gc-eyebrow">Models</span>
+      <h1>Which model should do which job?</h1>
+      <p>Only the Watchers use Free Router today. Their model was never put through the model tests; inkling-2-mini was, and scored well.</p>
+    </header>
+    <div class="fr-grid">
+      <section class="gc-pane fr-plate fr-span-12" aria-labelledby="h-jobs-and-their-models">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-jobs-and-their-models"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg>Jobs and their models</h2></div>
+        <div class="gc-table-wrap"><table class="gc-table">
+          <thead><tr><th>Job</th><th>Uses now</th><th>Test score</th><th>Speed</th><th>Context</th><th>Better free option</th></tr></thead>
+          <tbody>
+            <tr><td><span class="fr-cell-icon"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-witness"/></svg></span>Watchers</span></td><td><span class="fr-model">nemotron-3.5-lightning-30b-a3b</span><br><span class="fr-small fr-muted">NVIDIA</span></td><td>Not tested</td><td>1.8 s median</td><td>Not known</td><td>inkling-2-mini (NVIDIA): 100 research, 100 analyse, 90 decide</td></tr>
+            <tr class="fr-muted"><td><span class="fr-cell-icon"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-mayor"/></svg></span>Mayor</span></td><td><span class="fr-model">Not routed here</span><br><span class="fr-small fr-muted">—</span></td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+            <tr class="fr-muted"><td><span class="fr-cell-icon"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-polecat"/></svg></span>Builders</span></td><td><span class="fr-model">Not routed here</span><br><span class="fr-small fr-muted">—</span></td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+            <tr class="fr-muted"><td><span class="fr-cell-icon"><span class="fr-character"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-refinery"/></svg></span>Reviewers</span></td><td><span class="fr-model">Not routed here</span><br><span class="fr-small fr-muted">—</span></td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+            <tr class="fr-muted"><td><span class="fr-cell-icon"><span class="fr-character fr-character--pending"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-user"/></svg></span>Deacon, Boot, Dogs</span></td><td><span class="fr-model">Not routed here</span><br><span class="fr-small fr-muted">—</span></td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+          </tbody>
+        </table></div>
+        <p class="fr-note"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-info"/></svg><span>Scores are out of 100, from the model test pilot-2026-12-19. Context size is not in the catalogue for these models, so it shows “Not known”.</span></p>
+      </section>
+      <section class="gc-pane fr-plate fr-span-7" aria-labelledby="h-change-watchers">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-change-watchers"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-refresh"/></svg>Change: Watchers</h2></div>
+        <div class="fr-change">
+          <div class="fr-side"><span class="gc-eyebrow">Before</span><span class="fr-model">nemotron-3.5-lightning-30b-a3b</span>
+            <dl><dt>Provider</dt><dd>NVIDIA</dd><dt>Test score</dt><dd>Not tested</dd><dt>Short answer</dt><dd>1.8 s median wait (audit)</dd><dt>Trains on data</dt><dd>No</dd></dl></div>
+          <svg class="gc-icon gc-icon--lg" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg>
+          <div class="fr-side fr-side--after"><span class="gc-eyebrow">After</span><span class="fr-model">inkling-2-mini</span>
+            <dl><dt>Provider</dt><dd>NVIDIA</dd><dt>Test score</dt><dd>100 research · 100 analyse · 90 decide · 0 self-guide</dd><dt>Short answer</dt><dd>0.71 s (test)</dd><dt>Trains on data</dt><dd>No</dd></dl></div>
+        </div>
+        <p class="fr-note"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg><span>Still NVIDIA, so this improves quality, not spread. It also failed image input in the test (HTTP 503).</span></p>
+        <div class="gc-btn-row"><button class="gc-btn gc-btn--primary" type="button">Send Watcher jobs to inkling-2-mini</button><button class="gc-btn gc-btn--ghost" type="button">Keep the current model</button></div>
+      </section>
+      <section class="gc-pane fr-plate fr-span-5" aria-labelledby="h-model-tests">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-model-tests"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg>Model tests</h2><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button"><svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-play"/></svg>Test another model</button></div>
+        <div class="gc-table-wrap"><table class="gc-table">
+          <thead><tr><th>Model</th><th>Result</th></tr></thead>
+          <tbody>
+            <tr><td class="fr-model">inkling-2-mini<br><span class="fr-small fr-muted">NVIDIA</span></td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--success"></span>4 of 5 stages scored</span><span class="fr-small fr-muted">0.71 s short answer · 206 tokens/s</span></td></tr>
+            <tr><td class="fr-model">nemotron-3-ultra-550b-a55b<br><span class="fr-small fr-muted">NVIDIA</span></td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--danger"></span>Not finished</span><span class="fr-small fr-muted">The provider marked it degraded</span></td></tr>
+            <tr><td class="fr-model">gemini-3.5-flash<br><span class="fr-small fr-muted">Google</span></td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--warning"></span>Not finished</span><span class="fr-small fr-muted">Unavailable, then hit the 60-request cap</span></td></tr>
+          </tbody>
+        </table></div>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

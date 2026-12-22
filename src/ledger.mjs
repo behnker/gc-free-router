@@ -166,6 +166,8 @@ export class QuotaLedger {
         cooldownUntilMs: 0,
         lastCooldownReason: null,
         remainingRequestsHeader: null,
+        remainingRequestsModel: null, // the model whose answer carried that count: the limits are per model
+        remainingRequestsAt: null,
         remainingTokensHeader: null,
         resetRequestsAtMs: null,
         resetTokensAtMs: null,
@@ -544,6 +546,8 @@ export class QuotaLedger {
     const remTok = headers.get("x-ratelimit-remaining-tokens");
     if (remReq !== null && remReq !== undefined) {
       pState.remainingRequestsHeader = remReq;
+      pState.remainingRequestsModel = modelId;
+      pState.remainingRequestsAt = new Date(nowMs).toISOString();
     }
     if (remTok !== null && remTok !== undefined) {
       pState.remainingTokensHeader = remTok;

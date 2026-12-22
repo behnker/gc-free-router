@@ -962,6 +962,11 @@ export function listAllAllowlistedModels() {
   return entries;
 }
 
+// Whether the coding or patrol ring, the two that a role's model choice applies to, uses this model.
+export function isInGeneralRing(providerId, modelId) {
+  return ["coding", "patrol"].some((ring) => RING_PRIORITIES[ring].some(([p, m]) => p === providerId && m === modelId));
+}
+
 // The key to send to this provider, or "" for none. Every request to a provider takes its key from here,
 // so a provider that bills requests made with a key (keyUnusedNote) is always called without one.
 export function providerApiKey(provider, env) {

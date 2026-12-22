@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page map · Free Router (mockup)</title>
+<link rel="stylesheet" href="../../../public/gcds/fonts.css">
+<link rel="stylesheet" href="../../../public/gcds/tokens.css">
+<link rel="stylesheet" href="../../../public/gcds/components.css">
+<link rel="stylesheet" href="mockup.css">
+</head>
+<body>
+<div class="fr-app">
+  <header class="gc-topbar">
+    <span class="gc-brand"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-freerouter"/></svg>Free Router</span>
+    <div class="fr-topbar-right">
+      <span class="gc-seal">Mockup · GCDS 1.0.0</span>
+      <p class="gc-status-line" data-state="offline"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-clock"/></svg><span class="gc-status-line__text">Snapshot, not live · 21 Dec 2026, 23:33 UTC</span></p>
+    </div>
+  </header>
+  <div class="gc-decision-bar" data-state="healthy"></div>
+  <nav class="gc-rail" aria-label="Pages">
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="overview.html" aria-label="Overview"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-city"/></svg><span class="gc-rail__name">Overview</span></a></li>
+        <li><a class="gc-rail__row" href="traffic.html" aria-label="Traffic"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg><span class="gc-rail__name">Traffic</span></a></li>
+        <li><a class="gc-rail__row" href="models.html" aria-label="Models"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg><span class="gc-rail__name">Models</span></a></li>
+        <li><a class="gc-rail__row" href="providers.html" aria-label="Providers"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg><span class="gc-rail__name">Providers</span></a></li>
+    </ul>
+    <p class="gc-rail__label">Other</p>
+    <ul class="gc-rail__list">
+        <li><a class="gc-rail__row" href="more.html" aria-label="More"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-more"/></svg><span class="gc-rail__name">More</span></a></li>
+        <li><a class="gc-rail__row" href="index.html" aria-label="Page map" aria-current="page"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg><span class="gc-rail__name">Page map</span></a></li>
+    </ul>
+    <div class="gc-rail__footer">
+      <p class="gc-status-line" data-state="online"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg><span class="gc-status-line__text">$0.00 spent today</span></p>
+    </div>
+  </nav>
+  <main class="fr-main" id="main">
+    <header class="fr-page-head">
+      <span class="gc-eyebrow">Page map · gfr-8a4 Stage 1</span>
+      <h1>Four pages, each answering one question</h1>
+      <p>Static mockups for the operator to approve before anything is built. Numbers are real, from one snapshot of this machine (21 Dec 2026, 23:33 UTC).</p>
+    </header>
+    <div class="fr-grid">
+      <section class="gc-pane fr-plate fr-span-12" aria-labelledby="h-pages">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-pages"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-formula"/></svg>Pages</h2></div>
+        <ul class="fr-map">
+        <li><a href="overview.html"><article class="gc-card gc-card--interactive">
+          <h3 class="gc-card__title"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-city"/></svg>Overview</h3>
+          <dl><dt>Answers</dt><dd>Where is my traffic going, and is it healthy?</dd><dt>Main action</dt><dd>The top opportunity's button</dd><dt>Data</dt><dd>Quota ledger, audit log</dd><dt>Takes over from</dt><dd>Calm Overview</dd></dl>
+        </article></a></li>
+        <li><a href="traffic.html"><article class="gc-card gc-card--interactive">
+          <h3 class="gc-card__title"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-convoy"/></svg>Traffic</h3>
+          <dl><dt>Answers</dt><dd>Where did requests go, and why?</dd><dt>Main action</dt><dd>List the unanswered requests</dd><dt>Data</dt><dd>/v1/inflight, /v1/audit, audit log</dd><dt>Takes over from</dt><dd>Live In-Flight &amp; Audit</dd></dl>
+        </article></a></li>
+        <li><a href="models.html"><article class="gc-card gc-card--interactive">
+          <h3 class="gc-card__title"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-chip"/></svg>Models</h3>
+          <dl><dt>Answers</dt><dd>Which model should do which job?</dd><dt>Main action</dt><dd>Send a job to another model, with before and after</dd><dt>Data</dt><dd>Audit log, model tests, catalogue</dd><dt>Takes over from</dt><dd>Model Encyclopedia &amp; Benchmark</dd></dl>
+        </article></a></li>
+        <li><a href="providers.html"><article class="gc-card gc-card--interactive">
+          <h3 class="gc-card__title"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-cloud"/></svg>Providers</h3>
+          <dl><dt>Answers</dt><dd>Which providers can I use, and how much is left?</dd><dt>Main action</dt><dd>Sync model lists (and Refresh quotas)</dd><dt>Data</dt><dd>/v1/status, quota ledger</dd><dt>Takes over from</dt><dd>Provider tiles from Calm Overview (gfr-pr8)</dd></dl>
+        </article></a></li>
+        <li><a href="more.html"><article class="gc-card gc-card--interactive">
+          <h3 class="gc-card__title"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-more"/></svg>More</h3>
+          <dl><dt>Holds</dt><dd>Activity packs, Dream Team and share, Use outside Gas City, Project policy</dd><dt>Changes</dt><dd>None in function: moved, not deleted</dd></dl>
+        </article></a></li>
+        </ul>
+      </section>
+      <section class="gc-pane fr-plate fr-span-6" aria-labelledby="h-rules-every-page-keeps">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-rules-every-page-keeps"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-check"/></svg>Rules every page keeps</h2></div>
+        <ul class="fr-prose">
+          <li>One question in the heading, a one-line answer under it.</li>
+          <li>At most one gold button in each pane, worded as what it does.</li>
+          <li>An icon on every nav item, tile and status. Status is never colour alone.</li>
+          <li>Plain words, no ? tooltips. Internal ids only in a small details line.</li>
+          <li>A number that isn't recorded says “not known”.</li>
+          <li>The top bar says whether the data is live.</li>
+        </ul>
+      </section>
+      <section class="gc-pane fr-plate fr-span-6" aria-labelledby="h-waiting-on-gcds-gds-qrt-">
+        <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-waiting-on-gcds-gds-qrt-"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-release"/></svg>Waiting on GCDS 1.2.0 (gds-qrt)</h2></div>
+        <ul class="fr-prose">
+          <li><code class="gc-code">.fr-plate</code> stands in for <code class="gc-code">.gc-plate</code>, the brass card with a screw in each corner.</li>
+          <li><code class="gc-code">.fr-character</code> stands in for <code class="gc-code">.gc-character</code>.</li>
+          <li>Deacon, Boot and Dogs use stand-in glyphs (dashed ring) until their characters exist.</li>
+          <li>Plain-word replacements: “Critical τ=0” becomes “Top models only”, “Neurons” becomes “Cloudflare daily allowance”, and “5h Window” becomes “Resets every 5 hours”.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

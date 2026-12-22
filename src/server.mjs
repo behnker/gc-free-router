@@ -12,6 +12,7 @@ import {
   AuditStore,
   DEFAULT_AUDIT_FILE,
   InflightTracker,
+  decodePathTag,
   extractRequestRoutingPath,
 } from "./audit.mjs";
 import { ACTIVITY_PACKS, getActivityPack } from "./collections.mjs";
@@ -28,7 +29,11 @@ import {
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
 import { SpreadState } from "./spread.mjs";
+import { roleOfAgent } from "./crew.mjs";
+import { AuditWindowReader, buildCockpitPayload } from "./insights.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
+import { ModelScoreStore } from "./model-scores.mjs";
+import { DEFAULT_ROLE_CHOICES_FILE, RoleChoiceStore } from "./role-choices.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
 import { isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
@@ -69,6 +74,33 @@ async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   return JSON.parse(rawBody || "{}");
 }
 
+const PUBLIC_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "public");
+const CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; frame-ancestors 'none'";
+const STATIC_MIME = {
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+// A file of the cockpit. A malformed name throws, and handleRequest answers 400.
+function sendPublicFile(req, res, rawName) {
+  const filePath = path.join(PUBLIC_DIR, decodePathTag(rawName));
+  const mime = STATIC_MIME[path.extname(filePath).toLowerCase()];
+  if (!mime || !filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+    res.end("not found");
+    return;
+  }
+  res.writeHead(200, { "content-type": mime, "cache-control": "no-cache", "content-security-policy": CSP });
+  res.end(req.method === "HEAD" ? "" : fs.readFileSync(filePath));
+}
+
 // What a clear request asks for, or null when it is not exactly one of the three forms: a wrong field name must not
 // clear everything.
 function clearRefusalsTarget(body) {
@@ -106,6 +138,9 @@ export function createRouterServer(options = {}) {
   const discoveryFilePath =
     options.discoveryFilePath ||
     (customDir ? `${customDir}/discovery.json` : DEFAULT_DISCOVERY_FILE);
+  const roleChoicesFilePath =
+    options.roleChoicesFilePath ||
+    (customDir ? `${customDir}/role-models.json` : DEFAULT_ROLE_CHOICES_FILE);
   const envOverrides = options.envOverrides || {};
   const timeoutMs = options.timeoutMs || 45000;
 
@@ -117,6 +152,12 @@ export function createRouterServer(options = {}) {
     options.policyStore || new ProjectPolicyStore(policiesFilePath);
   const discoveryStore =
     options.discoveryStore || new ModelDiscoveryStore(discoveryFilePath);
+  const roleChoices = options.roleChoices || new RoleChoiceStore(roleChoicesFilePath);
+  const auditWindow = new AuditWindowReader(auditStore);
+  // Beside a custom ledger (tests) the model tests are looked for there too, not in the operator's home.
+  const modelScores =
+    options.modelScores ||
+    new ModelScoreStore(options.modelTestsDir || (customDir ? path.join(customDir, "model-tests") : undefined));
   const accountsCache =
     options.accountsCache !== undefined
       ? options.accountsCache
@@ -179,15 +220,19 @@ export function createRouterServer(options = {}) {
         return;
       }
 
+      if ((req.method === "GET" || req.method === "HEAD") && url.pathname.startsWith("/cockpit/")) {
+        sendPublicFile(req, res, url.pathname.slice("/cockpit/".length));
+        return;
+      }
+
       if (
         (req.method === "GET" || req.method === "HEAD") &&
         (pathname === "/" ||
           (pathname === "/v1" &&
             String(req.headers.accept || "").includes("text/html")))
       ) {
-        // Inside another site's frame, a click meant for that site could press "Remove" on a policy here.
-        res.setHeader("x-frame-options", "DENY");
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        // Inside another site's frame, a click meant for that site could change a policy or a role's model here.
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": CSP, "x-frame-options": "DENY" });
         res.end(req.method === "HEAD" ? "" : renderDashboardHtml());
         return;
       }
@@ -207,7 +252,10 @@ export function createRouterServer(options = {}) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify(
-            { activeCount: inflightTracker.active.size, inflight: inflightTracker.list() },
+            {
+              activeCount: inflightTracker.active.size,
+              inflight: inflightTracker.list().map((r) => ({ ...r, role: roleOfAgent(r.agent, r.job) })),
+            },
             null,
             2
           )
@@ -271,6 +319,55 @@ export function createRouterServer(options = {}) {
           const removed = policyStore.removePolicy(proj);
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, removed }, null, 2));
+          return;
+        }
+      }
+
+      if (req.method === "GET" && pathname === "/v1/cockpit") {
+        const nowMs = Date.now();
+        const payload = buildCockpitPayload({
+          status: buildStatusPayload(env, ledger, nowMs, null, {
+            discoveryStore,
+            discoveryLastSyncedAt: discoveryStore.state.lastSyncedAt,
+          }),
+          ledgerProviders: ledger.state.providers,
+          audit: auditWindow.read(nowMs),
+          choices: roleChoices.list(),
+          scores: modelScores.read(),
+          isRetired: (providerId, modelId) => discoveryStore.isRetiredUpstream(providerId, modelId),
+          inflight: inflightTracker.list(nowMs),
+          nowMs,
+        });
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify(payload));
+        return;
+      }
+
+      // Changes how requests are routed. The guard above lets only the router's own page and local programs change it.
+      if (pathname === "/v1/role-models") {
+        if (req.method === "GET") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ roles: roleChoices.list() }, null, 2));
+          return;
+        }
+        if (req.method === "POST" || req.method === "DELETE") {
+          let change;
+          if (req.method === "POST") {
+            const body = await readJsonBody(req).catch((err) => {
+              if (err.statusCode) throw err; // too large
+              return null; // not JSON
+            });
+            if (!body || typeof body !== "object" || Array.isArray(body)) {
+              res.writeHead(400, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { code: "invalid_role_model", message: 'Nothing was changed. Send {"role": "...", "model": "provider/model"}.' } }));
+              return;
+            }
+            change = roleChoices.set(body.role, body.model);
+          } else {
+            change = roleChoices.clear(url.searchParams.get("role") || "");
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...change }, null, 2));
           return;
         }
       }
@@ -673,6 +770,7 @@ export function createRouterServer(options = {}) {
           streamIdleMs: options.streamIdleMs,
           refusalReadBudgetMs: options.refusalReadBudgetMs,
           spreadState,
+          roleChoices,
         });
         return;
       }
@@ -751,6 +849,7 @@ export function createRouterServer(options = {}) {
     inflightTracker,
     auditStore,
     policyStore,
+    roleChoices,
     discoveryStore,
     localAiSupervisor,
     heavySlotCoordinator,

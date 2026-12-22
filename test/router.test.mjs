@@ -1091,7 +1091,7 @@ test("14. /v1/recommend?role=mayor&tolerance=critical returns tolerance, plain-E
   }
 });
 
-test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme toggle, formula metadata UI, and clickable jargon tooltips", async () => {
+test("15. GET / serves the cockpit: version, GCDS tokens, theme, the four pages and the tools behind More", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v21-ui-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
@@ -1109,34 +1109,47 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
 
     // v2.1.0 / v2.2.0 header & Google Fonts
     assert.match(html, /gc-free-router v2\.3\.2/);
-    assert.match(html, /Space\+Grotesk/);
-    assert.match(html, /Saira/);
-    assert.match(html, /IBM\+Plex\+Mono/);
 
-    // Authentic Gas City --gc-* Steampunk-Glassmorphic + Burnished-Gold tokens
-    assert.match(html, /--gc-navy-900:\s*#050912/);
-    assert.match(html, /--gc-navy-880:\s*#0a1422/);
-    assert.match(html, /--gc-gold-300:\s*#f2d995/);
-    assert.match(html, /--gc-gold-400:\s*#d7b35d/);
-    assert.match(html, /--gc-gold-600:\s*#a97e37/);
-    assert.match(html, /\.glass-panel\s*\{/);
-    assert.match(html, /backdrop-filter:\s*blur\(14px\)/);
-    assert.match(html, /localStorage\.getItem\(['"]gascity:theme['"]\)/);
-
-    // Clickable plain-English jargon tooltip terms + Quality Gate + Plain-English Rationale
-    for (const term of [
-      "Zero-Train",
-      "Neurons",
-      "Critical τ=0",
-      "5h Window",
-      "Waterfall",
-      "Project Policy",
-      "Quality Gate",
-      "Plain-English Rationale",
-      "gc.run_target",
-    ]) {
-      assert.ok(html.includes(term), `Cockpit HTML must include '${term}'`);
+    const cssParts = [];
+    for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","cockpit.css"]) {
+      const r = await fetch(`http://127.0.0.1:${port}/cockpit/${f}`);
+      assert.equal(r.status, 200, `served /cockpit/${f} must be fetchable`);
+      cssParts.push(await r.text());
     }
+    const css = cssParts.join("\n");
+    assert.match(css, /"Space Grotesk"/);
+    assert.match(css, /Saira/);
+    assert.match(css, /"IBM Plex Mono"/);
+    assert.match(css, /--gc-navy-900:\s*#050912/);
+    assert.match(css, /--gc-navy-880:\s*#0a1422/);
+    assert.match(css, /--gc-gold-300:\s*#f2d995/);
+    assert.match(css, /--gc-gold-400:\s*#d7b35d/);
+    assert.match(css, /--gc-gold-600:\s*#a97e37/);
+    assert.match(css, /\.gc-glass\s*\{/);
+    assert.match(css, /backdrop-filter:\s*blur\(var\(--gc-glass-blur\)\)/);
+
+    const initResp = await fetch(`http://127.0.0.1:${port}/cockpit/theme-init.js`);
+    assert.equal(initResp.status, 200);
+    assert.match(await initResp.text(), /localStorage\.getItem\(['"]gascity:theme['"]\)/);
+
+    const jsResp = await fetch(`http://127.0.0.1:${port}/cockpit/cockpit.js`);
+    assert.equal(jsResp.status, 200);
+    const js = await jsResp.text();
+    const moreResp = await fetch(`http://127.0.0.1:${port}/cockpit/more.js`);
+    assert.equal(moreResp.status, 200);
+    const more = await moreResp.text();
+
+    for (const page of ["overview", "traffic", "models", "providers", "more"]) {
+      assert.ok(html.includes(`href="#${page}" data-page="${page}"`), `the rail links to ${page}`);
+    }
+    // Every tool the More page offers has its section, and every section is offered.
+    const offered = [...js.matchAll(/^    \["([a-z-]+)", "[a-z-]+", "[A-Z]/gm)].map((m) => m[1]).sort();
+    const sections = [...html.matchAll(/data-tool="([a-z-]+)"/g)].map((m) => m[1]).sort();
+    assert.deepEqual(offered, sections);
+    assert.deepEqual(sections, ["accounts", "advisor", "dream-team", "guide", "outside", "packs", "policy", "requests"]);
+    // No tooltips to decode: the words themselves are plain.
+    assert.ok(!/jargon/i.test(html + js + more), "no jargon tooltips");
+    assert.ok(!/Neurons|Zero-Train|τ/.test(html + js + more), "no unexplained router words on the page");
   } finally {
     await stopServer(server);
   }
@@ -1346,7 +1359,7 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   fs.rmSync(tmpCal, { force: true });
 });
 
-test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons, gate explanation, provider grouping", async () => {
+test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-accept-"));
   const { createRouterServer: createServer } = await import("../src/server.mjs");
   const { server } = createServer({
@@ -1360,42 +1373,19 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
     const resp = await fetch(`http://127.0.0.1:${port}/`);
     assert.equal(resp.status, 200);
     const html = await resp.text();
-    assert.match(html, /Unknown since reset/);
     assert.ok(!html.includes("Sync Claude Usage"), "must not still say Sync Claude Usage");
 
-    const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-    const rendered = renderDashboardHtml();
+    const { readFileSync: rf } = await import("node:fs");
+    const { resolve: rl } = await import("node:path");
+    const cockpitJs = rf(rl(import.meta.dirname, "../public/more.js"), "utf8");
+    assert.match(cockpitJs, /Unknown since reset/);
 
-    // Issue 4: dictionary keys exist and triggers match; no CC-TS
-    const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
-    assert.ok(dictMatch, "JARGON_DICTIONARY must be present");
-    const JARGON_DICTIONARY = new Function("return " + dictMatch[1])();
-    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient"]) {
-      assert.ok(JARGON_DICTIONARY[key], `dictionary missing ${key}`);
-    }
-    for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
-      assert.ok(!String(info.body).includes("CC-TS"), `dictionary body for ${key} must not mention CC-TS`);
-    }
-    for (const m of rendered.matchAll(/showJargon\('([^']+)'/g)) {
-      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
-    }
-    // R2: badge output for every gate must carry a data-jargon key that exists in the dictionary
-    const badgeStart2 = rendered.indexOf("function renderToleranceBadge");
-    const badgeEnd2 = rendered.indexOf("function fmtCountdownMs");
-    const badgeSeg2 = rendered.slice(badgeStart2, badgeEnd2).trim();
-    const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    const renderToleranceBadge = new Function("esc", "return " + badgeSeg2)(esc);
-    for (const [gate, expected] of [["critical","Critical τ=0"],["strict","Strict"],["moderate","Moderate"],["lenient","Lenient"]]) {
-      const html = renderToleranceBadge(gate);
-      assert.ok(html.includes("data-jargon=\"" + expected + "\""), `badge for ${gate} must carry data-jargon="${expected}"`);
-      assert.ok(JARGON_DICTIONARY[expected], `dictionary missing badge key ${expected}`);
-    }
-    assert.match(rendered, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
+    const rendered = cockpitJs;
 
     // Issue 5: no inline JSON-in-handler; copy path is data-snippet
     assert.ok(!/onclick="[^"]*' \+ JSON\.stringify\(/.test(rendered), "inline JSON must not be spliced into onclick");
     assert.match(rendered, /data-snippet=/);
-    assert.match(rendered, /copyRawText\(this\.dataset\.snippet, this\)/);
+    assert.match(rendered, /copyRawText\([^,]*dataset\.snippet[^,]*,[^)]*\)/);
     assert.match(rendered, /execCommand\("copy"\)/);
     const copyHelpers = rendered.slice(rendered.indexOf("function copyRawText"), rendered.indexOf("function copyTextEl"));
     assert.ok(!copyHelpers.includes(".catch(() => {})"), "copy helpers must not swallow errors silently");
@@ -1410,28 +1400,6 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
 
     // Issue 2: bars must not fill with remainingPct
     assert.ok(!rendered.includes("style=\"width:' + Math.min(100, pct)"), "bars must not fill with remainingPct");
-
-    // Issue 4: renderToleranceBadge produces a clickable button
-    const badgeStart = rendered.indexOf("function renderToleranceBadge");
-    const badgeEnd = rendered.indexOf("function fmtCountdownMs");
-    const badgeSeg = rendered.slice(badgeStart, badgeEnd);
-    assert.ok(badgeSeg.length > 0, "renderToleranceBadge must exist");
-    assert.match(badgeSeg, /showJargon\(/);
-
-    // Issue 3: groupProviders ordering
-    const groupMatch = rendered.match(/function groupProviders\(list\)[\s\S]*?\n      \}/);
-    assert.ok(groupMatch, "groupProviders must exist");
-    const groupProviders = new Function("return " + groupMatch[0])();
-    const list = [
-      { id: "a", name: "A", configured: true, usageState: "active", requestsToday: 5 },
-      { id: "b", name: "B", configured: true, usageState: "active", requestsToday: 20 },
-      { id: "c", name: "C", configured: true, usageState: "idle", requestsToday: 0 },
-      { id: "d", name: "D", configured: false, usageState: "pending", requestsToday: 0 },
-    ];
-    const groups = groupProviders(list);
-    assert.deepEqual(groups.active.map((p) => p.id), ["b", "a"]);
-    assert.deepEqual(groups.idle.map((p) => p.id), ["c"]);
-    assert.deepEqual(groups.pending.map((p) => p.id), ["d"]);
   } finally {
     await stopServer(server);
   }
@@ -1537,24 +1505,56 @@ test("26. formatSubscriptionBucket prints unknown since reset for null figures",
   assert.equal(formatSubscriptionBucket({ usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" }), "72% used • 28% left (resets in 7d 0h)");
 });
 
-test("27. Chips group providers in view order with waiting state (B2)", async () => {
+test("27. Providers are grouped by state, and the request log filters without inline handlers", async () => {
   const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  assert.ok(html.includes("In use"), "chip groups render the In use group");
-  assert.ok(html.includes("Ready but not used"), "chip groups render the Ready group");
-  assert.ok(html.includes("Pending – add a key"), "chip groups render the Pending group");
-  assert.ok(html.includes("WAITING ("), "chips show waiting in plain words");
-  assert.ok(html.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
-  assert.ok(!html.includes("aud-filter-project\\').value="), "no inline splice of project names into handlers");
+  const read = (f) => fs.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8");
+  for (const label of ["In use", "Ready but unused", "Refusing requests", "Cooling down or out of quota", "Needs a key", "Off: no usable model"]) {
+    assert.ok(read("cockpit.js").includes(`"${label}"`), `group ${label}`);
+  }
+  assert.ok(read("more.js").includes("aud-project-link"), "the project filter uses a data attribute");
+  assert.ok(!/\son[a-z]+=/i.test(renderDashboardHtml() + read("cockpit.js") + read("more.js")), "no inline event handlers");
 });
 
-test("25. Every <script> block in renderDashboardHtml compiles (no syntax errors in emitted page)", async () => {
+test("25b. public/gcds matches its manifest.json (no local edits)", async () => {
+  const crypto = await import("node:crypto");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const gcdsDir = new URL("../public/gcds/", import.meta.url);
+  const manifest = JSON.parse(fs.readFileSync(new URL("manifest.json", gcdsDir), "utf8"));
+  for (const [rel, expected] of Object.entries(manifest.files)) {
+    const actual = crypto.createHash("sha256").update(fs.readFileSync(new URL(rel, gcdsDir))).digest("hex");
+    assert.equal(actual, expected, `gcds/${rel} does not match manifest.json`);
+  }
+});
+
+test("25. Served page has no inline scripts or styles and no remote URLs", async () => {
   const { renderDashboardHtml } = await import("../src/dashboard.mjs");
   const html = renderDashboardHtml();
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-  assert.ok(scripts.length >= 1, "expected at least one <script> block");
-  for (const src of scripts) {
-    new Function(src); // throws on syntax error
+  assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), "no inline <script> blocks allowed");
+  assert.ok(!/<style/i.test(html), "no inline <style> blocks allowed");
+  assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(html), "no remote URLs in emitted page");
+  assert.ok(!/\sstyle=/i.test(html), "no inline style= attributes (blocked by style-src 'self')");
+  const fsMod = await import("node:fs");
+  const cockpitJs = ["cockpit.js", "more.js"].map((f) => fsMod.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8")).join("\n");
+  assert.ok(!/\sstyle=/i.test(cockpitJs), "markup built by cockpit.js has no inline style= attributes");
+  assert.ok(!/className\s*=\s*"badge\b|class="(badge|btn|bar|bar-fill|glass-panel)[\s"]/.test(cockpitJs), "cockpit.js uses GCDS gc- classes, not the old cockpit classes");
+  for (const file of ["cockpit.css", "cockpit.js", "more.js"]) {
+    const text = fsMod.readFileSync(new URL(`../public/${file}`, import.meta.url), "utf8");
+    assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "").replace(/xmlns(:\w+)?="http:\/\/www\.w3\.org\/[^"]*"/g, "")), `no remote URLs in ${file}`);
+  }
+  const tokens = fsMod.readFileSync(new URL("../public/gcds/tokens.css", import.meta.url), "utf8");
+  const cockpitCssText = fsMod.readFileSync(new URL("../public/cockpit.css", import.meta.url), "utf8");
+  for (const [, name] of (cockpitCssText + cockpitJs + html).matchAll(/var\((--gc-[a-z0-9-]+)/g)) {
+    assert.ok(tokens.includes(name + ":"), `${name} is not a GCDS token`);
+  }
+  const scriptSrc = [...html.matchAll(/<script[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(scriptSrc.includes("/cockpit/theme-init.js"), "theme-init.js is referenced");
+  assert.ok(scriptSrc.includes("/cockpit/cockpit.js"), "cockpit.js is referenced");
+  assert.ok(scriptSrc.includes("/cockpit/more.js"), "more.js is referenced");
+  for (const src of scriptSrc) {
+    const file = new URL(`../public${src.replace(/^\/cockpit/, "")}`, import.meta.url);
+    const js = await import("node:fs").then((fs) => fs.readFileSync(file, "utf8"));
+    new Function(js); // throws on syntax error
   }
 });
 
@@ -4388,9 +4388,9 @@ test("94. Zero requests remaining blocks a provider only until its reset time", 
 });
 
 test("95. The dashboard shows an unmeasured model as not measured", async () => {
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const [, expr] = html.match(/badge info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
+  const fs = await import("node:fs");
+  const js = fs.readFileSync(new URL("../public/more.js", import.meta.url), "utf8");
+  const [, expr] = js.match(/gc-tag--info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
   const show = new Function("f", "esc", `return ${expr}`);
   assert.equal(show({ suitabilityScore: null }, String), "not measured");
   assert.equal(show({ suitabilityScore: 81.5 }, String), "81.5/100");
@@ -5550,11 +5550,11 @@ test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; statu
   assert.deepEqual([...new Set(ovh.seen.map((r) => r.auth))], [null]);
 
   // The page prints the note, and nothing when there is no key.
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const [, expr] = renderDashboardHtml().match(/\n\s*(\(p\.keyNote .*\)) \+\n/);
-  const note = new Function("p", "esc", `return ${expr}`);
-  assert.equal(note({ keyNote: OVH_KEY_NOTE }, String), `<div class="reset-sub">${OVH_KEY_NOTE}</div>`);
-  assert.equal(note({ keyNote: null }, String), "");
+  const page = fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
+  const [, line] = page.match(/\n\s*(if \(p\.keyNote\) .*;)\n/);
+  const note = new Function("p", `const parts = []; ${line} return parts;`);
+  assert.deepEqual(note({ keyNote: OVH_KEY_NOTE }), [OVH_KEY_NOTE]);
+  assert.deepEqual(note({ keyNote: null }), []);
 });
 
 test("98. add-key ovhcloud explains why and saves nothing", async (t) => {
@@ -5763,20 +5763,14 @@ test("141. Through the router: a far reset rests one model, the others answer, a
   assert.match(wait, /^ {2}resting: DeepSeek-V4\.1-Flash-1017 for .+ \(http-429, x-ratelimit-reset says \d{4}-\d\d-\d\d \d\d:\d\d UTC; tried again sooner\)$/);
   assert.equal(lines.filter((l) => l.startsWith("  resting: ")).length, 1);
 
-  // The page's own function, on the same data.
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const [source] = html.match(/function renderModelWaits\(p, nowMs\) \{[\s\S]*?\n {4}\}\n/);
-  const render = new Function("esc", "fmtCountdownMs", `${source} return renderModelWaits;`)((s) => String(s).replace(/</g, "&lt;"), () => "5h");
-  assert.equal(
-    render(row, Date.now()),
-    `<div class="reset-sub"><code>${OVH_DS}</code> rests 5h (${waiting[0].cooldown.why})</div>`
-  );
-  assert.match(html, /badge \+= renderModelWaits\(p, nowMs\);/);
-  const limit = { configured: true, models: [{ id: "m1" }, { id: "m2" }], headerReset: { modelId: "m<1", header: "x-ratelimit-reset", atMs: 1 } };
-  assert.equal(render(limit, 0), '<div class="reset-sub">Limit of <code>m&lt;1</code> resets in 5h (x-ratelimit-reset)</div>');
-  assert.equal(render({ ...limit, models: [{ id: "m1" }] }, 0), "");
-  assert.equal(render({ ...row, quotaExhaustedUntilReset: true }, 0), "");
+  // The Providers page gets the same: this model's own wait, and the provider goes on (drawn in cockpit-page.test.mjs).
+  const card = (await (await fetch(`http://127.0.0.1:${rig.port}/v1/cockpit`)).json()).providers.find((p) => p.id === "ovhcloud");
+  assert.equal(card.group, "in-use");
+  assert.deepEqual(card.waits.map((w) => [w.model, w.why, w.outOfService]), [[OVH_DS, "over its limit (HTTP 429)", false]]);
+  assert.ok(Math.abs(card.waits[0].sec - waiting[0].cooldown.remainingSec) <= 2);
+  assert.equal(card.models.find((m) => m.id === OVH_DS).providerSaysAt, waiting[0].cooldown.namedResetAtIso);
+  const nearCard = (await (await fetch(`http://127.0.0.1:${near.port}/v1/cockpit`)).json()).providers.find((p) => p.id === "ovhcloud");
+  assert.deepEqual(nearCard.waits, []);
 });
 
 test("142. Routing is unchanged: no requests left and a far reset still block a provider for the day", async (t) => {
@@ -5860,7 +5854,7 @@ test("133. Any other 400 is treated as before, also when it quotes a request tha
   }
 });
 
-test("134. /v1/status and the dashboard show which model is out of service, until it is asked again", async (t) => {
+test("134. /v1/status and the cockpit show which model is out of service, until it is asked again", async (t) => {
   const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: degradedUltra });
   await rig.ask(ULTRA);
   const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
@@ -5869,18 +5863,11 @@ test("134. /v1/status and the dashboard show which model is out of service, unti
   const { outOfServiceUntilMs } = nvidia.models.find((m) => m.compositeId === ULTRA);
   assert.ok(Math.abs(outOfServiceUntilMs - Date.now() - 600_000) < 10_000);
 
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const [countdown] = html.match(/function fmtCountdownMs\([\s\S]*?\n    }\n/);
-  const [render] = html.match(/function renderOutOfService\([\s\S]*?\n    }\n/);
-  const show = new Function("p", "nowMs", "esc", `${countdown} ${render} return renderOutOfService(p, nowMs);`);
-  assert.equal(html.split("+ renderOutOfService(p, nowMs) +").length, 2, "in the calm view");
-  assert.equal(html.split("modelCell += renderOutOfService(p, nowMs);").length, 2, "in the operator view");
-  const shown = show(nvidia, outOfServiceUntilMs - 125_000, String);
-  assert.match(shown, /OUT OF SERVICE<\/span> <code>nvidia\/nemotron-3-ultra-550b-a55b<\/code>.*asked again in 2m 05s/);
-  assert.equal(shown.split("OUT OF SERVICE").length, 2, "one model, one line");
-  assert.equal(show(nvidia, outOfServiceUntilMs, String), "");
-  assert.equal(show({ ...nvidia, configured: false }, outOfServiceUntilMs - 125_000, String), "");
+  const cockpit = await (await fetch(`http://127.0.0.1:${rig.port}/v1/cockpit`)).json();
+  const card = cockpit.providers.find((p) => p.id === "nvidia");
+  assert.deepEqual(card.waits.map((w) => [w.model, w.why, w.outOfService]), [[ULTRA_ID, "taken out of service by the provider", true]]);
+  assert.ok(Math.abs(card.waits[0].sec - 600) <= 10);
+  assert.equal(card.refusal, null, "a model out of service is not a provider that refuses");
 });
 
 test("135. An empty ring and a refused critical request keep their own reason when a model is out of service", async (t) => {

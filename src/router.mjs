@@ -26,6 +26,7 @@ import {
   OUT_OF_SERVICE_REASON,
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
+import { applyRoleChoice } from "./role-choices.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
 import { reportedChargeUsd, StreamMeter } from "./stream-usage.mjs";
 import {
@@ -532,6 +533,7 @@ export async function handleChatCompletions({
   streamIdleMs = 300000, // same as the limit fetch() already applies between two chunks
   refusalReadBudgetMs = REFUSAL_READ_BUDGET_MS,
   spreadState = null,
+  roleChoices = null,
 }) {
   const startedAtMs = Date.now();
   const clientCtx = extractClientContext(reqHeaders, urlContext);
@@ -908,6 +910,33 @@ export async function handleChatCompletions({
     if (selection.peers.length > 0) {
       for (const e of selection.excluded) failoverTrail.push(`${e.composite}:${e.reason}`);
     }
+  }
+
+  // The operator chose a model for this crew role: it goes first when it may be used for this request.
+  // Requests that name a model, a model family (gc-free-dgk) or the paid ring are left as they are.
+  const roleChoice =
+    roleChoices && resolved.isVirtual && ["coding", "patrol"].includes(resolved.ring)
+      ? applyRoleChoice({
+          store: roleChoices,
+          agent: clientCtx.agent,
+          job: clientCtx.job,
+          candidateList,
+          effectivePrivacy: resolved.effectivePrivacy,
+          tolerance: effectiveTolerance,
+          precheck: precheckCandidate,
+          fitsContext,
+        })
+      : null;
+  if (roleChoice?.skip) {
+    noteSkip(roleChoice.candidate, roleChoice.skip);
+  } else if (roleChoice) {
+    candidateList = roleChoice.ordered;
+    selection = {
+      ...selection,
+      mode: "role-choice",
+      chosen: `${roleChoice.candidate.provider.id}/${roleChoice.candidate.model.id}`,
+      reason: `chosen for ${roleChoice.role.label}`,
+    };
   }
 
   const reqId = inflightTracker
@@ -1408,7 +1437,7 @@ export async function handleChatCompletions({
           failoverFrom: selection.chosen !== actualComposite ? selection.chosen : null,
         };
         const spreadSuffix = spreadAllowed
-          ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline}${
+          ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline || "no model"}${
               auditSelection.failoverFrom ? `; failover from ${auditSelection.failoverFrom}` : ""
             })`
           : "";
@@ -1631,7 +1660,9 @@ export async function handleChatCompletions({
       if (!rejected) othersMayAnswer = true;
       // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
       if (spreadAllowed && answered) {
-        spreadState.noteServed(provider.id, bodyArrived ? spreadKey : null, model.id);
+        // A role choice leaves no pin behind, so taking it back works at once.
+        const pinKey = bodyArrived && selection.mode !== "role-choice" ? spreadKey : null;
+        spreadState.noteServed(provider.id, pinKey, model.id);
       }
     }
   }
