@@ -30,7 +30,9 @@ export function newRunId() {
 export const isValidRunId = (id) => /^[A-Za-z0-9_-]+$/.test(String(id));
 
 export function resolveRouter() {
-  const port = Number(process.env.GC_FREEROUTER_PORT || DEFAULT_PORT);
+  const given = String(process.env.GC_FREEROUTER_PORT || DEFAULT_PORT);
+  // digits only: Number() would also read 4e3 as 4000 and 0x1F as 31
+  const port = /^\d+$/.test(given) ? Number(given) : NaN;
   return { baseUrl: `http://127.0.0.1:${port}`, port };
 }
 
@@ -286,7 +288,7 @@ export class Runner {
     this.clock = clock || { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
     this.used = { requests: 0, retries: 0, waitedSeconds: 0, seconds: 0, usage: [] };
     this.events = [];
-    // sent requests of this session, by whether the router gave a complete reply of any kind
+    // sent requests of this session, by whether the router gave a complete reply with anything in it
     this.answered = 0;
     this.unanswered = 0;
   }
@@ -369,8 +371,10 @@ export class Runner {
         }
         fail(FAILED.notFinished, `the connection broke off: ${err.message}`);
       }
-      this.answered += 1;
       const { status, headers, raw, seconds } = resp;
+      // an error is an answer too, an empty reply is none
+      if (raw.trim()) this.answered += 1;
+      else this.unanswered += 1;
       save({
         outcome: `HTTP ${status}`,
         response_status: status,
