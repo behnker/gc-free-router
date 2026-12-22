@@ -1072,7 +1072,7 @@ export async function handleChatCompletions({
         }
         clearTimeout(timer);
 
-        ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers);
+        ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers, Date.now(), model.id);
 
         // If Cloudflare AI Gateway returned 404/401 because the gateway isn't created yet, fall back to direct
         if (

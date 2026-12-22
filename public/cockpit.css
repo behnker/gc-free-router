@@ -1,5 +1,5 @@
 /* Free Router cockpit: page layout. GCDS semantic tokens only; components come from public/gcds/components.css.
-   Classes prefixed fr- are this app's own. The two GCDS stand-ins live in gcds-standins.css. */
+   Classes prefixed fr- are this app's own. */
 
 * { box-sizing: border-box; }
 
@@ -62,13 +62,13 @@ body {
   .fr-topbar-right .gc-seal { display: none; }
 }
 
-.fr-plate > .gc-pane-head { margin: 0; }
-.fr-plate > .gc-pane-head + * { margin-top: 0; }
 
 /* Keep More right under the four pages; only the footer goes to the bottom. */
 .fr-app .gc-rail > .gc-rail__label { flex: none; } /* .gc-rail__label has flex: 1, which stretches a label placed directly in the column rail */
 .fr-app .gc-rail__footer { margin-top: auto; }
-.fr-plate .gc-pane-title { display: flex; align-items: center; gap: var(--gc-space-2); }
+/* A pane spaces its parts by itself. */
+.fr-main .gc-pane > p, .fr-main .gc-pane > .fr-stats { margin-block: 0; }
+.fr-main .gc-pane-title { display: flex; align-items: center; gap: var(--gc-space-2); }
 
 /* The share bar. cockpit.js sets each segment's flex-grow through the DOM. */
 .fr-share { display: flex; gap: 2px; height: 22px; margin: var(--gc-space-2) 0 var(--gc-space-3); border-radius: var(--gc-radius-sm); overflow: hidden; background: var(--gc-surface-sunken); }
@@ -95,13 +95,10 @@ body {
 
 /* Crew */
 .fr-crew { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--gc-space-3); }
-.fr-crew li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--gc-space-1) var(--gc-space-3); align-items: center; padding: var(--gc-space-2) var(--gc-space-3); border: 1px solid var(--gc-border); border-radius: var(--gc-radius-sm); background: var(--gc-surface-sunken); }
-.fr-crew .fr-character { grid-row: span 2; }
-.fr-crew-name { font-family: var(--gc-font-display); font-weight: var(--gc-font-weight-semibold); color: var(--gc-text-strong); display: flex; gap: var(--gc-space-2); align-items: baseline; min-width: 0; }
-.fr-crew-name .fr-num { margin-left: auto; font-size: var(--gc-font-size-sm); }
-.fr-crew-model { font-size: var(--gc-font-size-sm); color: var(--gc-text-muted); overflow-wrap: anywhere; }
-.fr-crew li.fr-idle { opacity: 0.72; }
-
+.fr-crew li { column-gap: var(--gc-space-3); padding: var(--gc-space-2) var(--gc-space-3); border: 1px solid var(--gc-border); border-radius: var(--gc-radius-sm); background: var(--gc-surface-sunken); }
+.fr-crew .gc-character__name { display: flex; gap: var(--gc-space-2); align-items: baseline; justify-self: stretch; }
+.fr-crew .gc-character__name .fr-num { margin-left: auto; }
+.fr-crew .gc-character__state { font-size: var(--gc-font-size-sm); overflow-wrap: anywhere; min-width: 0; }
 
 /* Opportunities */
 .fr-opps { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--gc-space-3); }
@@ -110,6 +107,8 @@ body {
 .fr-opp h3 { margin: 0; font-family: var(--gc-font-display); font-size: var(--gc-font-size-md); color: var(--gc-text-strong); }
 .fr-opp p { margin: 0; font-size: var(--gc-font-size-sm); color: var(--gc-text-muted); }
 .fr-opp .gc-btn { justify-self: start; margin-top: var(--gc-space-1); }
+/* These labels hold a model name: a long one wraps instead of leaving its card. */
+.fr-opp .gc-btn, #role-apply { max-width: 100%; height: auto; min-height: var(--gc-control-h-sm); padding-block: var(--gc-space-1-5); line-height: var(--gc-line-height-snug); white-space: normal; overflow-wrap: anywhere; text-align: left; }
 
 /* Tables */
 .fr-main .gc-table-wrap { position: relative; overflow-x: auto; } /* relative: keeps screen-reader-only text inside the scroll box */
@@ -195,7 +194,10 @@ body {
 .fr-why-cell { min-width: 260px; }
 .fr-main .gc-table .fr-model { min-width: 0; overflow-wrap: normal; white-space: nowrap; }
 .fr-main .gc-table .fr-num { white-space: nowrap; }
-.fr-tile, .fr-crew li { align-content: start; }
+/* Seven columns: names wrap, so that the last one, Change, stays in view. */
+.fr-main .fr-jobs .fr-model { white-space: normal; overflow-wrap: anywhere; }
+.fr-main .fr-jobs td:nth-child(2), .fr-main .fr-jobs td:nth-child(6) { min-width: 150px; }
+.fr-tile { align-content: start; }
 .fr-tile .gc-meta li { display: inline-flex; align-items: center; gap: var(--gc-space-1); }
 /* A narrow window shows the whole warning instead of cutting it. */
 @media (max-width: 700px) {

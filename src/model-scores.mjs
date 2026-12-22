@@ -25,13 +25,22 @@ export function defaultModelTestsDir() {
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
-// Newest valid score per model and stage over all runs.
+// Runs whose scores for some stages were made before the scoring of those stages was corrected (gfr-o8z).
+// They are shown as provisional and never count in a job score or a comparison.
+const PROVISIONAL = {
+  "run-2026-12-21T23-53-19-331Z": ["design", "build", "test", "video"],
+};
+
+// Every valid score per model and stage over all runs. `score` is the newest; `low`, `high` and `runs` say how far
+// the runs differ. A provisional score only stands where there is no other.
 export function mergeScores(runs) {
   const models = {};
+  const all = {};
   for (const run of runs) {
     for (const m of Array.isArray(run.models) ? run.models : []) {
       if (!m || typeof m.model !== "string") continue;
       const out = (models[m.model] ||= { model: m.model, stages: {}, speed: null, unfinished: null });
+      const found = (all[m.model] ||= {});
       let scoredHere = 0;
       let lastReason = null;
       for (const [stage, r] of Object.entries(m.stageResults || {})) {
@@ -42,8 +51,8 @@ export function mergeScores(runs) {
           continue;
         }
         scoredHere += 1;
-        const prev = out.stages[stage];
-        if (!prev || at > prev.at) out.stages[stage] = { label: STAGE_LABELS[stage], score: r.score, at, runId: run.run_id || null };
+        const provisional = (PROVISIONAL[run.run_id] || []).includes(stage);
+        (found[stage] ||= []).push({ score: r.score, at, provisional });
       }
       const speed = m.capability && m.capability.speed;
       const long = m.capability && m.capability.long_output;
@@ -54,14 +63,46 @@ export function mergeScores(runs) {
       if (scoredHere === 0) out.unfinished = lastReason;
     }
   }
+  for (const [model, found] of Object.entries(all)) {
+    for (const [stage, results] of Object.entries(found)) {
+      const settled = results.filter((r) => !r.provisional);
+      const used = settled.length ? settled : results;
+      const newest = used.reduce((a, b) => (b.at > a.at ? b : a));
+      const points = used.map((r) => r.score);
+      models[model].stages[stage] = {
+        label: STAGE_LABELS[stage],
+        score: newest.score,
+        at: newest.at,
+        runs: used.length,
+        low: Math.min(...points),
+        high: Math.max(...points),
+        provisional: settled.length === 0,
+      };
+    }
+  }
   return models;
 }
 
-export function averageScore(entry, stages) {
-  if (!entry) return null;
-  const got = stages.map((s) => entry.stages[s]).filter(Boolean);
-  if (got.length === 0) return null;
-  return Math.round(got.reduce((sum, s) => sum + s.score, 0) / got.length);
+const average = (values) => Math.round(values.reduce((sum, v) => sum + v, 0) / values.length);
+const settledStages = (entry, stages) =>
+  entry ? stages.filter((s) => entry.stages[s] && !entry.stages[s].provisional) : [];
+
+// The average over the given stages that this model has a settled score for, and which stages those are.
+export function jobScore(entry, stages) {
+  const have = settledStages(entry, stages);
+  if (have.length === 0) return null;
+  const of = (key) => average(have.map((s) => entry.stages[s][key]));
+  return { score: of("score"), low: of("low"), high: of("high"), stages: have.map((s) => STAGE_LABELS[s]) };
+}
+
+// Two models side by side, on the stages both have a settled score for and no others. null when they share none.
+// `better` needs the candidate's worst runs to beat the current model's best runs, so luck in one run decides nothing.
+export function compareScores(candidate, current, stages) {
+  const shared = settledStages(candidate, settledStages(current, stages));
+  if (shared.length === 0) return null;
+  const mine = jobScore(candidate, shared);
+  const theirs = jobScore(current, shared);
+  return { stages: mine.stages, score: mine.score, currentScore: theirs.score, better: mine.low > theirs.high };
 }
 
 export class ModelScoreStore {

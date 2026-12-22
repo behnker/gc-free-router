@@ -24,4 +24,5 @@ the catalogue offers only models that cannot be used (gfr-0yl). The HTML is rebu
 ## Stage 2: the built pages
 
 `stage-2/<page>-<width>.jpg` shows the real cockpit at the same five widths, on a copy of this machine's data from
-22 Dec 2026. The stand-ins for GCDS 1.2.0 are in `public/gcds-standins.css`, which also lists the steps of the swap.
+22 Dec 2026, after the first review. Plates and crew characters are the GCDS 1.2.0 components `.gc-plate` and
+`.gc-character`; the stand-ins used before that release are gone.

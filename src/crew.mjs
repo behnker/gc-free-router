@@ -2,15 +2,14 @@
 // Used by the router (role choices) and by the cockpit, so both always mean the same thing.
 
 // `tests` are the model-test stages that say most about it.
-// `standIn` marks a glyph used until GCDS 1.2.0 (gds-qrt) brings the real character.
 export const CREW = [
   { id: "mayor", label: "Mayor", jobs: "Mayor jobs", icon: "mayor", tests: ["decide", "research", "analyse"] },
   { id: "builders", label: "Builders", jobs: "Builder jobs", icon: "polecat", tests: ["build", "test", "analyse"] },
   { id: "reviewers", label: "Reviewers", jobs: "Reviewer jobs", icon: "refinery", tests: ["analyse", "test", "decide"] },
   { id: "watchers", label: "Watchers", jobs: "Watcher jobs", icon: "witness", tests: ["analyse", "decide"] },
-  { id: "deacon", label: "Deacon", jobs: "Deacon jobs", icon: "user", standIn: true, tests: ["analyse", "decide"] },
-  { id: "boot", label: "Boot", jobs: "Boot jobs", icon: "wake", standIn: true, tests: ["analyse", "decide"] },
-  { id: "dogs", label: "Dogs", jobs: "Dog jobs", icon: "wrench", standIn: true, tests: ["analyse", "decide"] },
+  { id: "deacon", label: "Deacon", jobs: "Deacon jobs", icon: "deacon", tests: ["analyse", "decide"] },
+  { id: "boot", label: "Boot", jobs: "Boot jobs", icon: "boot", tests: ["analyse", "decide"] },
+  { id: "dogs", label: "Dogs", jobs: "Dog jobs", icon: "dog", tests: ["analyse", "decide"] },
 ];
 
 // Senders that are no crew role. No model can be chosen for them.

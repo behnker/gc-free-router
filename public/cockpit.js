@@ -19,8 +19,10 @@
     sub: "",
     range: "24h",
     unanswered: false,
-    role: null,
-    model: null,
+    role: null, // the job shown under "Change a job's model"
+    model: null, // the model shown as "After"
+    shownFor: null, // the job that role and model were settled for: a refresh never swaps them
+    done: null, // the change just made: { role, before, after }, as it was shown
     provider: null,
     lastOkMs: null,
     offline: false,
@@ -60,15 +62,13 @@
   }
   const list = (names) => (names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names[names.length - 1]);
 
-  // GCDS 1.2.0 stand-ins: the only two places that name them. See gcds-standins.css for the swap.
   function plate(span, iconName, title, body, extra) {
     const id = "h-" + title.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    return '<section class="gc-pane fr-plate fr-span-' + span + '" aria-labelledby="' + id + '"><div class="gc-pane-head"><h2 class="gc-pane-title" id="' + id + '">' +
+    return '<section class="gc-pane gc-glass gc-plate gc-plate--pane fr-span-' + span + '" aria-labelledby="' + id + '"><div class="gc-pane-head"><h2 class="gc-pane-title" id="' + id + '">' +
       icon(iconName) + esc(title) + "</h2>" + (extra || "") + "</div>" + body + "</section>";
   }
-  function character(role) {
-    return '<span class="fr-character' + (role.standIn ? " fr-character--pending" : "") + '">' + icon(role.icon) + "</span>";
-  }
+  const characterTile = (role) => '<span class="gc-character__tile gc-glass">' + icon(role.icon) + "</span>";
+  const character = (role) => '<span class="gc-character gc-character--sm">' + characterTile(role) + "</span>";
 
   const note = (iconName, text) => '<p class="fr-note">' + icon(iconName, true) + "<span>" + text + "</span></p>";
   const head = (name, question, answer) =>
@@ -78,6 +78,7 @@
 
   function coverageNote(w) {
     const c = w.coverage;
+    if (c.complete && !c.reason) return "";
     if (c.reason === "no-history") return "No request is in the log yet.";
     if (!c.complete) return "Counted from " + esc(clock(c.countedFrom)) + " only: older requests of this period are no longer in the log the router reads.";
     if (c.reason === "history-starts") return "The log starts at " + esc(clock(c.countedFrom)) + ".";
@@ -119,7 +120,8 @@
         (unused.length ? " " + esc(list(unused.map((p) => p.name))) + (unused.length === 1 ? " is ready and unused." : " are ready and unused.") : "");
 
     const windowBlock = (w) => '<div class="fr-window"><h3>' + esc(w.label) + "</h3>" + shareBar(w) + (coverageNote(w) ? note("info", coverageNote(w)) : "") + "</div>";
-    const traffic = windowBlock(day) + windowBlock(week) +
+    // The same requests are not drawn twice.
+    const traffic = windowBlock(day) + (d.weekAddsNothing ? (week.requests ? note("info", "The last 7 days hold the same requests, so they have no bar of their own.") : "") : windowBlock(week)) +
       '<div class="fr-stats" aria-label="Last 24 hours">' +
       stat("queue", "Requests, 24 h", num(day.requests)) + stat("check", "Answered", day.answeredPct == null ? "not known" : day.answeredPct + "%") +
       stat("clock", "Median wait", wait(day.medianWaitMs)) + stat("coin", "Spent", money(day.costUsd)) + "</div>";
@@ -129,8 +131,8 @@
       if (!role.jobs && !r.requests) return "";
       const m = r.models[0];
       const other = r.models.length - 1;
-      return '<li' + (r.requests ? "" : ' class="fr-idle"') + ">" + character(role) + '<span class="fr-crew-name">' + esc(role.label) + '<span class="fr-num">' + num(r.requests) + "</span></span>" +
-        '<span class="fr-crew-model">' + (m ? esc(shortModel(m.model)) + (other ? " and " + count(other, "other") : "") : r.requests ? "No answer yet" : "No requests through Free Router") + "</span></li>";
+      return '<li class="gc-character gc-character--row"' + (r.requests ? "" : ' data-state="idle"') + ">" + characterTile(role) + '<span class="gc-character__name">' + esc(role.label) + '<span class="fr-num">' + num(r.requests) + "</span></span>" +
+        '<span class="gc-character__state">' + (m ? esc(shortModel(m.model)) + (other ? " and " + count(other, "other") : "") : r.requests ? "No answer yet" : "No requests through Free Router") + "</span></li>";
     }).join("");
 
     const opps = d.opportunities.slice(0, 3).map((o, i) =>
@@ -228,66 +230,135 @@
 
   // ------------------------------------------------------------- Models
 
-  const scoreText = (m) => (m.scores.length ? m.scores.map((s) => s.label + " " + s.score).join(" · ") : "Never tested here");
+  function stageText(s) {
+    const points = s.low === s.high ? s.score : s.low + " to " + s.high;
+    const notes = (s.runs > 1 ? [s.runs + " runs"] : []).concat(s.provisional ? ["provisional"] : []);
+    return s.label + " " + points + (notes.length ? " (" + notes.join(", ") + ")" : "");
+  }
+  const stagesText = (stages) => stages.map(stageText).join(" · ");
   const contextText = (m) => (m.contextWindow ? num(m.contextWindow) + " tokens" : "not known");
+  const jobScoreText = (j) => (j.low === j.high ? j.score : j.low + " to " + j.high) + " of 100";
+  const onTests = (names) => (names.length === 1 ? "on " + names[0] + " alone" : "on " + names.length + " tests: " + list(names));
 
-  function side(label, m, cls) {
-    if (!m) return '<div class="fr-side"><span class="gc-eyebrow">' + label + "</span><p>The router chooses for each request. No recent requests to compare with.</p></div>";
+  // Shows a job. A model given with picked is the operator's choice; without one the page offers the recommended model, if any.
+  function showJob(role, model, picked) {
+    state.role = role;
+    state.model = model;
+    state.shownFor = picked ? role : null;
+    state.done = null;
+    state.notice = null;
+  }
+
+  // Settles the job and the offered model once. After that only the operator changes them, never a refresh.
+  function settleJob(rows) {
+    if (state.shownFor && rows.some((r) => r.id === state.shownFor && r.id === state.role)) return;
+    const row = rows.find((r) => r.id === state.role) || rows.find((r) => r.better) || rows.find((r) => r.requests > 0) || rows[0];
+    if (row.id !== state.role || !state.model) state.model = row.better;
+    state.role = row.id;
+    state.shownFor = row.id;
+  }
+
+  function side(label, m, cls, empty, compared) {
+    if (!m) return '<div class="fr-side' + (cls || "") + '"><span class="gc-eyebrow">' + label + "</span><p>" + empty + "</p></div>";
+    const job = compared ? compared.points + " of 100 " + onTests(compared.stages) : m.jobScore ? jobScoreText(m.jobScore) + " " + onTests(m.jobScore.stages) : "no score";
     return '<div class="fr-side' + (cls || "") + '"><span class="gc-eyebrow">' + label + '</span><span class="fr-model">' + esc(shortModel(m.modelId)) + "</span><dl><dt>Provider</dt><dd>" + esc(m.providerName) +
-      "</dd><dt>For this job</dt><dd>" + (m.jobScore == null ? "no score" : m.jobScore + " of 100") + "</dd><dt>All tests</dt><dd>" + esc(scoreText(m)) +
+      "</dd><dt>For this job</dt><dd>" + esc(job) + "</dd><dt>All tests</dt><dd>" + esc(m.scores.length ? stagesText(m.scores) : "Never tested here") +
       "</dd><dt>Speed</dt><dd>" + (m.medianWaitMs != null ? wait(m.medianWaitMs) + " median wait" : m.testSpeedSec != null ? m.testSpeedSec + " s for a short answer (test)" : "not known") +
       "</dd><dt>Context</dt><dd>" + contextText(m) + "</dd><dt>Your data</dt><dd>" + (m.trainsOnData ? "May be used for training" : "Not used for training") + "</dd></dl></div>";
   }
 
+  function changeWarnings(row, before, after, compared) {
+    const warn = [];
+    if (after.restSec) warn.push("This model is resting for another " + duration(after.restSec) + ". Until then the router's usual order answers.");
+    if (after.fitsMostJobs === false) warn.push("Some of these requests are up to " + num(row.tokensInP90) + " tokens and this model takes " + num(after.promptLimit) + ". The bigger ones go to the router's other models.");
+    if (after.trainsOnData) warn.push("This provider may train on your data. Private projects never use it, whatever you choose here.");
+    if (before && before.providerId === after.providerId) warn.push("Both models are on " + after.providerName + ", so this changes quality, not how the load is spread.");
+    if (!after.jobScore) warn.push("This model has no settled test score for this job.");
+    else if (before && !before.jobScore) warn.push(shortModel(before.modelId) + ", used now, has no settled test score for this job, so nobody can say which of the two is better.");
+    else if (before && !compared) warn.push("The two models took no test for this job in common, so their scores can't be compared.");
+    else if (before && !compared.better) warn.push("The tests don't show that this model is better for the job.");
+    return warn;
+  }
+
   function changePane(rows) {
-    const row = rows.find((r) => r.id === state.role) || rows.find((r) => r.better) || rows[0];
+    const row = rows.find((r) => r.id === state.role);
     const role = crewOf(row.id);
-    const after = row.options.find((o) => o.model === state.model) || row.options.find((o) => o.model === row.better) || row.options[0] || null;
+    const done = state.done && state.done.role === row.id ? state.done : null;
     const cur = row.current;
+    // After a change both sides stay as they were, so that nothing moves under the pointer.
+    const before = done ? done.before : cur;
+    const after = done ? done.after : row.options.find((o) => o.model === state.model) || null;
+    const compared = after ? after.compared : null;
+    const gone = !done && state.model && !after && !(cur && cur.model === state.model);
     const select = '<div class="fr-pick"><label class="gc-field"><span class="gc-label">Job</span><select class="gc-select" id="pick-role" data-pick="role">' +
       rows.map((r) => '<option value="' + r.id + '"' + (r.id === row.id ? " selected" : "") + ">" + esc(crewOf(r.id).label) + "</option>").join("") +
-      '</select></label><label class="gc-field"><span class="gc-label">Free model to use</span><select class="gc-select" id="pick-model" data-pick="model">' +
-      row.options.map((o) => '<option value="' + esc(o.model) + '"' + (after && o.model === after.model ? " selected" : "") + ">" + esc(shortModel(o.modelId) + " · " + o.providerName + (o.jobScore == null ? "" : " · " + o.jobScore + " of 100")) + "</option>").join("") + "</select></label></div>";
-    const warn = [];
-    if (after) {
-      if (after.fitsMostJobs === false) warn.push("Some of these requests are up to " + num(row.tokensInP90) + " tokens and this model takes " + num(after.promptLimit) + ". The bigger ones go to the router's other models.");
-      if (after.trainsOnData) warn.push("This provider may train on your data. Private projects never use it, whatever you choose here.");
-      if (cur && cur.providerId === after.providerId) warn.push("Both models are on " + after.providerName + ", so this changes quality, not how the load is spread.");
-      if (after.jobScore == null) warn.push("This model has no test score for this job.");
-    }
-    const notice = state.notice ? '<div class="gc-banner gc-banner--' + state.notice.tone + '" role="status">' + icon(state.notice.tone === "danger" ? "error" : "check") + '<span class="gc-banner__text">' + esc(state.notice.text) + "</span></div>" : "";
-    const busy = state.busy === "role" ? ' disabled aria-busy="true"' : "";
-    return notice + select + '<div class="fr-change">' + side("Before", cur) + icon("arrow-right") + side("After", after, " fr-side--after") + "</div>" +
-      warn.map((t) => note("warning", esc(t))).join("") +
+      '</select></label><label class="gc-field"><span class="gc-label">Free model to use</span><select class="gc-select" id="pick-model" data-pick="model"><option value=""' + (after && !done ? "" : " selected") + ">Pick a model</option>" +
+      row.options.map((o) => '<option value="' + esc(o.model) + '"' + (after && !done && o.model === after.model ? " selected" : "") + ">" + esc(shortModel(o.modelId) + " · " + o.providerName + (o.model === row.better ? " · scored better" : o.jobScore ? " · tested for this job" : "") + (o.restSec ? " · resting" : "")) + "</option>").join("") + "</select></label></div>";
+    const warn = after ? changeWarnings(row, before, after, compared) : [];
+    const busy = state.busy === "role" ? ' aria-disabled="true" aria-busy="true"' : "";
+    const send = !after ? ""
+      : done
+        ? '<button class="gc-btn" type="button" id="role-apply" aria-disabled="true">' + "Sent " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>"
+        : '<button class="gc-btn gc-btn--primary" type="button" id="role-apply" data-act="apply-role" data-role="' + row.id + '" data-model="' + esc(after.model) + '"' + busy + ">Send " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>";
+    const undo = cur && cur.chosen ? '<div class="gc-btn-row"><button class="gc-btn gc-btn--ghost" type="button" id="role-clear" data-act="clear-role" data-role="' + row.id + '"' + busy + ">Let the router choose again</button></div>" : "";
+    const pickOne = gone ? esc(shortModel(state.model)) + " can't be chosen now. Pick another model above." : row.better ? "Pick a model above to compare it." : "No model is recommended for this job. Pick one above to compare it.";
+    return select + '<div class="fr-change">' + side("Before", before, "", "The router chooses for each request. No recent requests to compare with.", compared && { points: compared.currentScore, stages: compared.stages }) + icon("arrow-right") +
+      side("After", after, " fr-side--after", pickOne, compared && { points: compared.score, stages: compared.stages }) + "</div>" +
       note("info", "This applies to requests that let the router choose. If the model is resting or refuses, the router goes on with its usual order.") +
-      '<div class="gc-btn-row">' + (after ? '<button class="gc-btn gc-btn--primary" type="button" id="role-apply" data-act="apply-role" data-role="' + row.id + '" data-model="' + esc(after.model) + '"' + busy + ">Send " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>" : "") +
-      (cur && cur.chosen ? '<button class="gc-btn gc-btn--ghost" type="button" id="role-clear" data-act="clear-role" data-role="' + row.id + '"' + busy + ">Let the router choose again</button>" : "") + "</div>";
+      warn.map((t) => note("warning", esc(t))).join("") +
+      (send ? '<div class="gc-btn-row">' + send + "</div>" : "") + undo + noticeHtml();
+  }
+
+  function noticeHtml() {
+    const n = state.notice;
+    return n ? '<div class="gc-banner gc-banner--' + n.tone + '" id="notice" role="status" tabindex="-1">' + icon(n.tone === "danger" ? "error" : "check") + '<span class="gc-banner__text">' + esc(n.text) + "</span></div>" : "";
+  }
+
+  // The model that does the work, and the operator's choice when that is another one.
+  function usesNow(c) {
+    const use = c.use;
+    if (!c.chosen) return '<span class="fr-model">' + esc(shortModel(c.modelId)) + '</span><br><span class="fr-small fr-muted">' + esc(c.providerName) + " · chosen by the router</span>";
+    if (!use.answered || use.mostUsed === c.model) {
+      return '<span class="fr-model">' + esc(shortModel(c.modelId)) + '</span><br><span class="fr-small fr-muted">' + esc(c.providerName) + " · your choice" + (use.answered ? "" : ", no answer since") + "</span>";
+    }
+    return '<span class="fr-model">' + esc(shortModel(use.mostUsed)) + '</span><br><span class="fr-small fr-muted">Your choice, ' + esc(shortModel(c.modelId)) + ", gave " + num(use.byChoice) + " of " + count(use.answered, "answer") + " since you chose it</span>";
+  }
+
+  function betterText(r) {
+    const c = r.current;
+    const b = r.better ? r.options.find((o) => o.model === r.better) : null;
+    if (b) return '<span class="fr-model">' + esc(shortModel(b.modelId)) + '</span><br><span class="fr-small fr-muted">' + b.compared.score + " against " + b.compared.currentScore + " " + esc(onTests(b.compared.stages)) + "</span>";
+    if (!c) return "";
+    return c.jobScore ? "None found" : "Not known: the model used now has no score";
   }
 
   function modelsPage() {
     const d = state.data;
     const rows = d.roles;
+    settleJob(rows);
     const active = rows.filter((r) => r.requests > 0);
+    const names = (some) => (some.length === active.length && some.length > 1 ? "all of them" : esc(list(some.map((r) => crewOf(r.id).label))));
     const better = active.filter((r) => r.better);
+    const unknown = active.filter((r) => r.current && !r.current.jobScore);
     const answer = !active.length
       ? "No crew job has used Free Router in the last 7 days."
-      : esc(list(active.map((r) => crewOf(r.id).label))) + " use Free Router. " + (better.length ? "For " + (better.length === active.length ? "each of them" : esc(list(better.map((r) => crewOf(r.id).label)))) + ", a free model with a better test result is ready." : "Each already has the best-tested free model that is ready.");
-    const table = '<div class="gc-table-wrap" tabindex="0" role="region" aria-label="Jobs and their models"><table class="gc-table"><thead><tr><th>Job</th><th>Uses now</th><th>Job score</th><th>Median wait</th><th>Context</th><th>Better free option</th><th><span class="gc-sr-only">Change</span></th></tr></thead><tbody>' +
+      : esc(list(active.map((r) => crewOf(r.id).label))) + (active.length === 1 ? " uses" : " use") + " Free Router. " +
+        (better.length ? "For " + names(better) + ", a free model that scored better on the same tests is ready. " : "") +
+        (unknown.length ? "For " + names(unknown) + ", the model used now has no settled test score, so no model can be called better. " : "") +
+        (!better.length && !unknown.length ? "No free model that is ready scored better on the same tests." : "");
+    const table = '<div class="gc-table-wrap" tabindex="0" role="region" aria-label="Jobs and their models"><table class="gc-table fr-jobs"><thead><tr><th>Job</th><th>Uses now</th><th>Job score</th><th>Median wait</th><th>Context</th><th>Better free option</th><th><span class="gc-sr-only">Change</span></th></tr></thead><tbody>' +
       rows.map((r) => {
         const role = crewOf(r.id);
         const c = r.current;
-        const b = r.better ? r.options.find((o) => o.model === r.better) : null;
-        return "<tr" + (c ? "" : ' class="fr-muted"') + '><td><span class="fr-cell-icon">' + character(role) + esc(role.label) + "</span></td><td>" +
-          (c ? '<span class="fr-model">' + esc(shortModel(c.modelId)) + '</span><br><span class="fr-small fr-muted">' + esc(c.providerName) + (c.chosen ? " · your choice" : " · chosen by the router") + "</span>" : "No requests in 7 days") + "</td><td>" +
-          (c ? (c.jobScore == null ? "Never tested" : c.jobScore + " of 100") : "") + '</td><td class="fr-num">' + (c ? wait(c.medianWaitMs) : "") + "</td><td>" + (c ? num(c.contextWindow) : "") + "</td><td>" +
-          (b ? '<span class="fr-model">' + esc(shortModel(b.modelId)) + '</span><br><span class="fr-small fr-muted">' + b.jobScore + " of 100 · " + esc(b.providerName) + "</span>" : c ? "None that is tested and ready" : "") +
+        return "<tr" + (c ? "" : ' class="fr-muted"') + '><td><span class="fr-cell-icon">' + character(role) + esc(role.label) + "</span></td><td>" + (c ? usesNow(c) : "No requests in 7 days") + "</td><td>" +
+          (c ? (c.jobScore ? esc(jobScoreText(c.jobScore)) + '<br><span class="fr-small fr-muted">' + count(c.jobScore.stages.length, "test") + " of " + r.tests.length + "</span>" : "No score") : "") + '</td><td class="fr-num">' + (c ? wait(c.medianWaitMs) : "") + '</td><td class="fr-num">' + (c ? num(c.contextWindow) : "") + "</td><td>" + betterText(r) +
           '</td><td><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" id="change-' + r.id + '" data-act="pick-role" data-role="' + r.id + '" aria-label="Change the model for ' + esc(role.label) + '">Change</button></td></tr>';
-      }).join("") + "</tbody></table></div>" + note("info", "The job score is the average of the test stages that matter for the job, from this machine's model tests. Context is in tokens.");
+      }).join("") + "</tbody></table></div>" + note("info", "The job score is the average of the tests that matter for the job, from this machine's model tests. Two models are only compared on tests both took. Provisional results don't count. Context is in tokens.");
     const tested = d.testedModels.length
       ? '<ul class="fr-tested">' + d.testedModels.map((m) => {
           const ok = m.stages.length > 0;
-          return '<li><span class="fr-cell-icon"><span class="gc-dot gc-dot--' + (ok ? "success" : "warning") + '"></span><span class="fr-model">' + esc(shortModel(m.model)) + '</span></span><span class="fr-small fr-muted">' + esc(ok ? m.stages.map((s) => s.label + " " + s.score).join(" · ") : "No score yet: " + (m.unfinished || "not finished")) + "</span></li>";
-        }).join("") + "</ul>"
+          return '<li><span class="fr-cell-icon"><span class="gc-dot gc-dot--' + (ok ? "success" : "warning") + '"></span><span class="fr-model">' + esc(shortModel(m.model)) + '</span></span><span class="fr-small fr-muted">' + esc(ok ? stagesText(m.stages) : "No score yet: " + (m.unfinished || "not finished")) + "</span></li>";
+        }).join("") + "</ul>" + (d.testedModels.some((m) => m.stages.some((s) => s.provisional)) ? note("warning", "Provisional: measured before the scoring of that test was corrected. It counts once it is measured again.") : "")
       : '<div class="gc-empty"><p class="gc-empty__title">No model was tested on this machine</p></div>';
     return head("Models", "Which model should do which job?", answer) + '<div class="fr-grid">' +
       plate(12, "chip", "Jobs and their models", table) +
@@ -330,11 +401,12 @@
 
   function tile(p, tone, badgeIcon, badgeText) {
     const left = leftText(p);
+    const why = whyText(p);
     const meta = [icon(p.configured ? "key" : "minus", true) + (p.keyless ? "No key needed" : p.configured ? "Key set" : "No key")];
     if (p.configured) meta.push(num(p.requestsToday) + " today");
     if (left) meta.push(esc(left));
     return '<li class="fr-tile' + (state.provider === p.id ? " fr-tile--focus" : "") + '" id="provider-' + p.id + '" tabindex="-1"><div class="fr-tile-head">' + icon("cloud") + "<h3>" + esc(p.name) + "</h3>" + badge(tone, badgeIcon, badgeText) + '</div><ul class="gc-meta">' +
-      meta.map((m) => "<li>" + m + "</li>").join("") + "</ul><p>" + esc(whyText(p)) + '</p><details class="fr-details" id="models-of-' + p.id + '"><summary>' + count(p.usableModels, "usable model") + (p.models.length > p.usableModels ? ", " + num(p.models.length - p.usableModels) + " retired" : "") + "</summary><ul>" +
+      meta.map((m) => "<li>" + m + "</li>").join("") + "</ul>" + (why ? "<p>" + esc(why) + "</p>" : "") + '<details class="fr-details" id="models-of-' + p.id + '"><summary>' + count(p.usableModels, "usable model") + (p.models.length > p.usableModels ? ", " + num(p.models.length - p.usableModels) + " retired" : "") + "</summary><ul>" +
       p.models.map((m) => '<li class="fr-model">' + esc(shortModel(m.id)) + (m.retired ? " (retired)" : m.refused ? " (refused)" : m.notFree ? " (needs a paid plan)" : m.coolingSec ? " (resting " + duration(m.coolingSec) + ")" : "") + "</li>").join("") + "</ul>" + (p.quotaRule ? '<p>Quota: ' + esc(p.quotaRule) + "</p>" : "") + "</details>" +
       (!p.configured && p.signupUrl ? '<a class="fr-small" href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Get a key from ' + esc(p.name) + "</a>" : "") +
       '<span class="gc-id">' + icon(p.trainsOnData ? "warning" : "shield", true) + " " + (p.trainsOnData ? "May train on your data" : "Doesn't train on your data") + "</span></li>";
@@ -353,10 +425,9 @@
     const pick = (ids) => GROUPS.filter((g) => ids.includes(g[0])).map(group).join("");
     const ready = all.filter((p) => p.configured).length;
     const synced = state.data.modelListsSyncedAt;
-    const notice = state.notice ? '<div class="gc-banner gc-banner--' + state.notice.tone + '" role="status">' + icon(state.notice.tone === "danger" ? "error" : "check") + '<span class="gc-banner__text">' + esc(state.notice.text) + "</span></div>" : "";
-    const buttons = '<div class="gc-btn-row"><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" id="refresh-btn" data-act="refresh-quotas"' + (state.busy === "refresh" ? ' disabled aria-busy="true"' : "") + ">" + (state.busy === "refresh" ? "" : icon("refresh", true)) + 'Refresh quotas</button><button class="gc-btn gc-btn--primary gc-btn--sm" type="button" id="sync-models-btn" data-act="sync-models"' + (state.busy === "sync" ? ' disabled aria-busy="true"' : "") + ">" + (state.busy === "sync" ? "" : icon("refresh", true)) + "Sync model lists from " + count(ready, "provider") + "</button></div>";
+    const buttons = '<div class="gc-btn-row"><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" id="refresh-btn" data-act="refresh-quotas"' + (state.busy === "refresh" ? ' aria-disabled="true" aria-busy="true"' : "") + ">" + (state.busy === "refresh" ? "" : icon("refresh", true)) + 'Refresh quotas</button><button class="gc-btn gc-btn--primary gc-btn--sm" type="button" id="sync-models-btn" data-act="sync-models"' + (state.busy === "sync" ? ' aria-disabled="true" aria-busy="true"' : "") + ">" + (state.busy === "sync" ? "" : icon("refresh", true)) + "Sync model lists from " + count(ready, "provider") + "</button></div>";
     return head("Providers", "Which providers can I use, and how much is left?", esc(list(says)) + ".") + '<div class="fr-grid">' +
-      plate(12, "cloud", all.length + " providers", notice + '<div class="fr-groups"><div>' + pick(["in-use", "unused"]) + "</div><div>" + pick(["attention", "waiting", "needs-key", "off"]) + "</div></div>" +
+      plate(12, "cloud", all.length + " providers", noticeHtml() + '<div class="fr-groups"><div>' + pick(["in-use", "unused"]) + "</div><div>" + pick(["attention", "waiting", "needs-key", "off"]) + "</div></div>" +
         note("info", (synced ? "Model lists were last synced " + esc(clock(synced)) + ". " : "Model lists were never synced. ") + "Requests today are counted from 00:00 UTC. A provider that doesn't report what is left shows “not known”."), buttons) + "</div>";
   }
 
@@ -397,7 +468,9 @@
     }
     const html = PAGES[state.page].render();
     if (html === lastHtml) return;
-    const focusId = root.contains(document.activeElement) ? document.activeElement.id : "";
+    const focused = root.contains(document.activeElement) ? document.activeElement : null;
+    const focusId = focused ? focused.id : "";
+    const wasAt = focused ? focused.getBoundingClientRect().top : 0;
     const open = [...root.querySelectorAll("details[open]")].map((el) => el.id);
     const scrolled = [...root.querySelectorAll(".gc-table-wrap")].map((el) => el.scrollLeft);
     root.innerHTML = html;
@@ -407,7 +480,11 @@
     open.forEach((id) => { const el = document.getElementById(id); if (el) el.open = true; });
     root.querySelectorAll(".gc-table-wrap").forEach((el, i) => { if (scrolled[i]) el.scrollLeft = scrolled[i]; });
     const again = focusId && document.getElementById(focusId);
-    if (again) again.focus({ preventScroll: true });
+    if (again) {
+      again.focus({ preventScroll: true });
+      // What the operator is using stays where it was, also when something above it grew.
+      window.scrollBy(0, again.getBoundingClientRect().top - wasAt);
+    }
   }
 
   function drawShell() {
@@ -446,8 +523,8 @@
     const moved = page !== state.page || (sub || "") !== state.sub;
     state.page = Object.prototype.hasOwnProperty.call(PAGES, page) ? page : "overview";
     state.sub = sub || "";
-    if (moved) state.notice = null;
-    if (state.page === "models" && (q.get("role") || q.get("model"))) { state.role = q.get("role"); state.model = q.get("model"); }
+    if (moved) showJob(null, null);
+    if (state.page === "models" && (q.get("role") || q.get("model"))) showJob(q.get("role"), q.get("model"), Boolean(q.get("model")));
     if (state.page === "traffic") state.unanswered = q.get("unanswered") === "1";
     state.provider = state.page === "providers" ? q.get("provider") : null;
     return moved;
@@ -483,19 +560,14 @@
     if (state.page !== "traffic" || !state.data || document.hidden) return;
     try {
       const d = await (await fetch("/v1/inflight")).json();
-      const roles = new Map((state.data.inflight || []).map((r) => [r.reqId, r.role]));
-      state.data.inflight = (d.inflight || []).map((r) => Object.assign(r, { role: roles.get(r.reqId) || roleOf(r) }));
+      state.data.inflight = d.inflight || [];
       const el = document.getElementById("inflight-body");
       if (el) { el.innerHTML = inflightBody(); lastHtml = PAGES.traffic.render(); }
     } catch (e) { /* the next load() says that the router is away */ }
   }
-  // Same agent, same role: taken from requests the server has already classified.
-  function roleOf(r) {
-    const known = state.data.windows["7d"].latest.find((x) => x.agent === r.agent);
-    return known ? known.role : "other";
-  }
 
   // Runs one change, shows what happened, and reads the numbers again.
+  // It stays busy until the page shows the new numbers, so no click can act on the old ones.
   async function run(name, work) {
     if (state.busy) return;
     state.busy = name;
@@ -506,8 +578,12 @@
     } catch (e) {
       state.notice = { tone: "danger", text: "That did not work: " + e.message };
     }
-    state.busy = null;
     await load();
+    state.busy = null;
+    draw();
+    // The button that was pressed may be gone: the keyboard goes on from the result.
+    const told = document.getElementById("notice");
+    if (told && (!document.activeElement || document.activeElement === document.body)) told.focus({ preventScroll: true });
   }
   async function call(url, options) {
     const r = await fetch(url, options);
@@ -521,21 +597,27 @@
     "show-unanswered": () => { state.unanswered = true; draw(); },
     "show-latest": () => { state.unanswered = false; draw(); },
     "pick-role": (el) => {
-      state.role = el.dataset.role; state.model = null; state.notice = null; draw();
+      showJob(el.dataset.role, null); draw();
       const pick = document.getElementById("pick-model");
       if (pick) { pick.focus({ preventScroll: true }); pick.scrollIntoView({ block: "center" }); }
     },
-    "apply-role": (el) => run("role", async () => {
+    "apply-role": (el) => {
+      if (state.done) return; // sent already; another change starts with another pick
       const role = crewOf(el.dataset.role);
-      state.role = role.id;
-      const r = await call("/v1/role-models", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ role: role.id, model: el.dataset.model }) });
-      state.model = null;
-      return role.jobs + " go to " + shortModel(r.after) + " first, from the next request on.";
-    }),
+      const model = el.dataset.model;
+      const row = state.data.roles.find((r) => r.id === role.id);
+      const shown = { role: role.id, before: row.current, after: row.options.find((o) => o.model === model) };
+      return run("role", async () => {
+        const r = await call("/v1/role-models", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ role: role.id, model }) });
+        state.done = shown;
+        return role.jobs + " go to " + shortModel(r.after) + " first, from the next request on.";
+      });
+    },
     "clear-role": (el) => run("role", async () => {
       const role = crewOf(el.dataset.role);
-      state.role = role.id;
       await call("/v1/role-models?role=" + encodeURIComponent(role.id), { method: "DELETE" });
+      showJob(role.id, null);
+      state.shownFor = role.id; // nothing is offered right after a change
       return "The router chooses the model for " + role.jobs + " again.";
     }),
     "refresh-quotas": () => run("refresh", async () => {
@@ -571,9 +653,9 @@
   document.addEventListener("change", (ev) => {
     const pick = ev.target.dataset ? ev.target.dataset.pick : null;
     if (!pick) return;
-    state.notice = null;
-    if (pick === "role") { state.role = ev.target.value; state.model = null; }
-    if (pick === "model") { state.role = document.getElementById("pick-role").value; state.model = ev.target.value; }
+    if (state.busy) { lastHtml = null; draw(); return; } // the change under way decides what comes next
+    if (pick === "role") showJob(ev.target.value, null);
+    if (pick === "model") showJob(document.getElementById("pick-role").value, ev.target.value || null, true);
     draw();
   });
   window.addEventListener("hashchange", go);

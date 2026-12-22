@@ -28,7 +28,8 @@ import {
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
 import { SpreadState } from "./spread.mjs";
-import { buildCockpitPayload, readAuditWindow } from "./insights.mjs";
+import { roleOfAgent } from "./crew.mjs";
+import { AuditWindowReader, buildCockpitPayload } from "./insights.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { ModelScoreStore } from "./model-scores.mjs";
 import { DEFAULT_ROLE_CHOICES_FILE, RoleChoiceStore } from "./role-choices.mjs";
@@ -65,7 +66,7 @@ async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
 
 const PUBLIC_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "public");
 const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; frame-ancestors 'none'";
 const STATIC_MIME = {
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -76,6 +77,16 @@ const STATIC_MIME = {
   ".txt": "text/plain; charset=utf-8",
   ".map": "application/json; charset=utf-8",
 };
+
+// Whether a request may change how the router routes: from this machine, sent to a loopback name (a foreign name that
+// points here is DNS rebinding), and from the router's own page or a program that is no web page.
+export function mayChangeRouting(req) {
+  const remote = req.socket?.remoteAddress || "";
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote)) return false;
+  const host = String(req.headers.host || "");
+  if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host)) return false;
+  return !req.headers.origin || req.headers.origin === `http://${host}`;
+}
 
 // What a clear request asks for, or null when it is not exactly one of the three forms: a wrong field name must not
 // clear everything.
@@ -120,6 +131,7 @@ export function createRouterServer(options = {}) {
   const discoveryStore =
     options.discoveryStore || new ModelDiscoveryStore(discoveryFilePath);
   const roleChoices = options.roleChoices || new RoleChoiceStore(roleChoicesFilePath);
+  const auditWindow = new AuditWindowReader(auditStore);
   // Beside a custom ledger (tests) the model tests are looked for there too, not in the operator's home.
   const modelScores =
     options.modelScores ||
@@ -224,7 +236,7 @@ export function createRouterServer(options = {}) {
           (pathname === "/v1" &&
             String(req.headers.accept || "").includes("text/html")))
       ) {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": CSP });
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": CSP, "x-frame-options": "DENY" });
         res.end(req.method === "HEAD" ? "" : renderDashboardHtml());
         return;
       }
@@ -244,7 +256,10 @@ export function createRouterServer(options = {}) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify(
-            { activeCount: inflightTracker.active.size, inflight: inflightTracker.list() },
+            {
+              activeCount: inflightTracker.active.size,
+              inflight: inflightTracker.list().map((r) => ({ ...r, role: roleOfAgent(r.agent, r.job) })),
+            },
             null,
             2
           )
@@ -320,7 +335,7 @@ export function createRouterServer(options = {}) {
             discoveryLastSyncedAt: discoveryStore.state.lastSyncedAt,
           }),
           ledgerProviders: ledger.state.providers,
-          audit: readAuditWindow(auditStore, nowMs),
+          audit: auditWindow.read(nowMs),
           choices: roleChoices.list(),
           scores: modelScores.read(),
           isRetired: (providerId, modelId) => discoveryStore.isRetiredUpstream(providerId, modelId),
@@ -340,18 +355,26 @@ export function createRouterServer(options = {}) {
           return;
         }
         if (req.method === "POST" || req.method === "DELETE") {
-          const remote = req.socket?.remoteAddress || "";
-          const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-          const origin = req.headers.origin;
-          if (!isLoopback || (origin && origin !== `http://${req.headers.host}`)) {
+          if (!mayChangeRouting(req)) {
             res.writeHead(403, { "content-type": "application/json" });
             res.end(JSON.stringify({ error: { code: "same_origin_only", message: "Role models can only be changed from this machine's own cockpit or CLI." } }));
             return;
           }
-          const change =
-            req.method === "POST"
-              ? await readJsonBody(req).then((body) => roleChoices.set(body.role, body.model))
-              : roleChoices.clear(url.searchParams.get("role") || "");
+          let change;
+          if (req.method === "POST") {
+            const body = await readJsonBody(req).catch((err) => {
+              if (err.statusCode) throw err; // too large
+              return null; // not JSON
+            });
+            if (!body || typeof body !== "object" || Array.isArray(body)) {
+              res.writeHead(400, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { code: "invalid_role_model", message: 'Nothing was changed. Send {"role": "...", "model": "provider/model"}.' } }));
+              return;
+            }
+            change = roleChoices.set(body.role, body.model);
+          } else {
+            change = roleChoices.clear(url.searchParams.get("role") || "");
+          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...change }, null, 2));
           return;

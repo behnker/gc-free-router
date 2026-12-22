@@ -10,7 +10,7 @@ const navItem = (page, glyph, label) =>
   `<li><a class="gc-rail__row" href="#${page}" data-page="${page}" aria-label="${label}">${icon(glyph)}<span class="gc-rail__name">${label}</span></a></li>`;
 
 function pane(span, glyph, title, body, extra = "") {
-  return `<section class="gc-pane fr-plate fr-span-${span}"><div class="gc-pane-head"><h2 class="gc-pane-title">${icon(glyph)}${title}</h2>${extra}</div>${body}</section>`;
+  return `<section class="gc-pane gc-glass gc-plate gc-plate--pane fr-span-${span}"><div class="gc-pane-head"><h2 class="gc-pane-title">${icon(glyph)}${title}</h2>${extra}</div>${body}</section>`;
 }
 
 function tool(id, title, text, panes) {
@@ -142,7 +142,6 @@ export function renderDashboardHtml() {
   <link rel="stylesheet" href="/cockpit/gcds/fonts.css" />
   <link rel="stylesheet" href="/cockpit/gcds/tokens.css" />
   <link rel="stylesheet" href="/cockpit/gcds/components.css" />
-  <link rel="stylesheet" href="/cockpit/gcds-standins.css" />
   <link rel="stylesheet" href="/cockpit/cockpit.css" />
   <script src="/cockpit/more.js" defer></script>
   <script src="/cockpit/cockpit.js" defer></script>

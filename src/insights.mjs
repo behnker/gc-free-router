@@ -2,9 +2,9 @@
 // Pure functions over real records: nothing here sends a request, and a number that is not recorded is null
 // ("not known"), never a guess.
 import fs from "node:fs";
-import { estimateCloudflareNeurons, listAllAllowlistedModels } from "./catalog.mjs";
+import { estimateCloudflareNeurons, isInGeneralRing, listAllAllowlistedModels } from "./catalog.mjs";
 import { CREW, OTHER_SENDERS, crewRole, roleOfAgent } from "./crew.mjs";
-import { averageScore } from "./model-scores.mjs";
+import { compareScores, jobScore } from "./model-scores.mjs";
 
 const HOUR = 3600 * 1000;
 // Short names for the pages; the catalogue's full names carry product and plan details.
@@ -81,7 +81,7 @@ export function classifyStep(reason) {
   }
   if (/fallback-direct/.test(r)) return { kind: "note", group: "gateway" }; // same provider, asked directly next
   if (/^cf-10k-neurons-exhausted|^http-429/.test(r)) return { kind: "tried", group: "limited" };
-  if (/^http-(401|402|403|404)/.test(r)) return { kind: "tried", group: "refused", status: Number(r.slice(5, 8)) };
+  if (/^http-(401|402|403|404)/.test(r)) return { kind: "tried", group: "refused", status: Number(r.slice(5, 8)), why: (r.match(/ kind=([a-z-]+)/) || [])[1] || null };
   if (/^client-/.test(r)) return { kind: "tried", group: "client-left" };
   if (/^http-5|^network|^stream|^idle|^upstream|^timeout|^empty|^incomplete|^broken/.test(r)) return { kind: "tried", group: "provider-error" };
   return { kind: "tried", group: "other" };
@@ -100,7 +100,11 @@ export function percentile(values, p) {
   return v[Math.min(v.length - 1, Math.max(0, Math.ceil(p * v.length) - 1))];
 }
 
-// Counts why models were passed over: per reason, and per provider and reason.
+// A refusal that ends by itself or concerns one request only; nothing to act on.
+const PASSING_REFUSALS = new Set(["quota", "input-flagged", "bot-check"]);
+
+// Counts why models were passed over: per reason, and per provider and reason. `refusals` holds, per provider, what
+// it refused since its last answer: an answer settles what came before it.
 export function groupSkips(records) {
   const counts = {};
   const tried = {};
@@ -112,23 +116,20 @@ export function groupSkips(records) {
   const seen = new Map();
   const read = (step) => {
     if (!seen.has(step)) {
-      const { providerId, reason } = parseTrailStep(step);
-      seen.set(step, { providerId, c: classifyStep(reason) });
+      const { providerId, modelId, reason } = parseTrailStep(step);
+      seen.set(step, { providerId, modelId, c: classifyStep(reason) });
     }
     return seen.get(step);
   };
   for (const rec of records) {
     let here = 0;
     for (const step of Array.isArray(rec.failoverTrail) ? rec.failoverTrail : []) {
-      const { providerId, c } = read(step);
+      const { providerId, modelId, c } = read(step);
       if (c.kind === "note") continue;
       if (c.kind === "tried") {
         tried[c.group] = (tried[c.group] || 0) + 1;
-        if (c.group === "refused") {
-          const r = (refusals[providerId] ||= { count: 0, statuses: {}, lastAt: null });
-          r.count += 1;
-          r.statuses[c.status] = (r.statuses[c.status] || 0) + 1;
-          r.lastAt = rec.at || r.lastAt;
+        if (c.group === "refused" && !PASSING_REFUSALS.has(c.why)) {
+          (refusals[providerId] ||= []).push({ modelId, status: c.status, why: c.why, atMs: recordMs(rec) });
         }
         continue;
       }
@@ -138,7 +139,10 @@ export function groupSkips(records) {
       p[c.group] = (p[c.group] || 0) + 1;
     }
     total += here;
-    if (rec.status === "ok") perRequest.push(here);
+    if (rec.status === "ok") {
+      perRequest.push(here);
+      delete refusals[rec.providerId];
+    }
   }
   const rows = (map, labels) =>
     Object.entries(map)
@@ -162,31 +166,57 @@ export function recordMs(rec) {
   return Number.isFinite(t) ? t : NaN;
 }
 
-// The last 7 days of audit records and how far back they reach. AuditStore.scan() (gfr-g3i) also reads the
-// rotated file; without it only the current file is read, and the coverage says so.
+// The last 7 days of audit records and how far back they reach. AuditStore.scan() (gfr-g3i) also reads the rotated
+// file but returns nothing older than it was asked for, so it cannot say when the log starts (startKnown: false).
+// Without it only the current file is read, and the coverage says so.
 export function readAuditWindow(auditStore, nowMs = Date.now()) {
   const sinceMs = nowMs - WINDOWS.at(-1).ms;
   let records;
-  let wholeLog = null;
+  let wholeLog;
+  let startKnown = true;
   if (typeof auditStore.scan === "function") {
     const r = auditStore.scan({ sinceMs });
     records = r.records;
-    if (r.coverage) wholeLog = Boolean(r.coverage.complete);
+    wholeLog = Boolean(r.coverage && r.coverage.complete);
+    startKnown = false;
   } else {
     records = auditStore.readAll(Number.MAX_SAFE_INTEGER);
-  }
-  if (wholeLog === null) {
-    const rotated = Boolean(auditStore.auditFilePath) && fs.existsSync(`${auditStore.auditFilePath}.1`);
-    wholeLog = !rotated;
+    wholeLog = !(auditStore.auditFilePath && fs.existsSync(`${auditStore.auditFilePath}.1`));
   }
   const timed = records.filter((r) => Number.isFinite(recordMs(r))).sort((a, b) => recordMs(a) - recordMs(b));
   const oldestMs = timed.length ? recordMs(timed[0]) : null;
-  return { records: timed.filter((r) => recordMs(r) >= sinceMs), oldestMs, wholeLog };
+  return { records: timed.filter((r) => recordMs(r) >= sinceMs), oldestMs, wholeLog, startKnown };
+}
+
+// Reads the log again only when it changed: parsing it holds up the router. Every request that ends changes it.
+export class AuditWindowReader {
+  constructor(auditStore) {
+    this.auditStore = auditStore;
+    this.stamp = null;
+    this.last = null;
+  }
+
+  read(nowMs = Date.now()) {
+    const file = this.auditStore.auditFilePath;
+    const stamp = file
+      ? [file, `${file}.1`].map((f) => {
+          const st = fs.statSync(f, { throwIfNoEntry: false });
+          return st ? `${st.ino}:${st.size}:${st.mtimeMs}` : "none";
+        }).join("|")
+      : null;
+    if (stamp === null || stamp !== this.stamp) {
+      this.last = readAuditWindow(this.auditStore, nowMs);
+      this.stamp = stamp;
+    }
+    const sinceMs = nowMs - WINDOWS.at(-1).ms;
+    return { ...this.last, records: this.last.records.filter((r) => recordMs(r) >= sinceMs) };
+  }
 }
 
 // complete: every request of the window is counted. Otherwise countedFrom is where the count really starts.
-export function windowCoverage({ sinceMs, oldestMs, wholeLog }) {
+export function windowCoverage({ sinceMs, oldestMs, wholeLog, startKnown = true }) {
   if (oldestMs !== null && oldestMs <= sinceMs) return { complete: true, reason: null, countedFrom: null };
+  if (wholeLog && !startKnown) return { complete: true, reason: null, countedFrom: null };
   const countedFrom = oldestMs === null ? null : new Date(oldestMs).toISOString();
   if (wholeLog) return { complete: true, reason: oldestMs === null ? "no-history" : "history-starts", countedFrom };
   return { complete: false, reason: "older-records-moved", countedFrom };
@@ -302,16 +332,18 @@ export function headroomOf(provider, { ledgerState = {}, cloudflare = {}, nowMs 
   const n = header === null || header === undefined || String(header).trim() === "" ? NaN : Number(header);
   const resetAt = ledgerState.resetRequestsAtMs || null;
   // A count whose reset has passed says nothing about now.
-  const known = Number.isFinite(n) && n >= 0 && !(resetAt && resetAt <= nowMs);
-  // The count belongs to the model that answered last: these limits are per model.
+  const model = ledgerState.remainingRequestsModel || null;
+  const known = model !== null && Number.isFinite(n) && n >= 0 && !(resetAt && resetAt <= nowMs);
+  // These limits are per model: the count belongs to the model whose answer carried it. Without that model
+  // (a ledger written before it was kept) the count says nothing.
   return {
     unit: "requests",
     left: known ? n : null,
     total: null,
     used: null,
-    model: known ? ledgerState.lastUsedModel || null : null,
+    model: known ? model : null,
     resetsAtMs: known ? resetAt : null,
-    asOf: known ? ledgerState.lastUsedAt || null : null,
+    asOf: known ? ledgerState.remainingRequestsAt || null : null,
   };
 }
 
@@ -357,20 +389,29 @@ export function plainCooldownReason(reason) {
   return r ? "an answer that broke off" : null;
 }
 
-function refusalOf(provider, status, window) {
-  // gfr-0yl: the router keeps the provider's own reason.
-  const all = (status.problemsToSolve || []).filter((r) => r.providerId === provider.id);
-  const seen = window.skips.refusals[provider.id] || null;
-  const answered = window.byProvider.some((p) => p.id === provider.id);
-  // A provider that answers with its other models is in use; the refused model is marked in its list.
-  const known = answered ? [] : all;
-  if (known.length > 0) {
-    const r = known[0];
-    return { count: seen ? seen.count : null, status: r.status ?? null, message: r.message || null, hint: r.hint || null, models: known.length, recorded: true };
-  }
-  if (!seen || answered || !provider.configured) return null;
-  const status1 = Object.entries(seen.statuses).sort((a, b) => b[1] - a[1])[0][0];
-  return { count: seen.count, status: Number(status1), message: null, hint: null, models: null, recorded: false };
+// What makes a provider refuse everything, whichever model is asked: the key, the account or the bill.
+const PROVIDER_WIDE = new Set(["permission", "account-blocked", "payment-required"]);
+const isProviderWide = (r) => PROVIDER_WIDE.has(r.kind) || r.status === 401 || r.status === 402 || (r.status === 403 && !r.kind);
+
+// Why a provider as a whole refuses, or null. One refused model says nothing about the others (its own line in the
+// model list says it), and neither does one old refusal: only a repeated or recent one, or one for every model.
+function refusalOf(provider, status, window, offered, nowMs) {
+  if (!provider.configured) return null;
+  const logged = (window.skips.refusals[provider.id] || []).map((r) => ({ ...r, kind: r.why }));
+  // What the router itself remembers, with the provider's own reason. An answer clears it there.
+  const recorded = (status.problemsToSolve || []).filter((r) => r.providerId === provider.id);
+  const wide = logged.filter(isProviderWide);
+  const lastWideMs = Math.max(-Infinity, ...wide.map((r) => r.atMs), ...recorded.filter(isProviderWide).map((r) => Date.parse(r.lastAt) || -Infinity));
+  const wideCount = Math.max(wide.length, recorded.filter(isProviderWide).reduce((n, r) => n + (r.count || 1), 0));
+  const refused = new Set([...logged.map((r) => r.modelId), ...recorded.map((r) => r.compositeId.slice(provider.id.length + 1))]);
+  const allModels = offered.length > 0 && offered.every((m) => refused.has(m.id));
+  if (!allModels && !(wideCount >= 2 || nowMs - lastWideMs < HOUR)) return null;
+  const count = logged.length || null;
+  const told = recorded.find(isProviderWide) || recorded[0];
+  if (told) return { count, status: told.status ?? null, message: told.message || null, hint: told.hint || null, recorded: true };
+  const statuses = {};
+  for (const r of logged) statuses[r.status] = (statuses[r.status] || 0) + 1;
+  return { count, status: Number(Object.entries(statuses).sort((a, b) => b[1] - a[1])[0][0]), message: null, hint: null, recorded: false };
 }
 
 export function providerCards({ status, window, catalogue, isRetired = () => false, ledgerProviders = {}, nowMs = Date.now() }) {
@@ -391,7 +432,7 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
         };
       });
     const usable = models.filter((m) => !m.retired && !m.notFree);
-    const refusal = refusalOf(p, status, window);
+    const refusal = refusalOf(p, status, window, models.filter((m) => !m.retired), nowMs);
     const answered = (window.byProvider.find((x) => x.id === p.id) || {}).requests || 0;
     // Resting: every model that could answer is resting.
     const restSec = usable.length ? Math.min(...usable.map((m) => m.coolingSec)) : 0;
@@ -436,6 +477,19 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
 
 // ---------------------------------------------------------------- models per role
 
+const stageRows = (tested) =>
+  Object.entries(tested.stages).map(([stage, { label, score, low, high, runs, provisional }]) => ({ stage, label, score, low, high, runs, provisional }));
+
+// Which model really answered the role's requests since the operator chose one.
+function choiceUse(records, roleId, choice) {
+  const sinceMs = Date.parse(choice.setAt || "");
+  const mine = records.filter((r) => r.status === "ok" && !(recordMs(r) < sinceMs) && roleOfAgent(r.agent, r.job) === roleId);
+  const counts = new Map();
+  for (const r of mine) counts.set(`${r.providerId}/${r.modelId}`, (counts.get(`${r.providerId}/${r.modelId}`) || 0) + 1);
+  const top = [...counts].sort((a, b) => b[1] - a[1])[0] || null;
+  return { answered: mine.length, byChoice: counts.get(choice.model) || 0, mostUsed: top ? top[0] : null };
+}
+
 function modelFacts(compositeId, { catalogue, scores, cards }) {
   const m = catalogue.find((x) => x.compositeId === compositeId);
   const tested = scores[compositeId] || null;
@@ -448,18 +502,19 @@ function modelFacts(compositeId, { catalogue, scores, cards }) {
     contextWindow: m ? m.contextWindow || null : null,
     promptLimit: m ? promptLimit(m) : null,
     trainsOnData: card ? card.trainsOnData : null,
-    scores: tested ? Object.entries(tested.stages).map(([stage, s]) => ({ stage, label: s.label, score: s.score })) : [],
+    scores: tested ? stageRows(tested) : [],
     testSpeedSec: tested && tested.speed ? tested.speed.seconds : null,
   };
 }
 
-export function roleRows({ window, longWindow, catalogue, scores, cards, choices = {} }) {
+export function roleRows({ window, longWindow, catalogue, scores, cards, choices = {}, records = [] }) {
   const ready = (m) => {
     const card = cards.find((c) => c.id === m.providerId);
     if (!card || !["in-use", "unused"].includes(card.group)) return false;
     const mine = card.models.find((x) => x.id === m.id);
-    return Boolean(mine) && !mine.retired && !mine.refused && !mine.notFree;
+    return Boolean(mine) && !mine.retired && !mine.refused && !mine.notFree && isInGeneralRing(m.providerId, m.id);
   };
+  const restOf = (m) => cards.find((c) => c.id === m.providerId).models.find((x) => x.id === m.id).coolingSec;
   return CREW.map((role) => {
     const now = window.roles.find((r) => r.id === role.id);
     const longer = longWindow.roles.find((r) => r.id === role.id);
@@ -475,7 +530,8 @@ export function roleRows({ window, longWindow, catalogue, scores, cards, choices
           chosen: Boolean(choice),
           setAt: choice ? choice.setAt : null,
           medianWaitMs: usage ? usage.medianWaitMs : null,
-          jobScore: averageScore(scores[currentId], role.tests),
+          jobScore: jobScore(scores[currentId], role.tests),
+          use: choice ? choiceUse(records, role.id, choice) : null,
         }
       : null;
 
@@ -488,15 +544,19 @@ export function roleRows({ window, longWindow, catalogue, scores, cards, choices
         return {
           ...modelFacts(m.compositeId, facts),
           medianWaitMs: inUse ? inUse.medianWaitMs : null,
-          jobScore: averageScore(scores[m.compositeId], role.tests),
+          jobScore: jobScore(scores[m.compositeId], role.tests),
+          compared: compareScores(scores[m.compositeId], scores[currentId], role.tests),
+          restSec: restOf(m),
           fitsMostJobs: need === null || limit === null ? null : need <= limit,
         };
       })
-      .sort((a, b) => (b.jobScore ?? -1) - (a.jobScore ?? -1) || a.model.localeCompare(b.model));
-    // Better: measured, no training on data, big enough, and above the current model's measured score (if it has one).
-    const better = current
-      ? options.find((o) => o.jobScore !== null && !o.trainsOnData && o.fitsMostJobs !== false && (current.jobScore === null || o.jobScore > current.jobScore)) || null
-      : null;
+      .sort((a, b) => (b.jobScore ? 1 : 0) - (a.jobScore ? 1 : 0) || a.modelId.localeCompare(b.modelId));
+    // Better: scored higher than the current model on tests both took, no training on data, big enough and not resting.
+    // Most shared tests first, then the bigger gain. A current model without a score is never called worse.
+    const better =
+      options
+        .filter((o) => o.compared && o.compared.better && !o.trainsOnData && o.fitsMostJobs !== false && !o.restSec)
+        .sort((a, b) => b.compared.stages.length - a.compared.stages.length || b.compared.score - a.compared.score)[0] || null;
     return {
       id: role.id,
       tests: role.tests,
@@ -526,7 +586,7 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
     const share = window.answered ? card.answered / window.answered : 0;
     if (share >= 0.05) continue;
     let best = null;
-    for (const model of catalogue.filter((m) => m.providerId === card.id)) {
+    for (const model of catalogue.filter((m) => m.providerId === card.id && isInGeneralRing(m.providerId, m.id))) {
       const mine = card.models.find((x) => x.id === model.id);
       if (!mine || mine.retired || mine.refused || mine.notFree || mine.coolingSec > 0) continue;
       if (card.headroom.unit === "requests" && card.headroom.model !== model.id) continue; // nothing known about this one
@@ -556,7 +616,7 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
   }
   out.sort((a, b) => b.covered - a.covered);
 
-  // 2. A role whose model scores lower than, or was never tested against, a free model that did well.
+  // 2. A role whose model scored lower than another free model on the same tests.
   const upgrades = roles
     .filter((r) => r.better && r.window === window.id && !r.current.chosen)
     .sort((a, b) => b.requests - a.requests);
@@ -568,8 +628,8 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
       id: `better-${r.id}`,
       kind: "better",
       icon: "chip",
-      title: `${crew.label} could use a better-tested model`,
-      text: `${lastPart(o.modelId)} scored ${o.jobScore} of 100 in the tests that matter for this job. ${lastPart(r.current.modelId)}, used now, ${r.current.jobScore === null ? "was never tested" : `scored ${r.current.jobScore}`}.`,
+      title: `${crew.label} could use a model that scored better`,
+      text: `On the ${o.compared.stages.length === 1 ? "one test" : `${o.compared.stages.length} tests`} for this job that both took (${listOf(o.compared.stages)}), ${lastPart(o.modelId)} scored ${o.compared.score} of 100 and ${lastPart(r.current.modelId)}, used now, ${o.compared.currentScore}.`,
       action: { label: `Compare ${lastPart(o.modelId)} for ${crew.jobs}`, page: "models", role: r.id, model: r.better },
     });
   }
@@ -606,11 +666,19 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
       kind: "held-back",
       icon: "lock",
       title: `${listOf(held.map((c) => c.name))} ${held.length === 1 ? "is" : "are"} held back`,
-      text: `${held.length === 1 ? "It has" : "They have"} a key but may train on your data, so the router tries ${held.length === 1 ? "it" : "them"} last. How much free quota is left is not known.`,
+      text: `${held.length === 1 ? "It has" : "They have"} a key but may train on your data, so the router tries ${held.length === 1 ? "it" : "them"} last. ${quotaLeftText(held)}`,
       action: { label: "Review project policy", page: "more/policy" },
     });
   }
   return out.map(({ covered, ...o }) => o);
+}
+
+function quotaLeftText(cards) {
+  const told = cards.filter((c) => c.headroom.left !== null);
+  const silent = cards.filter((c) => c.headroom.left === null);
+  const parts = told.map((c) => `${c.name} has ${plural(c.headroom.left, "request")} left on ${lastPart(c.headroom.model)}.`);
+  if (silent.length > 0) parts.push(`How much free quota is left${told.length ? ` at ${listOf(silent.map((c) => c.name))}` : ""} is not known.`);
+  return parts.join(" ");
 }
 
 export function refusalText(card) {
@@ -636,13 +704,13 @@ export function buildCockpitPayload({ status, ledgerProviders, audit, choices, s
     windows[w.id] = summarizeWindow(audit.records, {
       ...w,
       sinceMs,
-      coverage: windowCoverage({ sinceMs, oldestMs: audit.oldestMs, wholeLog: audit.wholeLog }),
+      coverage: windowCoverage({ ...audit, sinceMs }),
       providerNames,
     });
   }
   const day = windows["24h"];
   const cards = providerCards({ status, window: day, catalogue, isRetired, ledgerProviders, nowMs });
-  const roles = roleRows({ window: day, longWindow: windows["7d"], catalogue, scores, cards, choices });
+  const roles = roleRows({ window: day, longWindow: windows["7d"], catalogue, scores, cards, choices, records: audit.records });
   const opportunities = findOpportunities({ window: day, cards, catalogue, roles });
   // Per-request token lists are only needed for the sums above.
   for (const w of Object.values(windows)) for (const r of w.roles) delete r.tokensIn;
@@ -655,15 +723,17 @@ export function buildCockpitPayload({ status, ledgerProviders, audit, choices, s
       costUsd: status.totalsToday.costUsd,
       paidCapUsd: status.paidBudget.enabled ? status.paidBudget.dailyCapUsd : 0,
     },
-    crew: [...CREW, ...OTHER_SENDERS].map(({ id, label, jobs, icon, standIn }) => ({ id, label, jobs: jobs || null, icon, standIn: Boolean(standIn) })),
+    crew: [...CREW, ...OTHER_SENDERS].map(({ id, label, jobs, icon }) => ({ id, label, jobs: jobs || null, icon })),
     windows,
+    // The day lies inside the week, so equal counts mean the same requests.
+    weekAddsNothing: windows["7d"].requests === day.requests,
     providers: cards.map((c) => ({ ...c, refusalText: refusalText(c) })),
     roles,
     opportunities,
     inflight: inflight.map((r) => ({ ...r, role: roleOfAgent(r.agent, r.job) })),
     testedModels: Object.values(scores).map((m) => ({
       model: m.model,
-      stages: Object.entries(m.stages).map(([stage, s]) => ({ stage, label: s.label, score: s.score, at: s.at })),
+      stages: stageRows(m),
       speed: m.speed,
       unfinished: m.unfinished,
     })),

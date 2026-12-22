@@ -1108,7 +1108,7 @@ test("15. GET / serves the cockpit: version, GCDS tokens, theme, the four pages 
     assert.match(html, /gc-free-router v2\.3\.2/);
 
     const cssParts = [];
-    for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","gcds-standins.css","cockpit.css"]) {
+    for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","cockpit.css"]) {
       const r = await fetch(`http://127.0.0.1:${port}/cockpit/${f}`);
       assert.equal(r.status, 200, `served /cockpit/${f} must be fetchable`);
       cssParts.push(await r.text());
@@ -1535,12 +1535,12 @@ test("25. Served page has no inline scripts or styles and no remote URLs", async
   const cockpitJs = ["cockpit.js", "more.js"].map((f) => fsMod.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8")).join("\n");
   assert.ok(!/\sstyle=/i.test(cockpitJs), "markup built by cockpit.js has no inline style= attributes");
   assert.ok(!/className\s*=\s*"badge\b|class="(badge|btn|bar|bar-fill|glass-panel)[\s"]/.test(cockpitJs), "cockpit.js uses GCDS gc- classes, not the old cockpit classes");
-  for (const file of ["cockpit.css", "gcds-standins.css", "cockpit.js", "more.js"]) {
+  for (const file of ["cockpit.css", "cockpit.js", "more.js"]) {
     const text = fsMod.readFileSync(new URL(`../public/${file}`, import.meta.url), "utf8");
     assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "").replace(/xmlns(:\w+)?="http:\/\/www\.w3\.org\/[^"]*"/g, "")), `no remote URLs in ${file}`);
   }
   const tokens = fsMod.readFileSync(new URL("../public/gcds/tokens.css", import.meta.url), "utf8");
-  const cockpitCssText = ["cockpit.css", "gcds-standins.css"].map((f) => fsMod.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8")).join("\n");
+  const cockpitCssText = fsMod.readFileSync(new URL("../public/cockpit.css", import.meta.url), "utf8");
   for (const [, name] of (cockpitCssText + cockpitJs + html).matchAll(/var\((--gc-[a-z0-9-]+)/g)) {
     assert.ok(tokens.includes(name + ":"), `${name} is not a GCDS token`);
   }

@@ -3,7 +3,7 @@
 // privacy, quality gate, cooldowns, context size and $0. When the model cannot answer, the usual order follows.
 import fs from "node:fs";
 import path from "node:path";
-import { PROVIDERS, listAllAllowlistedModels } from "./catalog.mjs";
+import { PROVIDERS, isInGeneralRing, listAllAllowlistedModels } from "./catalog.mjs";
 import { CREW, crewRole, roleOfAgent } from "./crew.mjs";
 import { DEFAULT_CONFIG_DIR } from "./env.mjs";
 import { isModelEligibleForTolerance } from "./recommender.mjs";
@@ -21,7 +21,7 @@ function badRequest(message, code) {
 
 export function findFreeModel(compositeId) {
   const hit = listAllAllowlistedModels().find((m) => m.compositeId === compositeId);
-  return hit && hit.inputCostUsd === 0 && hit.outputCostUsd === 0 ? hit : null;
+  return hit && hit.inputCostUsd === 0 && hit.outputCostUsd === 0 && isInGeneralRing(hit.providerId, hit.id) ? hit : null;
 }
 
 export class RoleChoiceStore {
@@ -46,7 +46,7 @@ export class RoleChoiceStore {
     fs.renameSync(tmp, this.filePath);
   }
 
-  // Only known roles and models still in the $0 catalogue count.
+  // Only known roles and models still in the $0 rings count.
   list() {
     const { roles } = this._load();
     const out = {};
@@ -65,8 +65,8 @@ export class RoleChoiceStore {
     if (!crewRole(roleId)) {
       throw badRequest(`Unknown role '${roleId}'. Expected one of: ${CREW.map((r) => r.id).join(", ")}.`, "unknown_role");
     }
-    if (!findFreeModel(String(compositeId || ""))) {
-      throw badRequest(`'${compositeId}' is not a free model in the catalogue.`, "unknown_model");
+    if (typeof compositeId !== "string" || !findFreeModel(compositeId)) {
+      throw badRequest(`${JSON.stringify(compositeId)} is not a free model that the router's rings use.`, "unknown_model");
     }
     const data = this._load();
     const before = this.get(roleId);

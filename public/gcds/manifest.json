@@ -1,11 +1,11 @@
 {
   "generator": "gas-city-design-system",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "algorithm": "sha256",
   "files": {
-    "base.css": "2d3ad1bf30699a40fe843eaca9cb2ba3fc540e2bf543271fb1641478926f80a8",
+    "base.css": "417e0519cf5acef12f4c7ac9349512aa7fce61418aec0f108feb72f5cc6e0bec",
     "check.mjs": "c676a9b67d8295be109808761baa87c9123abb4f1863a5932c3d8c5f6b08eddf",
-    "components.css": "f107bac16035c5d1a145f1e8a67fedcd6281b9a34da5988049a463f62d5bc044",
+    "components.css": "98e99c7bde52d88b1d49867e3b0e3ce5b8e050662b08085b5ffcdaade639b45a",
     "fonts/OFL-IBMPlexMono.txt": "23b0a9d0c6d3f140a0b77e483c5cfa6bba574325ef5cb189ed9f2fec4884533f",
     "fonts/OFL-Saira.txt": "15698e92b26e825870a67c019d40fad6ba526931cf02fc1e7d050814203f498c",
     "fonts/OFL-SpaceGrotesk.txt": "18a4de52385f6b988782639d5d0cc1326e5a8c2de9a7f01d7b20d9aedcc60943",
@@ -29,10 +29,10 @@
     "fonts/space-grotesk-latin-ext-500-normal.woff2": "ed7e064eda944f88ce2f40101ec20e214004decdf5c0b9ad9219ae21be2dbf13",
     "fonts/space-grotesk-latin-ext-600-normal.woff2": "0bdc872e2806e0eb2ecca08221ea0b49d36efd9b9239a5744b81afbc0376e9cf",
     "fonts/space-grotesk-latin-ext-700-normal.woff2": "7ce350b706d79c955ebf91314295f39fa82999f980b7e9beee743c2f3580a15e",
-    "fonts.css": "0de87e0fbd6189b4a613b5bdac6575ac15024a16b87212630995b11f90d307de",
-    "icons.svg": "7b39b7c7ccd1f32e69d5ece4769060f4d358145b6c9c34cdb59428ae23dd22f1",
-    "tokens.css": "343dcd71068bf4747e0aff1696797cd62fdd114eb301860b806b70e6da3b6318",
-    "tokens.json": "9b1e31aa5ddc1e799d5ffc4c45510e9faa068bac52ea0d8d97aaecb2e44e9081",
-    "tokens.mjs": "7dc1929497f820d5b8e12cc2ba892d3c4e1c5c55d5e412abcebeaa897d711416"
+    "fonts.css": "8012314946e2a9a9ca76de4c48c689daecf6b473cb609a08a64f529b7560781d",
+    "icons.svg": "b069fada5c75f6ceb363a039c67307ae6056669cd76d93090643ce6bcef9acae",
+    "tokens.css": "9c93d876d99b49beace34626c89ef0fc26662740f0b4fa326564dc62bdde8a5f",
+    "tokens.json": "95a15e5388c68668aae5bc71cb5f6b26a6f18ff9d26fd04239d1c5942e748832",
+    "tokens.mjs": "4ca4de6ea83fe2812ef6c7d6efaabade778cb6f27fa731e489924c03222e0d27"
   }
 }

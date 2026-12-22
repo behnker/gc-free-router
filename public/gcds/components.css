@@ -1,4 +1,4 @@
-/* Gas City Design System v1.1.0 — components.css. Source: src/components.css. */
+/* Gas City Design System v1.2.0 — components.css. Source: src/components.css. */
 /*
  * Gas City components. Class-based, every class starts with gc-, built only on --gc-* tokens.
  * Needs tokens.css. Does not reset the page: base.css is a separate, opt-in file.
@@ -24,6 +24,7 @@
 .gc-switch,
 .gc-card--interactive,
 .gc-decision-bar__open,
+.gc-star,
 .gc-icon-link {
   -webkit-tap-highlight-color: transparent;
 }
@@ -36,6 +37,7 @@
 .gc-switch:focus-visible,
 .gc-card--interactive:focus-visible,
 .gc-decision-bar__open:focus-visible,
+.gc-star:focus-visible,
 .gc-icon-link:focus-visible,
 .gc-table-wrap:focus-visible,
 .gc-drawer:focus-visible,
@@ -291,6 +293,64 @@
   margin-left: auto;
 }
 
+/*
+ * Brass plate: a brass hairline and a screw head in each corner, for a main pane or a feature card.
+ * Add it to .gc-card or .gc-glass, which bring the fill; a .gc-pane has none, so give it .gc-glass too.
+ * Not for list rows or repeated cards. A card's warning or danger border stays: status goes before brass.
+ *   card size: .gc-plate      pane size: .gc-plate.gc-plate--pane
+ * The screws are drawn here with gradients (no image, so any CSP allows them) and are decoration only.
+ * They sit in the padding, inside the rounded corner. If the content scrolls, scroll an element inside.
+ */
+.gc-plate {
+  --_screw: 8px;
+  --_inset: 5px;
+  position: relative;
+  padding: var(--gc-space-4);
+  border: 1px solid var(--gc-plate-border);
+  border-radius: var(--gc-radius-lg);
+}
+
+/* :where() adds no weight, so a selected or hovered card still shows its own border, as without the plate. */
+.gc-plate:where(.gc-card--warning) { border-color: var(--gc-warning-border); }
+.gc-plate:where(.gc-card--danger) { border-color: var(--gc-danger-border); }
+
+.gc-plate--pane {
+  --_screw: 10px;
+  --_inset: 7px;
+  padding: var(--gc-space-5);
+}
+
+.gc-plate::before {
+  --_face: color-mix(in srgb, var(--gc-plate-border) 38%, var(--gc-surface-raised));
+  --_head: radial-gradient(circle closest-side, var(--_face) 72%, var(--gc-plate-border) 80% 96%, transparent);
+  --_slot: linear-gradient(45deg, transparent 42%, var(--gc-plate-border) 42% 58%, transparent 58%);
+  --_slot-turned: linear-gradient(-45deg, transparent 42%, var(--gc-plate-border) 42% 58%, transparent 58%);
+  --_cut: calc(var(--_screw) * 0.6);
+  --_mid: calc(var(--_screw) * 0.2);
+  content: "";
+  position: absolute;
+  inset: var(--_inset);
+  pointer-events: none;
+  background:
+    var(--_slot) left var(--_mid) top var(--_mid) / var(--_cut) var(--_cut),
+    var(--_slot-turned) right var(--_mid) top var(--_mid) / var(--_cut) var(--_cut),
+    var(--_slot-turned) left var(--_mid) bottom var(--_mid) / var(--_cut) var(--_cut),
+    var(--_slot) right var(--_mid) bottom var(--_mid) / var(--_cut) var(--_cut),
+    var(--_head) left top / var(--_screw) var(--_screw),
+    var(--_head) right top / var(--_screw) var(--_screw),
+    var(--_head) left bottom / var(--_screw) var(--_screw),
+    var(--_head) right bottom / var(--_screw) var(--_screw);
+  background-repeat: no-repeat;
+}
+
+/* High contrast wants a plain, strong edge: no brass and no screws. A status keeps its hue, at full strength. */
+@media (forced-colors: active), (prefers-contrast: more) {
+  .gc-plate { border-color: CanvasText; }
+  .gc-plate:where(.gc-card--warning) { border-color: var(--gc-warning); }
+  .gc-plate:where(.gc-card--danger) { border-color: var(--gc-danger); }
+  .gc-plate::before { content: none; }
+}
+
 .gc-eyebrow {
   display: block;
   margin: 0 0 var(--gc-space-1);
@@ -300,6 +360,118 @@
   letter-spacing: var(--gc-letter-spacing-eyebrow);
   text-transform: uppercase;
   color: var(--gc-accent);
+}
+
+/* ------------------------------------------------------------- character */
+
+/*
+ * An actor of the city: its glyph in a smoked-glass tile, its role word, and what it is doing.
+ *   <span class="gc-character" data-state="live">
+ *     <span class="gc-character__tile gc-glass"><svg class="gc-icon" aria-hidden="true">…#gc-deacon</svg></span>
+ *     <span class="gc-character__name">Deacon</span>
+ *     <span class="gc-character__state">Live</span>
+ *   </span>
+ * data-state: "live", "idle", "asleep". Always write the word in __state: the mark beside it also
+ * changes shape (disc, ring, crescent), so the state never rests on colour.
+ */
+.gc-character {
+  --_tile: var(--gc-space-12);
+  --_glyph: var(--gc-space-8);
+  display: inline-grid;
+  justify-items: center;
+  align-content: start;
+  gap: var(--gc-space-0-5);
+  min-width: 0;
+  color: var(--gc-text);
+  text-align: center;
+}
+
+.gc-character--sm {
+  --_tile: var(--gc-control-h-md);
+  --_glyph: var(--gc-icon-size-md);
+}
+
+/* The words beside the tile instead of under it. */
+.gc-character--row {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: center;
+  align-items: center;
+  justify-items: start;
+  column-gap: var(--gc-space-2);
+  row-gap: 0;
+  text-align: left;
+}
+
+.gc-character--row > .gc-character__tile { grid-row: 1 / span 2; }
+.gc-character--row > :not(.gc-character__tile) { grid-column: 2; }
+.gc-character--row > .gc-character__name:last-child { grid-row: 1 / span 2; }
+
+/* Goes with .gc-glass, which brings the fill and the hairline; here it is small and flat. */
+.gc-character__tile {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: var(--_tile);
+  height: var(--_tile);
+  padding: 0;
+  border-color: var(--gc-border-strong);
+  box-shadow: var(--gc-inset-highlight);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  color: var(--gc-text-strong);
+}
+
+.gc-character__tile > .gc-icon {
+  width: var(--_glyph);
+  height: var(--_glyph);
+}
+
+.gc-character__name {
+  max-width: 100%;
+  font-family: var(--gc-font-display);
+  font-size: var(--gc-font-size-sm);
+  font-weight: var(--gc-font-weight-semibold);
+  line-height: var(--gc-line-height-snug);
+  color: var(--gc-text-strong);
+}
+
+.gc-character--sm > .gc-character__name { font-size: var(--gc-font-size-xs); }
+
+.gc-character__state {
+  --_c: var(--gc-neutral);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gc-space-1);
+  font-size: var(--gc-font-size-xs);
+  line-height: var(--gc-line-height-snug);
+  color: var(--gc-text-muted);
+}
+
+.gc-character--sm > .gc-character__state { font-size: var(--gc-font-size-2xs); }
+
+.gc-character[data-state] > .gc-character__state::before {
+  content: "";
+  box-sizing: border-box;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--_c);
+  border-radius: 50%;
+}
+
+/* Live: a full disc. Idle: a ring. Asleep: a crescent, and a dashed tile. */
+.gc-character[data-state="live"] > .gc-character__state { --_c: var(--gc-success); color: var(--gc-text); }
+.gc-character[data-state="live"] > .gc-character__state::before { background: var(--_c); }
+.gc-character[data-state="asleep"] > .gc-character__state::before { border: 0; box-shadow: inset 2.5px -1.5px 0 0 var(--_c); }
+.gc-character[data-state="asleep"] > .gc-character__tile { border-style: dashed; }
+.gc-character:is([data-state="idle"], [data-state="asleep"]) > .gc-character__tile { color: var(--gc-text-muted); }
+
+/* Forced colours drop backgrounds and shadows, which draw the disc and the crescent: keep them, in the system's text colour. */
+@media (forced-colors: active) {
+  .gc-character[data-state] > .gc-character__state::before {
+    --_c: CanvasText;
+    forced-color-adjust: none;
+  }
 }
 
 /* --------------------------------------------------------- topbar, brand */
@@ -452,6 +624,22 @@
   border-top: 1px solid var(--gc-border);
 }
 
+/* Room for a star on every row: 12px more than the plain rail. */
+.gc-rail--starred {
+  width: var(--gc-rail-w-starred);
+}
+
+/* A row that is a button cannot hold a second button: put both in the list item. */
+.gc-rail__item {
+  display: flex;
+  align-items: center;
+}
+
+.gc-rail__item > .gc-rail__row {
+  flex: 1;
+  min-width: 0;
+}
+
 .gc-rail--collapsed {
   width: var(--gc-rail-w-collapsed);
 }
@@ -459,6 +647,7 @@
 .gc-rail--collapsed .gc-rail__name,
 .gc-rail--collapsed .gc-rail__tag,
 .gc-rail--collapsed .gc-rail__label,
+.gc-rail--collapsed .gc-star,
 .gc-rail--collapsed .gc-status-line__text {
   display: none;
 }
@@ -484,6 +673,58 @@
 
 .gc-status-line[data-state="offline"] .gc-icon { color: var(--gc-warning); }
 .gc-status-line[data-state="error"] .gc-icon { color: var(--gc-danger); }
+
+/* ------------------------------------------------------------------ star */
+
+/*
+ * Star toggle: keep something at the top of a list.
+ *   <button class="gc-star" type="button" aria-pressed="false" aria-label="Star gc-herald">
+ *     <svg class="gc-icon gc-star__off" aria-hidden="true">…#gc-star</svg>
+ *     <svg class="gc-icon gc-star__on" aria-hidden="true">…#gc-star-filled</svg>
+ *   </button>
+ * Change aria-pressed only; the label stays the same. On is a filled star, not just a gold one.
+ */
+.gc-star {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  box-sizing: border-box;
+  width: var(--gc-control-h-sm);
+  height: var(--gc-control-h-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--gc-radius-xs);
+  background: transparent;
+  color: var(--gc-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--gc-duration-fast) var(--gc-ease-standard),
+    color var(--gc-duration-fast) var(--gc-ease-standard);
+}
+
+.gc-star > .gc-icon {
+  width: var(--gc-icon-size-sm);
+  height: var(--gc-icon-size-sm);
+}
+
+/* The fill answers the pointer in both states; a pressed star stays gold. */
+.gc-star:where(:not(:disabled)):hover {
+  background: var(--gc-surface-hover);
+  color: var(--gc-text-strong);
+}
+
+.gc-star[aria-pressed="true"] { color: var(--gc-accent); }
+
+.gc-star:not([aria-pressed="true"]) > .gc-star__on,
+.gc-star[aria-pressed="true"] > .gc-star__off {
+  display: none;
+}
+
+.gc-star:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 /* ------------------------------------------------------------ tabs, subtabs */
 
@@ -530,6 +771,103 @@
 .gc-tab:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+/*
+ * View steps: a bolder .gc-tabs for a few fixed views that people walk through in order.
+ *   <button class="gc-tab" role="tab" …><span class="gc-tab__num">1</span><span class="gc-tab__label">Brief &amp; Dispatch</span></button>
+ * Same roles, arrow keys and aria-selected as .gc-tabs. The selected step is a gold line and a gold
+ * number outline, never a fill. Every step keeps the same weight and size, so selecting one moves nothing.
+ */
+.gc-tabs--steps {
+  align-items: stretch;
+  gap: var(--gc-space-6);
+}
+
+.gc-tabs--steps > .gc-tab {
+  position: relative;
+  flex: none;
+  margin-bottom: 0; /* a plain tab overlaps the strip by 1px, which would cut this line and let the strip scroll */
+  padding: var(--gc-space-3) var(--gc-space-2);
+  border-bottom: 3px solid var(--gc-border-strong);
+  color: var(--gc-text);
+  font-size: var(--gc-font-size-base);
+  line-height: var(--gc-line-height-tight);
+  text-align: left;
+}
+
+/* The chevron sits in the gap, outside the button it points to. */
+.gc-tabs--steps > .gc-tab + .gc-tab::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: calc(var(--gc-space-6) / -2);
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  border: solid var(--gc-text-muted);
+  border-width: 2px 2px 0 0;
+  transform: translate(-75%, -50%) rotate(45deg);
+  pointer-events: none;
+}
+
+/* The number of a step. */
+.gc-tab__num {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid var(--gc-border-control);
+  border-radius: 50%;
+  background: var(--gc-surface-sunken);
+  color: var(--gc-text);
+  font-size: var(--gc-font-size-sm);
+  font-weight: var(--gc-font-weight-bold);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.gc-tab__label {
+  min-width: 0;
+}
+
+.gc-tabs--steps > .gc-tab:hover:not(:disabled) {
+  background: var(--gc-surface-hover);
+  border-bottom-color: var(--gc-text-muted);
+  color: var(--gc-text-strong);
+}
+
+.gc-tabs--steps > .gc-tab[aria-selected="true"],
+.gc-tabs--steps > .gc-tab[aria-selected="true"]:hover:not(:disabled) {
+  border-bottom-color: var(--gc-accent);
+  color: var(--gc-text-strong);
+}
+
+.gc-tab[aria-selected="true"] > .gc-tab__num {
+  border-color: var(--gc-accent);
+  color: var(--gc-accent);
+}
+
+/* The strip scrolls sideways when it must, which would clip a ring drawn outside the step. */
+.gc-tabs--steps > .gc-tab:focus-visible {
+  outline-offset: calc(var(--gc-focus-ring-width) * -1);
+}
+
+/* Forced colours paint every line and number alike, so the selected step takes the system's own selection colours. */
+@media (forced-colors: active) {
+  .gc-tabs--steps > .gc-tab[aria-selected="true"],
+  .gc-tabs--steps > .gc-tab[aria-selected="true"]:hover:not(:disabled) {
+    border-bottom-color: Highlight;
+  }
+
+  .gc-tab[aria-selected="true"] > .gc-tab__num {
+    forced-color-adjust: none;
+    background: Highlight;
+    border-color: Highlight;
+    color: HighlightText;
+  }
 }
 
 .gc-subtabs {
@@ -678,6 +1016,25 @@
 .gc-dot--running {
   --_c: var(--gc-success);
   animation: gc-pulse calc(var(--gc-duration-spin) * 2) var(--gc-ease-in-out) infinite;
+}
+
+/*
+ * Project identity: which project, never how it is doing. Always beside the project's name.
+ * Put data-gc-project="0" to "7" on the dot or on anything around it (a pill, a row, a card).
+ * No glow, unlike the status dots.
+ */
+[data-gc-project="0"] { --_project: var(--gc-project-0); }
+[data-gc-project="1"] { --_project: var(--gc-project-1); }
+[data-gc-project="2"] { --_project: var(--gc-project-2); }
+[data-gc-project="3"] { --_project: var(--gc-project-3); }
+[data-gc-project="4"] { --_project: var(--gc-project-4); }
+[data-gc-project="5"] { --_project: var(--gc-project-5); }
+[data-gc-project="6"] { --_project: var(--gc-project-6); }
+[data-gc-project="7"] { --_project: var(--gc-project-7); }
+
+.gc-dot--project {
+  --_c: var(--_project, var(--gc-neutral));
+  box-shadow: 0 0 0 1.5px var(--gc-project-ring);
 }
 
 /* --------------------------------------------------- fields and controls */
@@ -1469,11 +1826,44 @@ dialog.gc-sheet:not([open]) {
   .gc-rail:not(.gc-rail--keep) .gc-rail__name,
   .gc-rail:not(.gc-rail--keep) .gc-rail__tag,
   .gc-rail:not(.gc-rail--keep) .gc-rail__label,
+  .gc-rail:not(.gc-rail--keep) .gc-star,
   .gc-rail:not(.gc-rail--keep) .gc-status-line__text {
     display: none;
   }
 
   .gc-tab .gc-kbd {
     display: none;
+  }
+}
+
+/* The view steps are wider than plain tabs, so their key hints go first. */
+@media (max-width: 1200px) {
+  .gc-tabs--steps .gc-kbd {
+    display: none;
+  }
+}
+
+/* Narrow: the view steps share the row equally and their labels wrap, so no word is cut. */
+@media (max-width: 760px) {
+  .gc-tabs--steps {
+    padding: 0 var(--gc-space-1);
+  }
+
+  .gc-tabs--steps > .gc-tab {
+    flex: 1 1 0;
+    min-width: min-content;
+    gap: var(--gc-space-1-5);
+    padding: var(--gc-space-2) var(--gc-space-1);
+    font-size: var(--gc-font-size-sm);
+    white-space: normal;
+  }
+}
+
+/* Phone width: the number goes above the label, which then has the step's full width. */
+@media (max-width: 560px) {
+  .gc-tabs--steps > .gc-tab {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--gc-space-1);
   }
 }
