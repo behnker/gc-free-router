@@ -23,8 +23,9 @@ function isSafeHost(host) {
   const name = String(host || "").toLowerCase().replace(/:\d+$/, "");
   if (name === "localhost") return true;
   if (net.isIPv4(name)) return name !== "0.0.0.0";
-  if (!name.startsWith("[") || !name.endsWith("]") || !net.isIPv6(name.slice(1, -1))) return false;
-  return name !== "[::]" && !name.startsWith("[::ffff:");
+  if (!name.startsWith("[") || !name.endsWith("]") || !net.isIPv6(name.slice(1, -1)) || !URL.canParse(`http://${name}`)) return false;
+  const short = new URL(`http://${name}`).hostname; // "[0:0:0:0:0:ffff:7f00:1]" is "[::ffff:7f00:1]" too
+  return short !== "[::]" && !short.startsWith("[::ffff:");
 }
 
 function isOwnPageOrProgram(req) {

@@ -13,6 +13,7 @@
 // - docs.z.ai/guides/overview/pricing: the tool web_search costs $0.01 per use.
 // - openrouter.ai/docs/guides/features/plugins: the account can switch a plugin on for every request; a request
 //   switches it off with { id, enabled: false }, unless "Prevent overrides" is on in the account (gfr-mel).
+// - openrouter.ai/openapi.json, ChatRequest: the keys of a message and of the objects in the other fields (gfr-s1q).
 import { PolicyError } from "./catalog.mjs";
 
 const COMMON_FIELDS = [
@@ -48,21 +49,10 @@ const WRAPPERS = ["extra_body", "extraBody", "provider_options", "providerOption
 
 // Kilo's gateway passes requests on to OpenRouter.
 const PARSES_FILES = new Set(["openrouter", "kilo"]);
-// The kinds of message parts that hold no file, with the keys that each may have besides `type` and `cache_control`.
-const PLAIN_PARTS = {
-  text: ["text"],
-  image_url: ["image_url"],
-  input_audio: ["input_audio"],
-  video_url: ["video_url"],
-  refusal: ["refusal"],
-  thinking: ["thinking", "signature"],
-  reasoning: ["reasoning", "text", "summary", "content", "signature", "encrypted_content", "id", "format"],
-};
-// The same for the object inside a part.
-const PART_VALUES = { image_url: ["url", "detail"], input_audio: ["data", "format"], video_url: ["url"] };
 const IS_A_FILE = {
   image_url: /^\s*data:(?!image\/)|\.pdf(?:[?#]|\s*$)/i,
   video_url: /^\s*data:(?!video\/)|\.pdf(?:[?#]|\s*$)/i,
+  input_audio: /^\s*(?:data:(?!audio\/)|JVBERi0)/i, // JVBERi0: how every PDF starts in base64
 };
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -119,8 +109,9 @@ const partsOf = (message) => (Array.isArray(message.content) ? message.content :
 
 function isFilePart(part) {
   if (!Object.hasOwn(PLAIN_PARTS, String(part.type))) return true;
-  const url = part[part.type]?.url ?? part[part.type];
-  return typeof url === "string" && Boolean(IS_A_FILE[part.type]?.test(url));
+  const value = part[part.type];
+  const data = isObject(value) ? value.url ?? value.data : value;
+  return typeof data === "string" && Boolean(IS_A_FILE[part.type]?.test(data));
 }
 
 // The first place in the messages where this provider may find a file and read it with a charged service, or null.
@@ -147,33 +138,99 @@ export const costlyPartError = ({ field, malformed }, providerName) =>
       : `is a file, and ${providerName} may charge for reading it`
   );
 
-// The messages with only the known keys in each part, so that no file travels beside a text or an image.
-// Call costlyPart() first. note() gets the place of every key that was left out.
-function tidyMessages(messages, note) {
-  const keep = (value, keys, path) => {
-    for (const key of Object.keys(value)) if (!keys.includes(key)) note(`${path}.${show(key)}`);
-    return pick(value, keys);
-  };
-  const tidyPart = (part, path) => {
-    if (!isObject(part)) return part;
-    const kept = keep(part, ["type", "cache_control", ...PLAIN_PARTS[part.type]], path);
-    const inner = PART_VALUES[part.type];
-    if (inner && isObject(kept[part.type])) kept[part.type] = keep(kept[part.type], inner, `${path}.${part.type}`);
-    return kept;
-  };
-  return messages.map((message, i) => {
-    if (!Object.hasOwn(message, "content")) return message;
-    const parts = partsOf(message).map((part, j) => tidyPart(part, `messages[${i}].content[${j}]`));
-    return { ...message, content: Array.isArray(message.content) ? parts : parts[0] };
-  });
+// ---- What the providers that parse files get: known keys only, with values that hold no file (gfr-s1q) ----
+//
+// A shape is a function (value, path, note) that returns the part of the value that may go on, or undefined.
+
+// note() gets the place of everything that was left out, unless it was empty: clients send `audio: null` back.
+function tidy(value, shape, path, note) {
+  const kept = shape(value, path, note);
+  if (kept === undefined && value !== null && !(typeof value === "object" && Object.keys(value).length === 0)) note(path);
+  return kept;
 }
+const plain = (v) => (v === null || typeof v !== "object" ? v : undefined);
+const anything = (v) => v; // a JSON Schema, whose keys the client makes up
+const noFile = (type) => (v) => (typeof v === "string" && !IS_A_FILE[type].test(v) ? v : undefined);
+const listOf = (shape) => (v, path, note) =>
+  Array.isArray(v) ? v.map((x, i) => tidy(x, shape, `${path}[${i}]`, note)).filter((x) => x !== undefined) : undefined;
+const objectWith = (shapeOf) => (v, path, note) => {
+  if (!isObject(v)) return undefined;
+  const entries = Object.entries(v).map(([key, x]) => [key, tidy(x, shapeOf(key), `${path}.${show(key)}`, note)]);
+  return Object.fromEntries(entries.filter(([, x]) => x !== undefined));
+};
+const object = (shapes) => objectWith((key) => (Object.hasOwn(shapes, key) ? shapes[key] : () => undefined));
+const oneOf = (...shapes) => (v, path, note) => {
+  for (const shape of shapes) {
+    const kept = shape(v, path, note);
+    if (kept !== undefined) return kept;
+  }
+  return undefined;
+};
+const texts = (...keys) => object(Object.fromEntries(keys.map((key) => [key, plain])));
+const values = objectWith(() => plain);
+const valueOrList = oneOf(plain, listOf(plain));
+
+const REASONING_TEXTS = oneOf(plain, listOf(texts("type", "text")));
+// The kinds of message parts that hold no file, with the keys that each may have besides `type` and `cache_control`.
+const PLAIN_PARTS = {
+  text: { text: plain },
+  image_url: { image_url: oneOf(plain, object({ url: noFile("image_url"), detail: plain })) },
+  input_audio: { input_audio: oneOf(plain, object({ data: noFile("input_audio"), format: plain })) },
+  video_url: { video_url: oneOf(plain, object({ url: noFile("video_url") })) },
+  refusal: { refusal: plain },
+  thinking: { thinking: plain, signature: plain },
+  reasoning: {
+    reasoning: plain, text: plain, summary: REASONING_TEXTS, content: REASONING_TEXTS, signature: plain,
+    encrypted_content: plain, id: plain, format: plain,
+  },
+};
+// Call costlyPart() first: it refuses the kinds that are not in the list.
+const part = (v, path, note) =>
+  isObject(v) ? object({ type: plain, cache_control: texts("type", "ttl"), ...PLAIN_PARTS[v.type] })(v, path, note) : plain(v);
+
+const FUNCTION = object({ name: plain, description: plain, parameters: anything, strict: plain });
+const MESSAGE = object({
+  role: plain,
+  content: oneOf(plain, listOf(part), part),
+  name: plain,
+  tool_call_id: plain,
+  tool_calls: listOf(object({ id: plain, type: plain, index: plain, function: texts("name", "arguments") })),
+  function_call: texts("name", "arguments"),
+  refusal: plain,
+  model: plain, // which model wrote the message
+  reasoning: plain,
+  reasoning_content: plain,
+  reasoning_details: listOf(
+    texts("type", "id", "index", "format", "text", "summary", "data", "signature", "tool_call_id", "tool_name", "arguments", "result")
+  ),
+  configuration_update: object({ reasoning: texts("effort") }),
+  audio: object({ id: plain, data: noFile("input_audio"), expires_at: plain, transcript: plain }),
+  images: listOf(object({ type: plain, index: plain, image_url: object({ url: noFile("image_url") }) })),
+});
+// Every field that is not in this list may hold a value or a list of values.
+const FIELD_SHAPES = {
+  messages: listOf(MESSAGE),
+  tools: listOf(object({ type: plain, function: FUNCTION })),
+  tool_choice: (v, path, note) =>
+    typeof v === "string" ? v : isFunctionTool(v) ? object({ type: plain, function: texts("name") })(v, path, note) : undefined,
+  functions: listOf(FUNCTION),
+  function_call: oneOf(plain, texts("name")),
+  response_format: object({
+    type: plain, grammar: plain, json_schema: object({ name: plain, description: plain, strict: plain, schema: anything }),
+  }),
+  stream_options: texts("include_usage"),
+  reasoning: texts("effort", "enabled", "exclude", "max_tokens", "mode", "summary", "context"),
+  thinking: values,
+  chat_template_kwargs: values,
+  metadata: values,
+  logit_bias: values,
+};
 
 // OpenRouter runs a paid web search on every request, ':free' models included, when the account has its plugin on.
-// Every free call switches it off, together with the plugins that the client switches off itself (gfr-mel).
-function switchedOffPlugins(asked) {
-  const ids = (isSwitchedOff(asked) ? asked : []).map((plugin) => plugin.id).filter((id) => typeof id === "string");
-  return [...new Set(["web", ...ids])].map((id) => ({ id, enabled: false }));
-}
+// Every free call switches it off (gfr-mel). It is the only plugin in the request: what a client switches off itself
+// is not passed on, because not every plugin has a switch, and one without may run because it is named (gfr-s1q).
+const WEB_SWITCHED_OFF = { id: "web", enabled: false };
+const isOnlyWeb = (v) => isSwitchedOff(v) && v.every((plugin) => plugin.id === "web");
 
 // Google reads this object as it is: { google: { thinking_config } }, in Python clients nested once more.
 // Its other keys (cached_content) belong to services with a price.
@@ -204,17 +261,20 @@ export function freeRequestFields(providerId, body) {
   const dropped = [];
   for (const [name, value] of Object.entries(body)) {
     if (name === "model" || value === undefined) continue;
-    if (name === "plugins" && providerId === "openrouter" && isSwitchedOff(value)) continue; // added below
-    if (name === "messages" && PARSES_FILES.has(providerId) && Array.isArray(value)) {
-      fields.messages = tidyMessages(value, (path) => dropped.push(path));
+    if (name === "plugins" && providerId === "openrouter" && isOnlyWeb(value)) continue; // added below
+    const rule = Object.hasOwn(rules, name) ? rules[name] : undefined;
+    if (rule === true && PARSES_FILES.has(providerId)) {
+      const tidied = tidy(value, Object.hasOwn(FIELD_SHAPES, name) ? FIELD_SHAPES[name] : valueOrList, name, (path) => dropped.push(path));
+      if (tidied !== undefined) fields[name] = tidied;
       continue;
     }
-    const kept = Object.hasOwn(rules, name) ? passedValue(name, value, rules[name]) : undefined;
+    let kept = rule ? passedValue(name, value, rule) : undefined;
+    if (kept !== undefined && PARSES_FILES.has(providerId)) kept = values(kept, name, () => {});
     if (kept !== undefined) fields[name] = kept;
     if (kept === undefined || (isObject(value) && isObject(kept) && Object.keys(kept).length < Object.keys(value).length)) {
       dropped.push(show(name));
     }
   }
-  if (providerId === "openrouter") fields.plugins = switchedOffPlugins(body.plugins);
+  if (providerId === "openrouter") fields.plugins = [{ ...WEB_SWITCHED_OFF }];
   return { fields, dropped };
 }

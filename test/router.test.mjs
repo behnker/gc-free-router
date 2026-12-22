@@ -5236,12 +5236,15 @@ test("124. N4: a limit that ends by itself is no paid plan, and the model is ask
     ["Please upgrade to a paid plan or retry after 1d2h", "quota"],
     ["More requires a paid plan. Retry-After: 60", "quota"],
     ["More requires a paid plan. retry_after=60", "quota"],
+    ["Please upgrade to a paid plan or retry in 1h30", "quota"],
+    ["Please upgrade to a paid plan or retry after 1d2h30.", "quota"],
     ["This model requires no paid plan; permission denied for this key", "permission"],
     ["This model does not require a paid plan, permission denied", "permission"],
     ["No paid plan needed, permission denied", "permission"],
     // Still a paid plan.
     ["This model requires a paid plan", "paid-plan-required"],
     ["This model requires a paid plan. Try again after upgrading", "paid-plan-required"],
+    ["This model requires a paid plan, as announced in 4k2 and after 3 d30", "paid-plan-required"],
     ["Please upgrade your plan to use it", "paid-plan-required"],
     // "Try again", "retry" and "today" alone do not say that it ends by itself.
     ["Requires a paid plan. Please upgrade and try again", "paid-plan-required"],
@@ -6356,9 +6359,19 @@ test("154. C1: every free call to OpenRouter switches the web plugin off; no oth
   const ring = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: (_p, _m, body) => void seen.push(["ring", body]) });
   assert.equal((await askRaw(ring, "gc-free-coding")).status, 200);
   assert.deepEqual(seen.at(-1)[1].plugins, WEB_OFF);
-  const mine = await askRaw(rig, OR_FREE, { plugins: [{ id: "response-healing", enabled: false, x: 1 }, { id: "web", enabled: false }] });
-  assert.deepEqual(seen.at(-1)[1].plugins, [...WEB_OFF, { id: "response-healing", enabled: false }]);
-  assert.equal(mine.headers.get("x-gc-dropped-fields"), null);
+  // Any other plugin that the client switches off is not passed on: 'web-fetch' has no switch and costs money (gfr-s1q).
+  for (const [plugins, dropped] of [
+    [[{ id: "web", enabled: false }], null],
+    [[], null],
+    [[{ id: "web-fetch", enabled: false }], "plugins"],
+    [[{ id: "response-healing", enabled: false, x: 1 }, { id: "web", enabled: false, max_results: 9 }], "plugins"],
+    [[{ enabled: false }], "plugins"],
+  ]) {
+    const mine = await askRaw(rig, OR_FREE, { plugins });
+    assert.equal(mine.status, 200, mine.text);
+    assert.deepEqual(seen.at(-1)[1].plugins, WEB_OFF);
+    assert.equal(mine.headers.get("x-gc-dropped-fields"), dropped, JSON.stringify(plugins));
+  }
   // What a paid call says about plugins is the client's business.
   await askRaw(rig, "openrouter/openai/gpt-4.1-mini");
   assert.equal(seen.at(-1)[1].plugins, undefined);
@@ -6586,7 +6599,7 @@ test("161. D6: OpenRouter and Kilo get no message in a form that could hide a fi
     assert.deepEqual(seen.messages[1].content, [...good, "plain"]);
     assert.ok(!JSON.stringify(seen).includes("file_data"));
     assert.equal(seen.messages[2].tool_calls.length, 1);
-    assert.equal(r.headers.get("x-gc-dropped-fields"), "messages[1].content[0].file, messages[1].content[1].file, messages[1].content[1].image_url.file");
+    assert.equal(r.headers.get("x-gc-dropped-fields"), "messages[1].content[0].file, messages[1].content[1].image_url.file, messages[1].content[1].file");
     rig.hits.length = 0;
   }
 });
@@ -6635,6 +6648,144 @@ test("164. The status command says which model is stopped because of a cost, and
   const { out } = await runCommand(process.execPath, ["src/cli.mjs", "status"], { dir: path.dirname(rig.ledgerFile), port: rig.port });
   assert.match(out, /^OpenRouter.* COST STOP 1\/\d+ /m);
   assert.match(out, /^  stopped: z-ai\/glm-5\.3:free named a cost/m);
+});
+
+// ---- Small leftovers of the money rules (gfr-s1q) ----
+
+test("165. M2: OpenRouter and Kilo get only the known keys of a message and of nested fields, and no object in place of a text", async (t) => {
+  let seen = null;
+  const rig = await spreadRig(t, { keys: ["openrouter", "kilo", "groq"], ovh: false, behave: (_p, _m, body) => void (seen = body) });
+  const pdf = { filename: "a.pdf", file_data: "data:application/pdf;base64,JVBERi0xLjQ=" };
+  const png = "data:image/png;base64,AA==";
+  const fn = { name: "f", description: "d", parameters: { type: "object", properties: { file: { type: "string" } } }, strict: true };
+  const call = { id: "c", type: "function", index: 0, function: { name: "f", arguments: "{}" } };
+  const good = {
+    messages: [
+      { role: "system", content: "s", name: "n", configuration_update: { reasoning: { effort: "low" } } },
+      { role: "user", content: [{ type: "text", text: "t", cache_control: { type: "ephemeral", ttl: "1h" } }, { type: "image_url", image_url: png }, { type: "input_audio", input_audio: { data: "UklGRg==", format: "wav" } }] },
+      { role: "assistant", content: null, refusal: null, tool_calls: [call], images: [{ type: "image_url", index: 0, image_url: { url: png } }], audio: { id: "a" }, reasoning_details: [{ type: "reasoning.text", text: "r", signature: "s", format: "f", index: 0, id: null }] },
+      { role: "tool", tool_call_id: "c", content: [{ type: "text", text: "r" }] },
+      { role: "assistant", content: "", function_call: { name: "f", arguments: "{}" } },
+    ],
+    response_format: { type: "json_schema", json_schema: { name: "s", description: "d", strict: true, schema: { type: "object", properties: { file: { type: "object" } } } } },
+    reasoning: { effort: "high", exclude: true, enabled: true, summary: "auto" },
+    tools: [{ type: "function", function: fn }],
+    tool_choice: { type: "function", function: { name: "f" } },
+    functions: [{ ...fn }],
+    function_call: { name: "f" },
+    chat_template_kwargs: { enable_thinking: true },
+    thinking: { type: "enabled", budget_tokens: 100 },
+    metadata: { trace: "x" },
+    logit_bias: { 5: 1 },
+    stop: ["a", "b"],
+  };
+  // Every place that may hold an object, with a file put beside what belongs there or in place of a text.
+  const places = [
+    ["messages[0].file", (b) => (b.messages[0].file = pdf)],
+    ["messages[0].name", (b) => (b.messages[0].name = pdf)],
+    ["messages[0].configuration_update.plugins", (b) => (b.messages[0].configuration_update.plugins = [{ id: "web" }])],
+    ["messages[1].attachments", (b) => (b.messages[1].attachments = [pdf])],
+    ["messages[1].content[0].text", (b) => (b.messages[1].content[0].text = pdf)],
+    ["messages[1].content[0].cache_control.file", (b) => (b.messages[1].content[0].cache_control.file = pdf)],
+    ["messages[1].content[0].cache_control.ttl", (b) => (b.messages[1].content[0].cache_control.ttl = pdf)],
+    ["messages[1].content[1].image_url.url", (b) => (b.messages[1].content[1].image_url = { url: pdf })],
+    ["messages[1].content[2].input_audio.data", (b) => (b.messages[1].content[2].input_audio.data = pdf)],
+    ["messages[2].annotations", (b) => (b.messages[2].annotations = [{ type: "file", file: pdf }])],
+    ["messages[2].tool_calls[0].function.file", (b) => (b.messages[2].tool_calls[0].function.file = pdf)],
+    ["messages[2].tool_calls[0].function.arguments", (b) => (b.messages[2].tool_calls[0].function.arguments = pdf)],
+    ["messages[2].images[0].image_url.url", (b) => (b.messages[2].images[0].image_url.url = pdf.file_data)],
+    ["messages[2].audio.data", (b) => (b.messages[2].audio.data = "JVBERi0xLjQ=")],
+    ["messages[2].reasoning_details[0].file", (b) => (b.messages[2].reasoning_details[0].file = pdf)],
+    ["messages[3].content[0].file", (b) => (b.messages[3].content[0].file = pdf)],
+    ["messages[4].function_call.file", (b) => (b.messages[4].function_call.file = pdf)],
+    ["response_format.file", (b) => (b.response_format.file = pdf)],
+    ["response_format.json_schema.file", (b) => (b.response_format.json_schema.file = pdf)],
+    ["stream_options.file", (b) => (b.stream_options = { file: pdf })],
+    ["reasoning.file", (b) => (b.reasoning.file = pdf)],
+    ["reasoning.effort", (b) => (b.reasoning.effort = pdf)],
+    ["tools[0].file", (b) => (b.tools[0].file = pdf)],
+    ["tools[0].function.file", (b) => (b.tools[0].function.file = pdf)],
+    ["tool_choice.file", (b) => (b.tool_choice.file = pdf)],
+    ["functions[0].file", (b) => (b.functions[0].file = pdf)],
+    ["function_call.file", (b) => (b.function_call.file = pdf)],
+    ["chat_template_kwargs.file", (b) => (b.chat_template_kwargs.file = pdf)],
+    ["thinking.file", (b) => (b.thinking.file = pdf)],
+    ["metadata.file", (b) => (b.metadata.file = pdf)],
+    ["stop[1]", (b) => (b.stop[1] = pdf)],
+    ["user", (b) => (b.user = pdf)],
+    ["provider", (b) => (b.provider = { zdr: pdf })],
+  ];
+  for (const model of [OR_FREE, "kilo/kilo/auto:free"]) {
+    const whole = await askRaw(rig, model, good);
+    assert.deepEqual([whole.status, whole.headers.get("x-gc-dropped-fields")], [200, null], whole.text);
+    const { model: _model, plugins: _plugins, ...sent } = seen;
+    assert.deepEqual(sent, good, `${model}: what belongs there arrives whole`);
+    for (const [place, put] of places) {
+      const body = structuredClone(good);
+      put(body);
+      const r = await askRaw(rig, model, body);
+      assert.deepEqual([r.status, r.headers.get("x-gc-dropped-fields")], [200, place], `${model} ${place}`);
+      const text = JSON.stringify(seen);
+      assert.ok(!/JVBERi0|a\.pdf|\{"id":"web"\}/.test(text), `${model} ${place}: ${text}`);
+    }
+    // What clients send back empty is left out without a word.
+    const empty = await askRaw(rig, model, { messages: [{ role: "assistant", content: "x", annotations: [], audio: null, parsed: null }] });
+    assert.equal(empty.headers.get("x-gc-dropped-fields"), null);
+    // A PDF that says it is a sound is a file.
+    for (const data of ["JVBERi0xLjQ=", "data:application/pdf;base64,AA=="]) {
+      const before = rig.hits.length;
+      const r = await askRaw(rig, model, { messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data, format: "wav" } }] }] });
+      assert.deepEqual([r.status, r.error.code, r.error.param, rig.hits.length], [400, "FIELD_CAN_COST_MONEY", "messages[0].content[0]", before]);
+    }
+  }
+  // The others read no files, so they get these fields as they are.
+  const own = structuredClone(good);
+  own.response_format.file = pdf;
+  await askRaw(rig, GROQ_FREE, own);
+  assert.deepEqual(seen.response_format, own.response_format);
+});
+
+test("166. M3: 5xx answers whose body never ends cost a ring request little time, and a cost in a normal one still counts", async (t) => {
+  let slow = 0;
+  const rig = await spreadRig(t, {
+    keys: RING_KEYS,
+    behave: () => {
+      slow += 1;
+      return { status: 502, raw: (res) => res.write('{"error":{"message":"no"') };
+    },
+  });
+  const startedMs = performance.now();
+  assert.equal((await askRaw(rig, "gc-free-coding")).status, 503);
+  const tookMs = performance.now() - startedMs;
+  // At 1.5 s each, up to 5 s together, this took more than 5 s.
+  assert.ok(slow >= 10, `${slow} answers`);
+  assert.ok(tookMs < 4000, `${Math.round(tookMs)} ms for ${slow} answers`);
+  // Also after that time is used up: a body that is there is read.
+  const usage = { prompt_tokens: 5, completion_tokens: 7, cost: 0.02 };
+  let n = 0;
+  const last = await spreadRig(t, {
+    keys: RING_KEYS,
+    behave: () => {
+      n += 1;
+      return n < 8 ? { status: 502, raw: (res) => res.write("{") } : { status: 502, text: JSON.stringify({ error: { message: "no", usage } }) };
+    },
+  });
+  const r = await askRaw(last, "gc-free-coding");
+  assert.ok(n >= 10, `${n} answers`);
+  assert.ok(last.ledger.listUnexpectedCharges().length >= 1, "a cost after seven hanging answers");
+  assert.equal(r.headers.get("x-gc-cost-usd"), last.ledger.state.paidCostUsdToday.toFixed(6));
+});
+
+test("167. M4: the 403 of a model that is stopped by its own error answer names the cost of that answer", async (t) => {
+  const usage = { prompt_tokens: 5, completion_tokens: 7, cost: 0.02 };
+  for (const status of [402, 429, 500, 503]) {
+    const rig = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: () => ({ status, text: JSON.stringify({ error: { message: "no", usage } }) }) });
+    for (const cost of ["0.020000", "0.000000"]) { // the second one asks nobody, so it costs nothing
+      const r = await askRaw(rig, OR_FREE);
+      assert.deepEqual([r.status, r.error.code, r.headers.get("x-gc-cost-usd")], [403, "FREE_MODEL_CHARGED_MONEY", cost], `HTTP ${status}`);
+    }
+    assert.equal(rig.ledger.state.paidCostUsdToday, 0.02, "booked once");
+  }
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {

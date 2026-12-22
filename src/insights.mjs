@@ -296,10 +296,25 @@ export function summarizeWindow(records, { id, label, sinceMs, coverage, provide
       .sort((a, b) => b.requests - a.requests),
     roles,
     skips: groupSkips(inWindow),
+    leftOut: leftOutFields(inWindow),
     latest: inWindow.slice(-12).reverse().map(requestRow),
     unanswered: unanswered.slice(-50).reverse().map(requestRow),
     unansweredTotal: unanswered.length,
   };
+}
+
+// Which fields of the requests a provider did not get, and in how many requests each; most often first.
+function leftOutFields(records) {
+  const counts = new Map();
+  let requests = 0;
+  for (const r of records) {
+    if (!Array.isArray(r.droppedFields) || r.droppedFields.length === 0) continue;
+    requests += 1;
+    // The same key in every message of a long conversation is one field: messages[3].x and messages[5].x.
+    for (const name of new Set(r.droppedFields.map((f) => String(f).replace(/\[\d+\]/g, "[]")))) counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const fields = [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return { requests, total: fields.length, fields: fields.slice(0, 5) };
 }
 
 function requestRow(r) {
