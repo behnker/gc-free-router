@@ -488,7 +488,8 @@ export function createRouterServer(options = {}) {
         }
         const cleared = ledger.clearRefusals(target);
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, cleared }, null, 2));
+        const stillStopped = ledger.listUnexpectedCharges().map((c) => c.compositeId);
+        res.end(JSON.stringify({ ok: true, cleared, stillStopped }, null, 2));
         return;
       }
 
@@ -694,6 +695,7 @@ export function createRouterServer(options = {}) {
               message: err.message,
               type: "policy_violation",
               code: err.code,
+              ...(err.field ? { param: err.field } : {}),
             },
           })
         );

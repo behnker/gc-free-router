@@ -736,7 +736,9 @@ export function addableModelId(providerId, modelId) {
   if (!id || findBilledModel(providerId, id)) return null;
   const freeOnly = FREE_ONLY_MODELS[providerId];
   if (!freeOnly) return id;
-  if (freeOnly.endings?.some((end) => id.endsWith(end) && id.length > end.length)) return id;
+  // One suffix only: 'x:online:free' could switch on a web search, which is charged.
+  const oneSuffix = id.indexOf(":") === id.lastIndexOf(":");
+  if (oneSuffix && freeOnly.endings?.some((end) => id.endsWith(end) && id.length > end.length)) return id;
   return freeOnly.ids?.find((free) => bareModelId(free) === bareModelId(id)) || null;
 }
 

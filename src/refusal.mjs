@@ -385,6 +385,24 @@ export function saysOutOfService(status, bodyText, requestText = "") {
   return /^Function id '[^']{0,200}': DEGRADED function\b/.test(message) || !requestText.includes("DEGRADED");
 }
 
+// ---- A request that one model cannot take (HTTP 400, 413, 422) ----
+
+const TOO_LONG =
+  /\bcontext[ _](?:length|window|size)|\btoo many (?:\w+ )?tokens|\b(?:prompt|input|request|messages?|payload)\b[^.]{0,20}\btoo (?:long|large)|reduce the length|\bmax\w*[ _]tokens\b/i;
+const NOT_SUPPORTED = /\b(?:not|n't|cannot|only) (?:\w+ )?(?:support|accept)|\bunsupported\b/i;
+const A_FEATURE =
+  /\b(?:images?|image_url|vision|audio|video|files?|multi-?modal|modalit\w+|tools?|tool_\w+|functions?|function.call\w*|reasoning\w*|thinking|json\w*|response_format|structured|system)\b/i;
+
+// True when the complaint is about what this model can do, so that another model may well take the same request.
+// hasMedia: the request holds more than text.
+export function saysModelLimit(status, bodyText, hasMedia = false) {
+  if (status === 413) return true;
+  const { message } = extractProviderError(bodyText, status);
+  const text = message.slice(0, MAX_TEXT_CHARS);
+  if (TOO_LONG.test(text) || (NOT_SUPPORTED.test(text) && A_FEATURE.test(text))) return true;
+  return hasMedia && /\bmust be a string\b|\bcontent\b/i.test(text);
+}
+
 // ---- What the refusal means ----
 
 // A limit that ends by itself. "Try again after upgrading" does not.
