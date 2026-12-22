@@ -374,6 +374,17 @@ export function extractProviderError(bodyText, httpStatus, complete = true) {
   };
 }
 
+// ---- A model out of service (HTTP 400) ----
+
+// NVIDIA answers HTTP 400 "Function id '...': DEGRADED function cannot be invoked" to every request for a model
+// it has taken out of service for now. In any other wording the word counts only when the request does not hold
+// it: a provider may quote the request in its complaint.
+export function saysOutOfService(status, bodyText, requestText = "") {
+  if (status !== 400 || !/\bDEGRADED\b/.test(bodyText)) return false;
+  const { message } = extractProviderError(bodyText, status);
+  return /^Function id '[^']{0,200}': DEGRADED function\b/.test(message) || !requestText.includes("DEGRADED");
+}
+
 // ---- What the refusal means ----
 
 // A limit that ends by itself. "Try again after upgrading" does not.

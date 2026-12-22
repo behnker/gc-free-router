@@ -116,6 +116,10 @@ export function parseRetryAfterSeconds(headers, fallbackSeconds = 60, nowMs = Da
   return fallbackSeconds;
 }
 
+// A model that its provider has taken out of service for now (see saysOutOfService in refusal.mjs).
+export const OUT_OF_SERVICE_REASON = "http-400-out-of-service";
+export const OUT_OF_SERVICE_COOLDOWN_SEC = 10 * 60;
+
 export class QuotaLedger {
   constructor(ledgerFilePath = DEFAULT_LEDGER_FILE) {
     this.ledgerFilePath = ledgerFilePath;
@@ -289,6 +293,13 @@ export class QuotaLedger {
       pState.lastCooldownReason = reason;
     }
     this.save();
+  }
+
+  // Until when a model that its provider took out of service is left alone; 0 when it may be tried.
+  getOutOfServiceUntilMs(providerId, modelId, nowMs = Date.now()) {
+    this.ensureCurrentUtcDay(nowMs);
+    const entry = this.state.modelCooldowns[`${providerId}/${modelId}`];
+    return entry && entry.reason === OUT_OF_SERVICE_REASON && entry.untilMs > nowMs ? entry.untilMs : 0;
   }
 
   // Keeps the reason a provider gave for refusing this model (see describeRefusal in refusal.mjs).

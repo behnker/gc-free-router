@@ -5003,6 +5003,115 @@ test("98. add-key ovhcloud explains why and saves nothing", async (t) => {
   assert.match(help, /ovhcloud .*free only without a key and bills requests made with one/);
 });
 
+// ---- A model out of service: NVIDIA's "DEGRADED" (gfr-jn2) ----
+
+const ULTRA = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+const ULTRA_ID = ULTRA.slice("nvidia/".length);
+const DEGRADED_BODY = `{"title":"Bad Request","detail":"Function id '...': DEGRADED function cannot be invoked"}`; // as seen on 2026-12-19
+const degradedUltra = (_provider, model) => (model === ULTRA_ID ? { status: 400, text: DEGRADED_BODY } : {});
+
+test("131. A model asked for by name that is DEGRADED gives 503 with the reason, and is left alone for 10 minutes", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: degradedUltra });
+  for (const opts of [{}, { stream: true }, { headers: { "x-gc-tolerance": "critical" } }]) {
+    const r = await rig.ask(ULTRA, opts);
+    assert.deepEqual([r.status, r.error.code, r.error.type], [503, "MODEL_OUT_OF_SERVICE", "model_out_of_service"]);
+    assert.ok(r.error.message.includes(ULTRA), r.error.message);
+    assert.match(r.error.message, /out of service.*DEGRADED.*not at fault.*again in (?:10m|9m \d+s)/);
+    assert.equal(rig.audit().at(-1).errorCode, "MODEL_OUT_OF_SERVICE");
+  }
+  assert.deepEqual(rig.hits, [ULTRA], "asked once; the other two requests did not reach NVIDIA");
+  const rest = rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID);
+  assert.ok(rest > 590 && rest <= 600, `rests ${rest} s`);
+  assert.equal(rig.ledger.getRefusal("nvidia", ULTRA_ID), null);
+
+  // After the rest it is asked again, and answers when NVIDIA has brought it back.
+  rig.ledger.state.modelCooldowns[ULTRA].untilMs = Date.now() - 1;
+  assert.equal(rig.ledger.getOutOfServiceUntilMs("nvidia", ULTRA_ID), 0);
+  rig.behave = () => ({});
+  assert.equal((await rig.ask(ULTRA)).status, 200);
+
+  // The reason goes with the rest: another failure of the same model is no "out of service".
+  rig.behave = () => ({ status: 500 });
+  assert.equal((await rig.ask(ULTRA)).error.code, "FREE_POOL_EXHAUSTED");
+});
+
+test("132. A ring goes on to the next model when one is DEGRADED, and does not ask that one again for 10 minutes", async (t) => {
+  for (const env of [{}, { GC_ROUTER_SPREAD: "0" }]) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, env, behave: (_p, model) => (model === ULTRA_ID ? { status: 400, text: DEGRADED_BODY } : { status: 500 }) });
+    const first = await rig.ask("gc-free-coding", { tokens: env.GC_ROUTER_SPREAD ? 5 : 300_000 }); // also above every context limit
+    assert.ok(first.error.failoverTrail.includes(`${ULTRA}:http-400-out-of-service`), first.error.failoverTrail.join());
+    assert.equal(first.error.code, "FREE_POOL_EXHAUSTED", "a ring is not one model");
+    const rest = rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID);
+    assert.ok(rest > 590 && rest <= 600, `rests ${rest} s`);
+
+    rig.behave = () => ({});
+    for (const [key, entry] of Object.entries(rig.ledger.state.modelCooldowns)) if (key !== ULTRA && key.startsWith("nvidia/")) entry.untilMs = 0;
+    rig.hits.length = 0;
+    for (let i = 0; i < 5; i += 1) assert.equal((await rig.ask("gc-free-coding", { agent: `a${i}` })).status, 200);
+    assert.ok(rig.hits.length === 5 && !rig.hits.includes(ULTRA), rig.hits.join());
+  }
+});
+
+test("133. Any other 400 is treated as before, also when it quotes a request that says DEGRADED", async (t) => {
+  const say = (content) => ({ body: { messages: [{ role: "user", content }] } });
+  const other = [
+    ['{"error":{"message":"max_tokens is too large"}}', "hello"],
+    ['{"error":{"message":"the service is degraded by long prompts"}}', "hello"],
+    [`{"error":{"message":"invalid message: 'Why is it DEGRADED?'"}}`, "Why is it DEGRADED?"],
+    [`{"error":{"message":"invalid message: ${DEGRADED_BODY.match(/Function[^"]*/)[0]}"}}`, DEGRADED_BODY],
+  ];
+  for (const [text, content] of other) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text }) });
+    const r = await rig.ask(ULTRA, say(content));
+    assert.deepEqual([r.status, r.error], [400, JSON.parse(text).error]);
+    assert.equal(rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID), 0);
+    const ring = await rig.ask("gc-free-coding", say(content));
+    assert.ok(ring.error.failoverTrail.includes(`${ULTRA}:http-400-compat-failover`), ring.error.failoverTrail.join());
+    assert.ok(rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID) <= 45);
+  }
+  // NVIDIA's own sentence counts whatever the request says; its word in another sentence counts when it is NVIDIA's.
+  for (const [text, content] of [[DEGRADED_BODY, DEGRADED_BODY], ['{"detail":"The function is in state DEGRADED"}', "hello"]]) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text }) });
+    assert.equal((await rig.ask(ULTRA, say(content))).error.code, "MODEL_OUT_OF_SERVICE");
+  }
+});
+
+test("134. /v1/status and the dashboard show which model is out of service, until it is asked again", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: degradedUltra });
+  await rig.ask(ULTRA);
+  const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
+  const nvidia = status.providers.find((p) => p.id === "nvidia");
+  assert.deepEqual(nvidia.models.filter((m) => m.outOfServiceUntilMs !== null).map((m) => m.compositeId), [ULTRA]);
+  const { outOfServiceUntilMs } = nvidia.models.find((m) => m.compositeId === ULTRA);
+  assert.ok(Math.abs(outOfServiceUntilMs - Date.now() - 600_000) < 10_000);
+
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const [countdown] = html.match(/function fmtCountdownMs\([\s\S]*?\n    }\n/);
+  const [render] = html.match(/function renderOutOfService\([\s\S]*?\n    }\n/);
+  const show = new Function("p", "nowMs", "esc", `${countdown} ${render} return renderOutOfService(p, nowMs);`);
+  assert.equal(html.split("+ renderOutOfService(p, nowMs) +").length, 2, "in the calm view");
+  assert.equal(html.split("modelCell += renderOutOfService(p, nowMs);").length, 2, "in the operator view");
+  const shown = show(nvidia, outOfServiceUntilMs - 125_000, String);
+  assert.match(shown, /OUT OF SERVICE<\/span> <code>nvidia\/nemotron-3-ultra-550b-a55b<\/code>.*asked again in 2m 05s/);
+  assert.equal(shown.split("OUT OF SERVICE").length, 2, "one model, one line");
+  assert.equal(show(nvidia, outOfServiceUntilMs, String), "");
+  assert.equal(show({ ...nvidia, configured: false }, outOfServiceUntilMs - 125_000, String), "");
+});
+
+test("135. An empty ring and a refused critical request keep their own reason when a model is out of service", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text: DEGRADED_BODY }) });
+  const [first] = resolveCandidates("gc-free-dgk").candidates;
+  assert.equal(first.provider.id, "nvidia");
+  assert.equal((await rig.ask("gc-free-dgk")).error.code, "FREE_POOL_EXHAUSTED");
+  assert.ok(rig.ledger.getOutOfServiceUntilMs("nvidia", first.model.id) > 0);
+
+  const light = PROVIDERS.nvidia.models.find((m) => !inferCriticalEligibility(m.id, m.criticalEligible));
+  const byName = `nvidia/${light.id}`;
+  assert.equal((await rig.ask(byName)).error.code, "MODEL_OUT_OF_SERVICE");
+  assert.equal((await rig.ask(byName, { headers: { "x-gc-tolerance": "critical" } })).error.code, "CRITICAL_QUALITY_GATE_EXHAUSTED");
+});
+
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
   assert.deepEqual(outsideCalls, []);
   assert.deepEqual(liveRouterCalls(), []);
