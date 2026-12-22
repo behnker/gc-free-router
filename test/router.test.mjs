@@ -3117,6 +3117,7 @@ test("122. Cloudflare neuron rates are the published ones", () => {
     "@cf/meta/llama-3.1-8b-instruct-fast": [4119, 34868], // listed as llama-3.1-8b-instruct-fp8-fast
     "@cf/qwen/qwen2.5-coder-32b-instruct": [60000, 90909],
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast": [26668, 204805],
+    "@cf/openai/gpt-oss-120b": [31818, 68182],
   };
   const ours = PROVIDERS.cloudflare.models.map((m) => [m.id, [m.neuronsPer1kIn, m.neuronsPer1kOut].map((n) => Math.round(n * 1e6) / 1e3)]);
   assert.deepEqual(Object.fromEntries(ours), published);
@@ -3236,6 +3237,52 @@ test("125. A Cloudflare model without a known rate is counted at the highest pub
   const added = await runScript(process.execPath, ["src/cli.mjs", "add-model", "cloudflare", "@cf/openai/gpt-oss-20b"], env);
   assert.equal(added.code, 0, added.out);
   assert.match(added.out, /Neuron rate not known: counted at the highest published rate \(127\.273 in \/ 606\.061 out/);
+});
+
+test("181. Cloudflare's gpt-oss-120b is used only by its exact id, and its neurons count towards the 9,500 stop", async (t) => {
+  const id = "@cf/openai/gpt-oss-120b";
+  const GPT_OSS = `cloudflare/${id}`;
+  const usage = { prompt_tokens: 20000, completion_tokens: 700 };
+  const cost = 684.0874; // 20 x 31.818 + 0.7 x 68.182
+  const events = ['data: {"choices":[{"delta":{"content":"tok"}}]}\n\n', `data: ${JSON.stringify({ choices: [], usage })}\n\n`, "data: [DONE]\n\n"];
+  const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ usage, events }) });
+  const used = () => rig.ledger.state.cloudflareNeuronsUsed;
+
+  const listed = (await (await fetch(`http://127.0.0.1:${rig.port}/v1/models`)).json()).data.find((m) => m.id === GPT_OSS);
+  assert.deepEqual([listed?.meta.rings, listed?.meta.costUsd, listed?.meta.contextWindow], [[], 0, 128000]);
+  assert.ok(!Object.values(RING_PRIORITIES).flat().some(([, m]) => m === id), "in no ring");
+
+  // Only the exact id.
+  for (const name of [id, "cloudflare/openai/gpt-oss-120b", "cloudflare/gpt-oss-120b", `${GPT_OSS}-fast`]) {
+    const r = await rig.ask(name);
+    assert.deepEqual([r.status, r.error.code], [403, "PAID_MODEL_BLOCKED"], name);
+  }
+  assert.deepEqual(rig.hits, []);
+
+  for (const stream of [false, true]) {
+    const ask = () => rig.ask(GPT_OSS, { tokens: 20000, stream });
+    rig.hits.length = 0;
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    const first = await ask();
+    assert.deepEqual([first.status, first.served, rig.hits], [200, GPT_OSS, [GPT_OSS]], `stream ${stream}`);
+    assert.equal(used(), cost, `stream ${stream}`);
+    assert.equal(rig.audit().at(-1).neuronsDelta, cost, `stream ${stream}`);
+
+    // One more request would pass the stop: it is refused and not sent.
+    rig.ledger.state.cloudflareNeuronsUsed = 8900;
+    const last = await ask();
+    assert.equal(last.status, 503, `stream ${stream}`);
+    assert.match(last.error.failoverTrail.join(), /gpt-oss-120b:skipped\(neuron-watermark-8900\/9500\)/);
+    assert.deepEqual([rig.hits.length, used()], [1, 8900], `stream ${stream}`);
+    assert.equal(rig.ledger.reservedNeurons, 0);
+  }
+
+  // Not measured on Cloudflare: no scores, so it is never put before a model that was measured.
+  assert.equal(FREE_MODEL_SCORES[GPT_OSS], null);
+  for (const tolerance of ["lenient", "moderate", "strict", "critical"]) {
+    const { rankings, recommendedChoice } = recommendModels({ role: "polecat", tolerance });
+    assert.ok(![recommendedChoice, ...rankings.freeTop5].some((c) => c.id === GPT_OSS), tolerance);
+  }
 });
 
 test("126. A model with a price is skipped by every free ring and refused by name, even when it is in both lists", async (t) => {

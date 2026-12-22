@@ -308,6 +308,7 @@ export const FREE_MODEL_SCORES = {
     longContext: 68,
     speed: 86,
   },
+  "cloudflare/@cf/openai/gpt-oss-120b": null, // the scores of Groq's copy were measured on Groq (gfr-7zq)
   "zai/glm-4.7-flash": {
     architecture: 77,
     coding: 82,
