@@ -34,6 +34,9 @@ const tmp = (name) => {
   made.push(dir);
   return dir;
 };
+// a temporary folder of this file's own: other test files start Chrome at the same time,
+// and the tests here count the profile folders
+process.env.TMPDIR = tmp("all");
 after(() => {
   for (const dir of made) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 });
