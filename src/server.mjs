@@ -36,7 +36,7 @@ import { getModelGuidePayload } from "./model-guide.mjs";
 import { ModelScoreStore } from "./model-scores.mjs";
 import { DEFAULT_ROLE_CHOICES_FILE, RoleChoiceStore } from "./role-choices.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
-import { recommendModels } from "./recommender.mjs";
+import { parsePromptTokens, recommendModels } from "./recommender.mjs";
 import { isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 import {
@@ -305,6 +305,7 @@ export function createRouterServer(options = {}) {
             requireNoDataTraining: body.requireNoDataTraining,
             preferredSubscription: body.preferredSubscription,
             notes: body.notes,
+            preferences: body.preferences,
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
@@ -379,6 +380,7 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "GET" && pathname === "/v1/recommend") {
+        const promptTokens = parsePromptTokens(url.searchParams.get("promptTokens"));
         const accountsSnap = accountsCache
           ? await accountsCache.getSnapshot(env, false)
           : null;
@@ -395,6 +397,7 @@ export function createRouterServer(options = {}) {
           projectName: proj,
           projectPolicy: projPolicy,
           statusPayload: statusSnap,
+          promptTokens,
         });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(rec, null, 2));

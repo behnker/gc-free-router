@@ -1,5 +1,6 @@
 // src/recommender.mjs — Gas City Role & Task Suitability Scorer + Tolerance Classes + provider-forge Formula Metadata
-import { PAID_OPENROUTER_MODELS, PROVIDERS, inferCriticalEligibility } from "./catalog.mjs";
+import { PAID_OPENROUTER_MODELS, PROVIDERS, inferCriticalEligibility, promptLimit } from "./catalog.mjs";
+import { ruleAgainst, storedPreferences } from "./preferences.mjs";
 
 export const QUALITY_TOLERANCE_CLASSES = {
   critical: {
@@ -203,6 +204,34 @@ export const GC_ROLE_PROFILES = {
     },
   },
 };
+
+// How big a role's prompts usually are, in tokens. Builder: average of the requests of one large project (gfr-sp9).
+// Reviewer, watcher and deacon: medians of this router's log, read 2026-12-22. Mayor and dog were not in it: they get
+// the builder's and the deacon's.
+export const TYPICAL_PROMPT_TOKENS = {
+  mayor: 33000,
+  polecat: 33000,
+  refinery: 42000,
+  witness: 41000,
+  deacon: 17000,
+  dog: 17000,
+};
+// Room for the answer: the most the router counts on when it checks a request against a context limit.
+const ANSWER_TOKENS = 2048;
+
+// Whether a model takes a prompt of this size. Groq's limit counts the prompt only; a limit nobody recorded is no limit.
+export function takesPrompt(model, promptTokens) {
+  const limit = promptLimit(model);
+  return limit === null || promptTokens + (model.providerId === "groq" ? 0 : ANSWER_TOKENS) <= limit;
+}
+
+// The prompt size a caller states, or null when there is none. Throws when it is not a whole number above 0.
+export function parsePromptTokens(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = Number(raw);
+  if (Number.isSafeInteger(n) && n > 0) return n;
+  throw Object.assign(new Error("The prompt size must be a whole number of tokens above 0, such as 33000."), { statusCode: 400, code: "invalid_prompt_tokens" });
+}
 
 export const TASK_WEIGHT_OVERRIDES = {
   "deep-architecture": {
@@ -592,6 +621,7 @@ export function recommendModels({
   projectName = "",
   projectPolicy = null,
   statusPayload = null,
+  promptTokens = null,
 }) {
   const roleProfile =
     GC_ROLE_PROFILES[String(role).toLowerCase()] || GC_ROLE_PROFILES.polecat;
@@ -610,6 +640,14 @@ export function recommendModels({
     Boolean(projectPolicy?.requireNoDataTraining);
   const projectMode = projectPolicy?.mode || "optimum-mix";
   const effectiveProject = projectName || projectPolicy?.project || "";
+  const sizeNeeded = promptTokens || TYPICAL_PROMPT_TOKENS[roleProfile.id];
+  const prefs = storedPreferences(projectPolicy?.preferences);
+  const tooSmall = []; // models left out because they do not take a prompt of this size
+  const fits = (id, model) => {
+    if (takesPrompt(model, sizeNeeded)) return true;
+    tooSmall.push({ id, promptLimit: promptLimit(model) });
+    return false;
+  };
 
   const decorateCandidate = (cand) => {
     const formulaMetadata = buildFormulaMetadata(cand, {
@@ -646,6 +684,8 @@ export function recommendModels({
       if (enforceNoTrain && provider.trainsOnData) continue;
       if (!isModelEligibleForTolerance(m, effectiveTolerance)) continue;
       const compositeId = `${provider.id}/${m.id}`;
+      if (ruleAgainst(prefs, { provider, model: m })) continue;
+      if (!fits(compositeId, { ...m, providerId: provider.id })) continue;
       const scores = compositeId in FREE_MODEL_SCORES ? FREE_MODEL_SCORES[compositeId] : {
         architecture: 75,
         coding: 78,
@@ -687,6 +727,7 @@ export function recommendModels({
           tier: "free",
           tierClass: m.tierClass || "standard",
           criticalEligible: Boolean(m.criticalEligible),
+          promptLimit: promptLimit({ ...m, providerId: provider.id }),
           cityProvider: cityProv,
           trainsOnData: Boolean(provider.trainsOnData),
           trainsOnDataBadge: provider.trainsOnDataBadge,
@@ -754,9 +795,12 @@ export function recommendModels({
   // 3. Score Paid API models respecting tolerance
   const orConfigured = Boolean(statusPayload?.accounts?.openrouter?.configured);
   const paidCapEnabled = Boolean(statusPayload?.paidBudget?.enabled);
-  const paidApiCandidates = PAID_API_CANDIDATES.filter(
-    (c) => (!enforceNoTrain || !c.trainsOnData) && isModelEligibleForTolerance(c, effectiveTolerance)
-  )
+  const paidApiCandidates = PAID_API_CANDIDATES.filter((c) => {
+    if ((enforceNoTrain && c.trainsOnData) || !isModelEligibleForTolerance(c, effectiveTolerance)) return false;
+    const id = c.id.slice("openrouter/".length);
+    if (ruleAgainst(prefs, { provider: PROVIDERS.openrouter, model: { id, tierClass: c.tierClass } })) return false;
+    return fits(c.id, { ...PAID_OPENROUTER_MODELS.find((m) => m.id === id), providerId: "openrouter" });
+  })
     .map((c) =>
       decorateCandidate({
         ...c,
@@ -841,12 +885,22 @@ export function recommendModels({
     }
   }
 
-  const formulaMetadata = buildFormulaMetadata(recommendedChoice, {
+  const size = `about ${sizeNeeded.toLocaleString("en-US")} tokens`;
+  if (!recommendedChoice) {
+    rationale = `Nothing to recommend for ${roleProfile.id}: no model that this project may use is available and takes requests of ${size}.`;
+  } else {
+    // The subscriptions' limits are not recorded, so nothing is said about them.
+    rationale += ` Free and paid models were checked for requests of ${size}${promptTokens ? "" : `, usual for ${roleProfile.id}`}${
+      tooSmall.length > 0 ? `; ${tooSmall.length} model${tooSmall.length === 1 ? " is" : "s are"} too small for that and left out` : ""
+    }.`;
+  }
+
+  const formulaMetadata = recommendedChoice && buildFormulaMetadata(recommendedChoice, {
     role: roleProfile.id,
     project: effectiveProject,
     tolerance: effectiveTolerance,
   });
-  const beadStampCommand = buildBeadStampCommand(formulaMetadata);
+  const beadStampCommand = formulaMetadata && buildBeadStampCommand(formulaMetadata);
 
   return {
     role: roleProfile,
@@ -855,6 +909,9 @@ export function recommendModels({
     toleranceProfile,
     enforceNoDataTraining: enforceNoTrain,
     projectMode,
+    promptTokens: sizeNeeded,
+    promptTokensFrom: promptTokens ? "stated" : "typical-for-role",
+    tooSmall,
     recommendedChoice,
     rationale,
     formulaMetadata,

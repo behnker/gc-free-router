@@ -986,6 +986,15 @@ export function isInGeneralRing(providerId, modelId) {
   return ["coding", "patrol"].some((ring) => RING_PRIORITIES[ring].some(([p, m]) => p === providerId && m === modelId));
 }
 
+// Groq's free plan allows 12,000 tokens a minute per model, so the router sends it no prompt above this size.
+export const GROQ_MAX_PROMPT_TOKENS = 11000;
+
+// Biggest request (tokens in) a provider's model takes from the router; null when it is not known.
+export function promptLimit({ providerId, contextWindow }) {
+  const context = Number(contextWindow) || null;
+  return providerId === "groq" ? Math.min(GROQ_MAX_PROMPT_TOKENS, context || Infinity) : context;
+}
+
 // The key to send to this provider, or "" for none. Every request to a provider takes its key from here,
 // so a provider that bills requests made with a key (keyUnusedNote) is always called without one.
 export function providerApiKey(provider, env) {

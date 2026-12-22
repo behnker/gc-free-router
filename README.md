@@ -81,6 +81,29 @@ gc freerouter claude-statusline install    # also: uninstall, status
 
 Pass a quality-loss tolerance class on any call via `x-gc-tolerance: critical|strict|moderate|lenient` or `Authorization: Bearer gcctx|project=<rig>|job=<bead>|tolerance=critical`. Every audited call and `/v1/recommend` verdict includes a plain-English `rationale` plus `provider-forge` `formulaMetadata` (`gc.run_target`, `gc.provider`, `gc.model`, `gc.tolerance`) and a ready-to-paste `gc bd update <bead-id> --set-metadata ...` command.
 
+### Model preferences: try first, never use, minimum level
+
+A project can say which models it wants. One command, or the Project policy tool on the More page:
+
+```bash
+gc freerouter project-policy set my-shop \
+  --prefer nvidia/nvidia/nemotron-3-ultra-550b-a55b,nvidia/moonshotai/kimi-k3.1-pro \
+  --avoid nvidia/thinkingmachines/inkling-2-mini \
+  --min-tier standard
+```
+
+- **Try first (`--prefer`):** in the order given. A model is passed over while it is out of allowance, resting after an error or too small for the request.
+- **Never use (`--avoid`)** and **minimum level (`--min-tier fast|standard|frontier`):** always kept, also for a model picked for a crew role and for one a request asks for by name.
+- **Otherwise the best other model** that these rules allow answers, spread as usual. With `--strict` the router stops with `503 PREFERRED_MODEL_UNAVAILABLE` instead.
+- **You see what happened:** the audit entry, the headers `x-gc-asked-for` and `x-gc-why`, and the Traffic page say for example "Asked for gpt-oss-120b, served by glm-5.3:free, because gpt-oss-120b was out of allowance."
+- **One request can differ** with the headers `x-gc-prefer`, `x-gc-avoid`, `x-gc-min-tier` and `x-gc-strict`. They can make Avoid and the minimum level stricter, never looser.
+
+Preferences never beat the privacy rule or the $0 rule: a private project cannot prefer a model that trains on data, and only a `paid-api-only` project can prefer a paid model. Without preferences the router chooses as before.
+
+`project-policy set` changes only the options you name. (Before, leaving out `--no-train` or `--mode` reset them; use `--allow-train` to turn no-train off.)
+
+`gc freerouter recommend` leaves out models that cannot take the request: the usual size for the role, or the one you give with `--prompt-tokens`.
+
 ### Audit counts over a time window
 
 `GET /v1/audit` counts the router's audited requests, filtered by `project`, `job`, `provider`, `model`, `tier`, `tolerance` and `trainsOnData`.

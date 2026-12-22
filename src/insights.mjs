@@ -2,7 +2,7 @@
 // Pure functions over real records: nothing here sends a request, and a number that is not recorded is null
 // ("not known"), never a guess.
 import fs from "node:fs";
-import { estimateCloudflareNeurons, isInGeneralRing, listAllAllowlistedModels } from "./catalog.mjs";
+import { estimateCloudflareNeurons, isInGeneralRing, listAllAllowlistedModels, promptLimit } from "./catalog.mjs";
 import { CREW, OTHER_SENDERS, crewRole, roleOfAgent } from "./crew.mjs";
 import { OUT_OF_SERVICE_REASON } from "./ledger.mjs";
 import { compareScores, jobScore } from "./model-scores.mjs";
@@ -19,8 +19,6 @@ export const WINDOWS = [
   { id: "24h", label: "Last 24 hours", ms: 24 * HOUR },
   { id: "7d", label: "Last 7 days", ms: 7 * 24 * HOUR },
 ];
-// The router sends no prompt above this size to Groq (see precheckCandidate in router.mjs).
-export const GROQ_MAX_PROMPT_TOKENS = 11000;
 
 // ---------------------------------------------------------------- skip reasons
 
@@ -37,6 +35,7 @@ export const SKIP_GROUPS = {
   "not-free": { label: "Not on the free plan", icon: "coin", why: "The provider wants a paid plan for this model." },
   charged: { label: "Stopped after an answer cost money", icon: "error", why: "The model is free, but an answer named a cost. It stays stopped until you clear it; Providers says how." },
   "file-cost": { label: "Reading the attached file may cost money", icon: "coin", why: "The provider may charge for reading a file, so a request with a file is not sent there." },
+  preference: { label: "Left out by model preferences", icon: "shield", why: "The project or the request says never to use this model, or none below a level." },
   other: { label: "Another reason", icon: "info", why: "A reason this page doesn't know yet." },
 };
 
@@ -83,6 +82,7 @@ export function classifyStep(reason) {
     if (why === "paid-plan-required") return { kind: "skipped", group: "not-free" };
     if (why === "charged-money") return { kind: "skipped", group: "charged" };
     if (why === "file-may-cost-money") return { kind: "skipped", group: "file-cost" };
+    if (/^preference-/.test(why)) return { kind: "skipped", group: "preference" };
     return { kind: "skipped", group: "other" };
   }
   if (/fallback-direct/.test(r)) return { kind: "note", group: "gateway" }; // same provider, asked directly next
@@ -328,6 +328,8 @@ function requestRow(r) {
     providerId: r.providerId || null,
     modelId: r.modelId || null,
     requestedModel: r.requestedModel || null,
+    // "Asked for X, served by Y, because ...", unless the model that was asked for answered.
+    preference: r.preference && r.preference.servedBy !== r.preference.askedFor ? r.preference.why : null,
     status: r.status || "unknown",
     waitMs: r.status === "ok" ? r.latencyMs : null,
     lastReason: r.status === "ok" || !(r.failoverTrail || []).length ? null : (SKIP_GROUPS[last.group] && last.kind === "skipped" ? SKIP_GROUPS[last.group].label : (TRIED_GROUPS[last.group] || {}).label) || null,
@@ -369,12 +371,6 @@ export function headroomOf(provider, { ledgerState = {}, cloudflare = {}, nowMs 
     resetsAtMs: known ? resetAt : null,
     asOf: known ? ledgerState.remainingRequestsAt || null : null,
   };
-}
-
-// Biggest request (tokens in) a provider's model takes from the router.
-export function promptLimit(model) {
-  const context = Number(model.contextWindow) || null;
-  return model.providerId === "groq" ? Math.min(GROQ_MAX_PROMPT_TOKENS, context || Infinity) : context;
 }
 
 // How many of a role's real requests would have fitted this model, and how many of those the quota left covers.
