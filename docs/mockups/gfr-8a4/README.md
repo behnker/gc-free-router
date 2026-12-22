@@ -1,7 +1,6 @@
 # gfr-8a4 Stage 1: Free Router cockpit mockups
 
 Static mockups of the slimmed-down cockpit for the operator to approve before anything is built.
-Nothing in `src/` or `public/` changed.
 
 - `index.html`: the page map (4 pages + More, what each answers, its main action, its data, which old tab it replaces).
 - `overview.html`, `traffic.html`, `models.html`, `providers.html`, `more.html`: the pages.
@@ -18,3 +17,11 @@ not recorded anywhere is shown as "not known".
 
 Placeholders for GCDS 1.2.0 (gds-qrt): `.fr-plate` stands in for `.gc-plate` and `.fr-character`
 for `.gc-character`. Deacon, Boot and Dogs use stand-in glyphs in a dashed ring.
+
+Corrected on 22 Dec 2026, after approval: the Cloudflare texts blamed the key. The key and the account are fine;
+the catalogue offers only models that cannot be used (gfr-0yl). The HTML is rebuilt; `screenshots/` still shows the old texts.
+
+## Stage 2: the built pages
+
+`stage-2/<page>-<width>.jpg` shows the real cockpit at the same five widths, on a copy of this machine's data from
+22 Dec 2026. The stand-ins for GCDS 1.2.0 are in `public/gcds-standins.css`, which also lists the steps of the swap.

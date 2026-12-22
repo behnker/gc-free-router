@@ -3585,11 +3585,11 @@ test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; statu
   assert.deepEqual([...new Set(ovh.seen.map((r) => r.auth))], [null]);
 
   // The page prints the note, and nothing when there is no key.
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const [, expr] = renderDashboardHtml().match(/\n\s*(\(p\.keyNote .*\)) \+\n/);
-  const note = new Function("p", "esc", `return ${expr}`);
-  assert.equal(note({ keyNote: OVH_KEY_NOTE }, String), `<div class="reset-sub">${OVH_KEY_NOTE}</div>`);
-  assert.equal(note({ keyNote: null }, String), "");
+  const page = fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
+  const [, line] = page.match(/\n\s*(if \(p\.keyNote\) .*;)\n/);
+  const note = new Function("p", `const parts = []; ${line} return parts;`);
+  assert.deepEqual(note({ keyNote: OVH_KEY_NOTE }), [OVH_KEY_NOTE]);
+  assert.deepEqual(note({ keyNote: null }), []);
 });
 
 test("98. add-key ovhcloud explains why and saves nothing", async () => {

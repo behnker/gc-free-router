@@ -71,7 +71,23 @@ gc freerouter add-key nvidia
 
 Pass a quality-loss tolerance class on any call via `x-gc-tolerance: critical|strict|moderate|lenient` or `Authorization: Bearer gcctx|project=<rig>|job=<bead>|tolerance=critical`. Every audited call and `/v1/recommend` verdict includes a plain-English `rationale` plus `provider-forge` `formulaMetadata` (`gc.run_target`, `gc.provider`, `gc.model`, `gc.tolerance`) and a ready-to-paste `gc bd update <bead-id> --set-metadata ...` command.
 
-Open `http://127.0.0.1:4010/` in any browser for the **Gas City Steampunk-Glassmorphic Live Cockpit** (complete with **Steampunk Night / Daylight Paper** theme toggle and clickable plain-English jargon tooltips).
+### The cockpit
+
+Open `http://127.0.0.1:4010/` in any browser. Four pages answer one question each:
+
+| Page | Answers |
+|---|---|
+| **Overview** | Where is my traffic going, and is it healthy? Includes up to three ways to use more free quota. |
+| **Traffic** | Where did requests go, and why were other models skipped? |
+| **Models** | Which model should do which job? One click puts a free model first for a crew role. |
+| **Providers** | Which providers can I use, and how much is left today? Sync model lists and refresh quotas here. |
+
+**More** holds the other tools: activity packs, Dream Team, snippets for use outside Gas City, project policy, job advisor, model guide, subscriptions and the request log.
+
+Every number comes from the audit log, the quota ledger, the catalogue and this machine's model tests. A number that is not recorded reads "not known".
+
+- `GET /v1/cockpit`: the data behind the four pages.
+- `GET /v1/role-models`, `POST /v1/role-models` with `{"role":"boot","model":"<provider>/<model>"}`, `DELETE /v1/role-models?role=boot`: the free model to try first for a role (`mayor`, `builders`, `reviewers`, `watchers`, `deacon`, `boot`, `dogs`). Only this machine can change it. It applies to `gc-free-coding`, `gc-free-patrol`, their private versions and `gc-critical`, not to `gc-free-dgk` or an exact model. Privacy, quality, cooldown and size checks still apply, and the usual order follows when the model cannot answer. Stored in `~/.config/kilo/freerouter-role-models.json`.
 
 ---
 

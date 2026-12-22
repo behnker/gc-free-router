@@ -20,7 +20,7 @@
   </header>
   <div class="gc-decision-bar" data-state="decisions">
     <svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg>
-    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: its key needs a permission</span>
+    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: none of the offered models can be used</span>
     <a class="gc-decision-bar__open" href="providers.html">Open Providers<svg class="gc-icon gc-icon--sm" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-arrow-right"/></svg></a>
   </div>
   <nav class="gc-rail" aria-label="Pages">
@@ -86,7 +86,7 @@
       <section class="gc-pane fr-plate fr-span-5" aria-labelledby="h-room-for-more-free-use">
         <div class="gc-pane-head"><h2 class="gc-pane-title" id="h-room-for-more-free-use"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-coin"/></svg>Room for more free use</h2></div>
         <ol class="fr-opps">
-          <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-key"/></svg><h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. A key with Workers AI permission would make it a second home for the Watchers.</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers to fix the Cloudflare key</a></li>
+          <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-key"/></svg><h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. The key and the account are fine: the catalogue offers only models that cannot be used (gfr-0yl).</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers</a></li>
           <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-lock"/></svg><h3>Google and OpenRouter are held back on purpose</h3><p>Both have a key and served 0 requests. They may train on your data, so private projects skip them (448 skips today). Public projects could use them.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="more.html">Review project policy</a></li>
           <li class="fr-opp"><svg class="gc-icon" aria-hidden="true"><use href="../../../public/gcds/icons.svg#gc-warning"/></svg><h3>62 model-test requests found no free model</h3><p>Every candidate was cooling down, retired or blocked. Their requested models are listed on Traffic.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="traffic.html">See why on Traffic</a></li>
         </ol>

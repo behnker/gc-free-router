@@ -272,7 +272,7 @@
     const answer = !active.length
       ? "No crew job has used Free Router in the last 7 days."
       : esc(list(active.map((r) => crewOf(r.id).label))) + " use Free Router. " + (better.length ? "For " + (better.length === active.length ? "each of them" : esc(list(better.map((r) => crewOf(r.id).label)))) + ", a free model with a better test result is ready." : "Each already has the best-tested free model that is ready.");
-    const table = '<div class="gc-table-wrap" tabindex="0" role="region" aria-label="Jobs and their models"><table class="gc-table"><thead><tr><th>Job</th><th>Uses now</th><th>Job score</th><th>Median wait</th><th>Context, tokens</th><th>Better free option</th><th><span class="gc-sr-only">Change</span></th></tr></thead><tbody>' +
+    const table = '<div class="gc-table-wrap" tabindex="0" role="region" aria-label="Jobs and their models"><table class="gc-table"><thead><tr><th>Job</th><th>Uses now</th><th>Job score</th><th>Median wait</th><th>Context</th><th>Better free option</th><th><span class="gc-sr-only">Change</span></th></tr></thead><tbody>' +
       rows.map((r) => {
         const role = crewOf(r.id);
         const c = r.current;
@@ -282,7 +282,7 @@
           (c ? (c.jobScore == null ? "Never tested" : c.jobScore + " of 100") : "") + '</td><td class="fr-num">' + (c ? wait(c.medianWaitMs) : "") + "</td><td>" + (c ? num(c.contextWindow) : "") + "</td><td>" +
           (b ? '<span class="fr-model">' + esc(shortModel(b.modelId)) + '</span><br><span class="fr-small fr-muted">' + b.jobScore + " of 100 · " + esc(b.providerName) + "</span>" : c ? "None that is tested and ready" : "") +
           '</td><td><button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" id="change-' + r.id + '" data-act="pick-role" data-role="' + r.id + '" aria-label="Change the model for ' + esc(role.label) + '">Change</button></td></tr>';
-      }).join("") + "</tbody></table></div>" + note("info", "The job score is the average of the test stages that matter for the job. Results come from this machine's model tests.");
+      }).join("") + "</tbody></table></div>" + note("info", "The job score is the average of the test stages that matter for the job, from this machine's model tests. Context is in tokens.");
     const tested = d.testedModels.length
       ? '<ul class="fr-tested">' + d.testedModels.map((m) => {
           const ok = m.stages.length > 0;

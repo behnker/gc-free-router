@@ -108,11 +108,19 @@ export function groupSkips(records) {
   const refusals = {};
   const perRequest = [];
   let total = 0;
+  // The same few steps come back in thousands of requests, and the router waits while this runs.
+  const seen = new Map();
+  const read = (step) => {
+    if (!seen.has(step)) {
+      const { providerId, reason } = parseTrailStep(step);
+      seen.set(step, { providerId, c: classifyStep(reason) });
+    }
+    return seen.get(step);
+  };
   for (const rec of records) {
     let here = 0;
     for (const step of Array.isArray(rec.failoverTrail) ? rec.failoverTrail : []) {
-      const { providerId, reason } = parseTrailStep(step);
-      const c = classifyStep(reason);
+      const { providerId, c } = read(step);
       if (c.kind === "note") continue;
       if (c.kind === "tried") {
         tried[c.group] = (tried[c.group] || 0) + 1;
@@ -171,8 +179,8 @@ export function readAuditWindow(auditStore, nowMs = Date.now()) {
     const rotated = Boolean(auditStore.auditFilePath) && fs.existsSync(`${auditStore.auditFilePath}.1`);
     wholeLog = !rotated;
   }
-  const timed = records.filter((r) => Number.isFinite(recordMs(r)));
-  const oldestMs = timed.length ? timed.reduce((min, r) => Math.min(min, recordMs(r)), Infinity) : null;
+  const timed = records.filter((r) => Number.isFinite(recordMs(r))).sort((a, b) => recordMs(a) - recordMs(b));
+  const oldestMs = timed.length ? recordMs(timed[0]) : null;
   return { records: timed.filter((r) => recordMs(r) >= sinceMs), oldestMs, wholeLog };
 }
 
@@ -199,8 +207,10 @@ export function summarizeWindow(records, { id, label, sinceMs, coverage, provide
     models.get(key).latencies.push(r.latencyMs);
   }
 
+  const byRole = {};
+  for (const r of inWindow) (byRole[roleOfAgent(r.agent, r.job)] ||= []).push(r);
   const roles = [...CREW, ...OTHER_SENDERS].map((role) => {
-    const mine = inWindow.filter((r) => roleOfAgent(r.agent, r.job) === role.id);
+    const mine = byRole[role.id] || [];
     const ok = mine.filter((r) => r.status === "ok");
     const used = new Map();
     for (const r of ok) {
@@ -541,7 +551,7 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
       covered: fit.covered,
       title: `${card.name} has ${left} left today`,
       text: `${plural(fit.fits, "request")} of ${fit.of.toLocaleString("en-US")} from ${crew.label} in this period were small enough for it. What is left covers ${fit.covered.toLocaleString("en-US")} of them. Bigger ones keep going where they go now.`,
-      action: { label: `Compare it for ${crew.jobs}`, page: "models", role: crew.id, model: model.compositeId },
+      action: { label: `Compare ${lastPart(model.id)} for ${crew.jobs}`, page: "models", role: crew.id, model: model.compositeId },
     });
   }
   out.sort((a, b) => b.covered - a.covered);
@@ -560,7 +570,7 @@ export function findOpportunities({ window, cards, catalogue, roles }) {
       icon: "chip",
       title: `${crew.label} could use a better-tested model`,
       text: `${lastPart(o.modelId)} scored ${o.jobScore} of 100 in the tests that matter for this job. ${lastPart(r.current.modelId)}, used now, ${r.current.jobScore === null ? "was never tested" : `scored ${r.current.jobScore}`}.`,
-      action: { label: `Compare it for ${crew.jobs}`, page: "models", role: r.id, model: r.better },
+      action: { label: `Compare ${lastPart(o.modelId)} for ${crew.jobs}`, page: "models", role: r.id, model: r.better },
     });
   }
 

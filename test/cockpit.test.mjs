@@ -185,7 +185,7 @@ test("cockpit: Groq's spare requests become an opportunity with the real sums", 
   const o = build({ records, st, ledgerProviders }).opportunities.find((x) => x.id === "room-groq");
   assert.match(o.title, /^Groq has 26 requests on /);
   assert.match(o.text, /^40 requests of 100 from Boot .* covers 26 of them\./);
-  assert.deepEqual(o.action, { label: "Compare it for Boot jobs", page: "models", role: "boot", model: GROQ.compositeId });
+  assert.deepEqual(o.action, { label: `Compare ${GROQ.id.split("/").pop()} for Boot jobs`, page: "models", role: "boot", model: GROQ.compositeId });
   // Unknown headroom is never turned into an offer.
   assert.equal(build({ records, st: status(), ledgerProviders }).opportunities.some((x) => x.id === "room-groq"), false);
 });
@@ -308,6 +308,7 @@ test("role model: a choice goes first for that role only, and taking it back wor
   assert.deepEqual([chosen.served, chosen.selection], [INKLING, "role-choice"]);
   assert.notEqual((await r.ask("gc-free-patrol", "x/gastown.witness")).selection, "role-choice");
   assert.equal((await r.ask(LIGHTNING, "gastown.boot")).served, LIGHTNING, "an exact model stays as asked");
+  assert.notEqual((await r.ask("gc-free-dgk", "gastown.boot")).served, INKLING, "a named model family stays as asked");
   const del = await (await fetch(`${r.base}/v1/role-models?role=boot`, { method: "DELETE" })).json();
   assert.deepEqual([del.before, del.after], [INKLING, null]);
   assert.notEqual((await r.ask("gc-free-patrol", "gastown.boot")).served, INKLING);

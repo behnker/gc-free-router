@@ -35,7 +35,7 @@ function shell({ id, title, body, decision = true }) {
   const bar = decision
     ? `<div class="gc-decision-bar" data-state="decisions">
     ${i("warning", "gc-icon--sm")}
-    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: its key needs a permission</span>
+    <span class="gc-decision-bar__text">Cloudflare refused all 29 requests today: none of the offered models can be used</span>
     <a class="gc-decision-bar__open" href="providers.html">Open Providers${i("arrow-right", "gc-icon--sm")}</a>
   </div>`
     : `<div class="gc-decision-bar" data-state="healthy"></div>`;
@@ -168,7 +168,7 @@ ${pane(
   "coin",
   "Room for more free use",
   `        <ol class="fr-opps">
-          <li class="fr-opp">${i("key")}<h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. A key with Workers AI permission would make it a second home for the Watchers.</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers to fix the Cloudflare key</a></li>
+          <li class="fr-opp">${i("key")}<h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. The key and the account are fine: the catalogue offers only models that cannot be used (gfr-0yl).</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers</a></li>
           <li class="fr-opp">${i("lock")}<h3>Google and OpenRouter are held back on purpose</h3><p>Both have a key and served 0 requests. They may train on your data, so private projects skip them (448 skips today). Public projects could use them.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="more.html">Review project policy</a></li>
           <li class="fr-opp">${i("warning")}<h3>62 model-test requests found no free model</h3><p>Every candidate was cooling down, retired or blocked. Their requested models are listed on Traffic.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="traffic.html">See why on Traffic</a></li>
         </ol>
@@ -372,7 +372,7 @@ ${group("clock", "Cooling down or out of quota", 1, "warning", [
         </div>
         <div>
 ${group("key", "Needs a key", 6, "warning", [
-  { name: "Cloudflare", badge: "danger", badgeIcon: "error", badgeText: "Key refused", meta: ["0 today", "29 refused", "5 models"], why: "HTTP 403 on every call: the key lacks Workers AI permission.", id: "cloudflare · no training" },
+  { name: "Cloudflare", badge: "danger", badgeIcon: "error", badgeText: "Refuses", meta: ["0 today", "29 refused", "5 models"], why: "HTTP 403 on every call: the key is fine, but none of the offered models can be used.", id: "cloudflare · no training" },
   { name: "5 more without a key", badge: "warning", badgeIcon: "key", badgeText: "No key", meta: ["6 models", "All may train on data"], why: "Z.AI, Kilo, OpenCode, TokenRouter and BlockRun. Private projects would skip them even with a key.", id: "zai · kilo · opencode · tokenrouter · blockrun" },
 ])}
 ${group("minus", "Turned off", 0, "info", [])}

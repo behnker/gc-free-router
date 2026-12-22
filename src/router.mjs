@@ -682,9 +682,9 @@ export async function handleChatCompletions({
   }
 
   // The operator chose a model for this crew role: it goes first when it may be used for this request.
-  // Exact-model and paid requests are left as they are.
+  // Requests that name a model, a model family (gc-free-dgk) or the paid ring are left as they are.
   const roleChoice =
-    roleChoices && resolved.isVirtual && !resolved.allowPaid
+    roleChoices && resolved.isVirtual && ["coding", "patrol"].includes(resolved.ring)
       ? applyRoleChoice({
           store: roleChoices,
           agent: clientCtx.agent,
