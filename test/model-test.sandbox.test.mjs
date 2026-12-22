@@ -367,7 +367,20 @@ test("Chrome: a closed browser leaves no profile folder; old ones of this module
   const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
   const page = await b.newPage({ origin: "http://127.0.0.1:1" });
   await page.evaluate("1 + 1");
+  const group = () => fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p)).filter((p) => {
+    try {
+      return fs.readFileSync(`/proc/${p}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[2] === String(b.pid);
+    } catch {
+      return false;
+    }
+  });
+  assert.ok(group().length > 1, "Chrome and its helpers are in one process group");
   await b.close();
+  // close() resolves only once Chrome is gone: no process of its group is left to write the profile
+  // (it waits for Chrome's own process; the helpers were killed with its group and are reaped soon after)
+  assert.equal(alive(b.pid), false, "Chrome has exited");
+  for (let i = 0; i < 30 && group().length; i += 1) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(group(), [], "no helper of Chrome left");
   const after_ = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
   assert.equal(after_.length, before.length - 1);
   const dir = tmp("stale");

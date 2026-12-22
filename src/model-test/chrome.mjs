@@ -80,7 +80,7 @@ export async function launchBrowser({ chrome, timeoutMs = START_TIMEOUT_MS } = {
     await cleanup();
     throw new BrowserFailure(`cannot reach headless Chrome: ${e.message}`);
   }
-  return new Browser(conn, cleanup);
+  return new Browser(conn, cleanup, child.pid);
 }
 
 // Profile folders of this module that an earlier run left behind (a crash, a kill):
@@ -158,9 +158,10 @@ class Connection {
 }
 
 class Browser {
-  constructor(conn, cleanup) {
+  constructor(conn, cleanup, pid) {
     this.conn = conn;
     this.cleanup = cleanup;
+    this.pid = pid; // Chrome's own process, the leader of its process group
     this.own = new Set();
     this.pages = new Map();
     this.closed = false;
