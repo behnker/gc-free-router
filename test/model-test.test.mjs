@@ -401,6 +401,13 @@ const answerRight = (res, body, opts = {}) => {
 };
 
 const listen = (server) => new Promise((resolve) => { server.listen(0, "127.0.0.1", () => resolve(server.address().port)); });
+// A port that refuses at once. A fixed one, such as 9, may drop the connection without a reply (WSL2).
+const closedPort = async () => {
+  const server = http.createServer();
+  const port = await listen(server);
+  await new Promise((r) => { server.close(r); });
+  return port;
+};
 async function withPort(port, fn) {
   const before = process.env.GC_FREEROUTER_PORT;
   process.env.GC_FREEROUTER_PORT = String(port);
@@ -429,6 +436,11 @@ async function withRouter(handler, fn) {
     server.close();
   }
 }
+// The router stops in the middle of a request: the connection breaks off and no new one is taken.
+const goAway = (res) => {
+  res.socket.server.close();
+  res.destroy();
+};
 const go = (dir, stages, opts = {}) => runAllStages({ dir, model: M, catalogLabel: "Gemini 3.5 Flash (Google AI Studio)", stages, clock: clock(), ...opts });
 
 // ---------- runner ----------
@@ -782,14 +794,28 @@ test("research without sources is a failed stage and sends nothing", async () =>
 });
 
 test("no router: the run stops, nothing counts as sent", async () => {
-  const server = http.createServer();
-  const port = await listen(server);
-  await new Promise((r) => { server.close(r); });
-  await withPort(port, async () => {
+  await withPort(await closedPort(), async () => {
     const dir = tmp("norouter");
     await assert.rejects(go(dir, ["analyse", "press"]), RouterNotReachable);
     assert.equal(sentFiles(dir).length, 0);
+    assert.equal(resultOf(dir, "analyse").requests, 0);
     assert.ok(!fs.existsSync(path.join(dir, "runs", folder(M), "press.result.json")));
+  });
+});
+
+test("probes: a router that goes away in the middle keeps the answers so far", async () => {
+  const dir = tmp("probes-gone");
+  await withRouter((res, body, n) => (n === 5 ? goAway(res) : answerRight(res, body)), async (seen) => {
+    await assert.rejects(go(dir, ["probes", "analyse"]), RouterNotReachable);
+    assert.equal(seen.length, 5);
+  });
+  const { status, requests, capability } = resultOf(dir, "probes");
+  assert.deepEqual([status, requests], ["not finished", 5]);
+  assert.equal(Object.values(capability).filter((c) => c.supported === true).length, 4);
+  await withRouter((res, body) => answerRight(res, body), async (seen) => {
+    await go(dir, ["probes"]);
+    assert.equal(seen.length, 1, "only the open probe is sent again");
+    assert.equal(resultOf(dir, "probes").status, "ok");
   });
 });
 
@@ -1105,9 +1131,66 @@ test("command: help, plan first, run, resume and report", async () => {
 });
 
 test("command: without a router it says so and fails", async () => {
-  const r = await cli(["run", "--models", M, "--stages", "press", "--out", tmp("cli")]);
+  const out = tmp("cli");
+  const r = await cli(["run", "--models", `${M},${NV}`, "--stages", "press", "--out", out, "--resume", "none"], await closedPort());
   assert.equal(r.code, 1);
   assert.match(r.err, /the router does not answer/);
+  assert.deepEqual(fs.readdirSync(path.join(out, "none", "runs")), [folder(M)], "the next model is not started");
+});
+
+test("command: a port that is none is refused before anything is written", async () => {
+  const out = tmp("cli");
+  const answers = await Promise.all(["abc", "0", "-1", "4010.5", "65536", " "].map(async (port) => ({ port, ...(await cli(["run", "--models", M, "--stages", "press", "--out", out], port)) })));
+  for (const { port, code, err } of answers) {
+    assert.equal(code, 2, `"${port}": ${err}`);
+    assert.match(err, /GC_FREEROUTER_PORT must be a port number/, port);
+  }
+  assert.deepEqual(fs.readdirSync(out), []);
+});
+
+test("command: a router that takes connections but answers nothing, or goes away, is a failure; one lost answer is not", async () => {
+  const drop = (res) => res.destroy();
+  for (const [name, handler, code, message, requests] of [
+    ["never", drop, 1, /none of the 4 requests got an answer/, [2, 2]],
+    ["gone", (res, body, n) => (n === 1 ? answerRight(res, body) : goAway(res)), 1, /the connection broke off: .*, and the router does not answer/, [2, 0]],
+    ["once", (res, body, n) => (n === 1 ? drop(res) : answerRight(res, body)), 0, /^$/, [2, 2]],
+  ]) {
+    await withRouter(handler, async (seen, port) => {
+      const out = tmp("cli");
+      const r = await cli(["run", "--models", `${M},${NV}`, "--stages", "press,decide", "--out", out, "--resume", name], port);
+      assert.equal(r.code, code, `${name}: ${r.err}`);
+      assert.match(r.err, message, name);
+      const sent = sentFiles(path.join(out, name));
+      assert.deepEqual([M, NV].map((m) => sent.filter((f) => f.startsWith(folder(m))).length), requests, name);
+      if (name === "gone") assert.equal(resultOf(path.join(out, name), "press").score, 100);
+    });
+  }
+});
+
+test("command: a connection that is never answered is no router, one that times out later is a sent request", async () => {
+  const out = tmp("cli");
+  // stands in for the two minutes until the system gives up
+  const systemGivesUp = (syscall) => `setImmediate(() => this.destroy(Object.assign(new Error("${syscall} ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "${syscall}" })));`;
+  // the system never gives up; every limit of the runner passes 1000 times faster
+  const faster = `const { setTimeout: later } = globalThis;
+globalThis.setTimeout = (fn, ms, ...args) => later(fn, ms / 1000, ...args);
+const { setTimeout: idle } = net.Socket.prototype;
+net.Socket.prototype.setTimeout = function (ms, fn) { return idle.call(this, ms / 1000, fn); };`;
+  for (const [name, onConnect, requests, extra = ""] of [["connect", systemGivesUp("connect"), 0], ["read", systemGivesUp("read"), 1], ["hang", "", 0, faster]]) {
+    const file = path.join(out, `${name}.mjs`);
+    fs.writeFileSync(file, `import net from "node:net";
+${extra}
+net.Socket.prototype.connect = function () {
+  this.connecting = true;
+  ${onConnect}
+  return this;
+};
+`);
+    const r = await cli(["run", "--models", M, "--stages", "press", "--out", out, "--resume", name], await closedPort(), os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
+    assert.equal(r.code, 1, `${name}: ${r.err}`);
+    assert.match(r.err, /the router does not answer/, name);
+    assert.equal(sentFiles(path.join(out, name)).length, requests, name);
+  }
 });
 
 // ---------- cases from the third review, and more of the same kind ----------
