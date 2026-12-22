@@ -38,6 +38,9 @@ import {
   refuseCostlyFields,
 } from "./request-fields.mjs";
 import {
+  FAULT_READ_BUDGET_MS,
+  FAULT_READ_MIN_MS,
+  FAULT_READ_WAIT_MS,
   MAX_BODY_WAIT_MS,
   REFUSAL_READ_BUDGET_MS,
   REFUSAL_STATUSES,
@@ -699,15 +702,24 @@ export async function handleChatCompletions({
   // The provider's own reason for a 401/402/403/404: never a key, an account id or the user's text.
   const quotesRequest = requestQuoteTest(body.messages);
   let refusalReadMsLeft = refusalReadBudgetMs;
-  const readErrorText = async (upstreamResp, controller) => {
+  const readRefusalBody = async (upstreamResp, controller) => {
     const startedMs = performance.now();
     const waitMs = Math.min(MAX_BODY_WAIT_MS, refusalReadMsLeft);
     const errorBody = await readErrorBody(upstreamResp, controller, { waitMs });
     refusalReadMsLeft -= performance.now() - startedMs;
     return errorBody;
   };
+  // A 5xx answer is read only for a cost in it, so a slow one gets less time than a refusal (gfr-s1q).
+  let faultReadMsLeft = FAULT_READ_BUDGET_MS;
+  const readFaultText = async (upstreamResp, controller) => {
+    const startedMs = performance.now();
+    const waitMs = Math.max(FAULT_READ_MIN_MS, Math.min(FAULT_READ_WAIT_MS, faultReadMsLeft));
+    const { text } = await readErrorBody(upstreamResp, controller, { waitMs });
+    faultReadMsLeft -= performance.now() - startedMs;
+    return text;
+  };
   const readRefusal = async (upstreamResp, controller, provider, model, viaGateway, noteErrorCost) => {
-    const errorBody = await readErrorText(upstreamResp, controller);
+    const errorBody = await readRefusalBody(upstreamResp, controller);
     noteErrorCost(errorBody.text, viaGateway);
     return describeRefusal({
       status: upstreamResp.status,
@@ -1369,7 +1381,7 @@ export async function handleChatCompletions({
         }
 
         if (upstreamResp.status >= 500) {
-          if (!isPaid) noteErrorCost((await readErrorText(upstreamResp, controller)).text, useGateway);
+          if (!isPaid) noteErrorCost(await readFaultText(upstreamResp, controller), useGateway);
           ledger.markCooldown(provider.id, model.id, 30, `http-${upstreamResp.status}`);
           failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
           break;
@@ -1767,6 +1779,7 @@ export async function handleChatCompletions({
       "FREE_MODEL_CHARGED_MONEY",
       403
     );
+    err.costUsd = errorCostUsd; // for x-gc-cost-usd: this request may be the one that cost it
     recordBlocked(err);
     throw err;
   }

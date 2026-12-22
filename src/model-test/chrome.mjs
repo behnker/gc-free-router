@@ -239,7 +239,9 @@ class Browser {
   }
 
   // The processor time used so far, in ms, by every program on this host and by Chrome and
-  // the runner alone: see othersShare. Null when Chrome does not say.
+  // the runner alone: see othersShare. Null when Chrome does not say. Under WSL this is Linux
+  // only: work on the Windows side is not seen. What is left then is the time limit of the
+  // known-good sample (KNOWN_GOOD_MS in video.mjs), which a busy Windows makes slow as well.
   async processorTimes() {
     try {
       const { processInfo } = await this.conn.send("SystemInfo.getProcessInfo", {}, undefined, 5000);

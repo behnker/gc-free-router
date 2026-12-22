@@ -793,7 +793,7 @@ export function createRouterServer(options = {}) {
       if (err instanceof PolicyError) {
         res.writeHead(err.statusCode, {
           "content-type": "application/json",
-          "x-gc-cost-usd": "0.000000",
+          "x-gc-cost-usd": (err.costUsd || 0).toFixed(6),
         });
         res.end(
           JSON.stringify({

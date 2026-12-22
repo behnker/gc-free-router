@@ -190,6 +190,15 @@
       }).join("") + "</tbody></table></div>";
   }
 
+  // The names only: what the fields held is never logged.
+  function leftOutNote(w) {
+    const l = w.leftOut;
+    if (!l.requests) return "";
+    const more = l.total - l.fields.length;
+    return note("info", "Fields left out of " + count(l.requests, "request") + ", because a free call sends only fields known to be harmless: " +
+      l.fields.map((f) => '<code class="gc-code">' + esc(f.name) + "</code> (" + num(f.count) + ")").join(", ") + (more > 0 ? " and " + num(more) + " more" : "") + ".");
+  }
+
   function trafficPage() {
     const w = state.data.windows[state.range];
     const s = w.skips;
@@ -204,7 +213,7 @@
     const answered = '<div class="gc-table-wrap"><table class="gc-table"><thead><tr><th>Provider and model</th><th class="fr-right">Requests</th><th class="fr-right">Median wait</th></tr></thead><tbody>' +
       w.byModel.map((m) => '<tr><td><span class="fr-cell-icon">' + icon("cloud", true) + esc(names[m.providerId] || m.providerId) + '</span><span class="fr-model">' + esc(shortModel(m.modelId)) + '</span></td><td class="fr-num fr-right">' + num(m.requests) + '</td><td class="fr-num fr-right">' + wait(m.medianWaitMs) + "</td></tr>").join("") +
       outcome("warning", "No free model was left", w.noModelFree) + outcome("shield", "Blocked by a project rule or the spending cap", w.blockedByRule) + outcome("minus", "The client left first", w.cancelled) + outcome("error", "Broke off or failed", w.failed) +
-      (w.requests ? "" : '<tr><td colspan="3" class="fr-muted">No requests in this period.</td></tr>') + "</tbody></table></div>" + (coverageNote(w) ? note("info", coverageNote(w)) : "");
+      (w.requests ? "" : '<tr><td colspan="3" class="fr-muted">No requests in this period.</td></tr>') + "</tbody></table></div>" + (coverageNote(w) ? note("info", coverageNote(w)) : "") + leftOutNote(w);
 
     const reasons = s.groups.length
       ? '<p class="fr-small fr-muted">' + num(s.total) + " skips across " + count(w.requests, "request") + '.</p><ul class="fr-reasons">' +
@@ -384,7 +393,8 @@
     const tested = d.testedModels.length
       ? '<ul class="fr-tested">' + d.testedModels.map((m) => {
           const ok = m.stages.length > 0;
-          return '<li><span class="fr-cell-icon"><span class="gc-dot gc-dot--' + (ok ? "success" : "warning") + '"></span><span class="fr-model">' + esc(shortModel(m.model)) + '</span></span><span class="fr-small fr-muted">' + esc(ok ? stagesText(m.stages) : "No score yet: " + (m.unfinished || "not finished")) + "</span></li>";
+          const stopped = stopOf(m.model);
+          return '<li><span class="fr-cell-icon"><span class="gc-dot gc-dot--' + (stopped ? "danger" : ok ? "success" : "warning") + '"></span><span class="fr-model">' + esc(shortModel(m.model)) + '</span></span><span class="fr-small fr-muted">' + (stopped ? "Stopped: it cost money · " : "") + esc(ok ? stagesText(m.stages) : "No score yet: " + (m.unfinished || "not finished")) + "</span></li>";
         }).join("") + "</ul>" + (d.testedModels.some((m) => m.stages.some((s) => s.provisional)) ? note("warning", "Provisional: measured before the scoring of that test was corrected. It counts once it is measured or checked again.") : "")
       : '<div class="gc-empty"><p class="gc-empty__title">No model was tested on this machine</p></div>';
     return head("Models", "Which model should do which job?", answer) + '<div class="fr-grid">' +

@@ -326,6 +326,33 @@ test("page: a job whose model is stopped says so, chosen or not", async () => {
   assert.doesNotMatch((await open("#models", () => payload())).text(), /stopped/i);
 });
 
+test("page: Test results says which tested model is stopped, in words and not with a green dot", async () => {
+  const item = (page, model) => page.html().match(/<ul class="fr-tested">.*?<\/ul>/s)[0].split("<li>").find((li) => li.includes(short(model)));
+  const before = await open("#models", () => payload());
+  assert.match(item(before, ULTRA), /gc-dot--success/);
+  assert.doesNotMatch(item(before, ULTRA), /Stopped/);
+  const after = await open("#models", () => payload({ charges: [charge(ULTRA)] }));
+  assert.match(item(after, ULTRA), /gc-dot--danger.*Stopped: it cost money.*Analyse 90/s);
+  assert.doesNotMatch(item(after, ULTRA), /gc-dot--success/);
+  assert.match(item(after, INKLING), /gc-dot--success/);
+});
+
+test("page: Traffic names the fields that were left out of requests, once each and as text", async () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  assert.doesNotMatch((await open("#traffic", () => payload())).text(), /left out/);
+  const records = [
+    record({ droppedFields: ["store", "messages[0].file", "messages[7].file"] }),
+    record({ droppedFields: ["store", evil], status: "exhausted", providerId: null, modelId: null }),
+    record({ droppedFields: [] }),
+    record({ droppedFields: ["a", "b", "c", "d"] }),
+  ];
+  const page = await open("#traffic", () => payload({ records }));
+  assert.match(page.text(), /Fields left out of 3 requests, because .*: store \(2\), .* and 2 more\./);
+  assert.ok(!page.html().includes("<img"));
+  const one = await open("#traffic", () => payload({ records: [records[0]] }));
+  assert.match(one.text(), /Fields left out of 1 request, .*: messages\[\]\.file \(1\), store \(1\)\./);
+});
+
 test("page: Providers and the top bar say what a stopped model cost, when, and how to bring it back", async () => {
   const GLM = "openrouter/z-ai/glm-5.3:free";
   const tileOf = (html, id) => html.slice(html.indexOf(`id="provider-${id}"`)).split('<li class="fr-tile')[0];

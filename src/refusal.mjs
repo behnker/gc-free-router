@@ -14,6 +14,11 @@ const MAX_BODY_BYTES = 64 * 1024;
 export const MAX_BODY_WAIT_MS = 1500;
 // For all refusals of one request together: many slow ones must not add up. After it only the status is used.
 export const REFUSAL_READ_BUDGET_MS = 5000;
+// The same for 5xx answers, where only a cost in the body is wanted: each one, all of one request together, and what
+// each still gets after that, enough for a body that is already there.
+export const FAULT_READ_WAIT_MS = 300;
+export const FAULT_READ_BUDGET_MS = 1000;
+export const FAULT_READ_MIN_MS = 25;
 const MAX_TEXT_CHARS = 4096;
 
 // Used only for an answer that comes from Cloudflare: another provider may give the same number another meaning.
@@ -457,6 +462,7 @@ const NAMES_A_TIME = new RegExp(
     "\\b(?:try again|retry) (?:later|shortly|soon)\\b",
     "\\b(?:in|after) (?:an?|a few|\\d+(?:\\.\\d+)?) ?(?:ms|s|m|h|milliseconds?|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|moments?)\\b",
     "\\b(?:in|after) (?:\\d+(?:\\.\\d+)?(?:d|h|ms|m|s)){2,}\\b", // "5h12m3s", "2m59.56s"
+    "\\b(?:in|after) (?:\\d+[dhm])+\\d{1,2}\\b", // "1h30"
     "\\bretry[-_ ]after\\b\\W{0,4}\\d", // "Retry-After: 60"
   ].join("|"),
   "i"

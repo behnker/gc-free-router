@@ -225,7 +225,7 @@ test("6. A site that points its own name at this machine reads nothing", async (
     }
   }
   // Browsers send no Sec-Fetch-Site to these addresses of this machine, so the guard could not see who asks.
-  for (const host of [`0.0.0.0:${port}`, "0.0.0.0", `[::]:${port}`, `[::ffff:7f00:1]:${port}`, "[::ffff:127.0.0.1]", "[::FFFF:7f00:1]"]) {
+  for (const host of [`0.0.0.0:${port}`, "0.0.0.0", `[::]:${port}`, `[::ffff:7f00:1]:${port}`, "[::ffff:127.0.0.1]", "[::FFFF:7f00:1]", `[0:0:0:0:0:ffff:7f00:1]:${port}`, "[0:0::ffff:127.0.0.1]", "[0000:0000:0000:0000:0000:FFFF:7F00:0001]", "[0:0:0:0:0:0:0:0]", "[0::0]", "[::0.0.0.0]"]) {
     for (const target of ["/", "/v1", "/v1/accounts?refresh=1", "/v1/status?refresh=1"]) {
       const r = await send(port, target, { headers: { host } });
       assert.equal(r.status, 403, `${host}${target}`);
@@ -234,7 +234,7 @@ test("6. A site that points its own name at this machine reads nothing", async (
     assert.equal((await send(port, "/v1/models", { headers: { host } })).status, 200, `a program may use ${host}`);
   }
   // An IP address cannot be rebound: the router stays readable where it was started with --host.
-  for (const host of [`127.0.0.1:${port}`, "127.0.0.1", `LOCALHOST:${port}`, `[::1]:${port}`, "192.168.1.20:4010"]) {
+  for (const host of [`127.0.0.1:${port}`, "127.0.0.1", `LOCALHOST:${port}`, `[::1]:${port}`, "[0:0:0:0:0:0:0:1]", "[fd00::1:ffff:7f00:1]", "192.168.1.20:4010"]) {
     assert.equal((await send(port, "/v1/inflight", { headers: { host } })).status, 200, host);
   }
   assert.equal((await send(port, "/")).headers["x-frame-options"], "DENY", "nor does it show the page in a frame");
