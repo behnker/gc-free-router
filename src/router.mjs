@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { extractClientContext } from "./audit.mjs";
 import {
   PolicyError,
+  PROVEN_CONTEXT_TOKENS,
   PROVIDERS,
   VIRTUAL_MODELS,
   RING_FLOOR_TIER,
@@ -740,6 +741,7 @@ export async function handleChatCompletions({
 
   const fitsContext = ({ model }) =>
     estInTokens + estOutTokens <= (model.contextWindow || 128000);
+  const aboveProvenContext = estInTokens + estOutTokens > PROVEN_CONTEXT_TOKENS;
 
   // Each candidate's skip is written down once, even though the loop checks it a second time.
   const notedSkips = new Set();
@@ -1238,8 +1240,9 @@ export async function handleChatCompletions({
               upstreamResp.status === 413 ||
               upstreamResp.status === 422)
           ) {
-            // A request above the catalogue limit was a try: no cooldown, no failure for the provider.
-            if (spreadAllowed && !fitsContext(candidate)) {
+            // Above the catalogue limit, or above what any endpoint has proven to take, it was a try: no cooldown, no
+            // failure for the provider.
+            if (spreadAllowed && (aboveProvenContext || !fitsContext(candidate))) {
               rejectedAsTooLong.add(model);
               failoverTrail.push(
                 `${provider.id}/${model.id}:http-${upstreamResp.status}-over-context-limit`

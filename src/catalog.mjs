@@ -6,6 +6,21 @@ import path from "node:path";
 export const CF_NEURON_DAILY_FREE_LIMIT = 10000;
 export const DEFAULT_CF_NEURON_WATERMARK = 9500; // 95% cutoff prevents Workers Paid overage billing
 
+// contextWindow: the published limit in tokens, read 2026-12-22 (gfr-v5s). Rounded figures ("1M", "256k") are taken as
+// 1,000,000 and 256,000. A note says so where the page speaks of the model and not of the endpoint we call.
+//   nvidia      https://build.nvidia.com/<model>/modelcard and https://docs.api.nvidia.com/nim/reference/llm-apis
+//   groq        https://console.groq.com/docs/models
+//   cloudflare  https://developers.cloudflare.com/workers-ai/models/
+//   ovhcloud    https://www.ovhcloud.com/en/public-cloud/ai-endpoints/catalog/
+//   google      https://ai.google.dev/gemini-api/docs/models (input limit)
+//   zai         https://docs.z.ai/guides/llm/glm-4.7
+//   openrouter  https://openrouter.ai/<model>
+// No figure was found for kilo, opencode, tokenrouter, blockrun and OpenRouter's legacy models: theirs are assumed.
+//
+// No endpoint has been tested above this size: the largest request in the audit log is 125,637 tokens. So a larger
+// request that is rejected may have met the endpoint's real limit, and the router does not rest the model for it.
+export const PROVEN_CONTEXT_TOKENS = 128000;
+
 // streamUsageOption: the provider's pages document stream_options.include_usage, so the router asks for the usage
 // figures of a stream (read 2026-12-22: Cloudflare's schema of glm-4.7-flash, Groq's API reference, Google's OpenAI
 // page). OpenRouter sends them without being asked. For the others no page was found.
@@ -118,7 +133,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 131072,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -128,7 +143,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 131072,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -138,7 +153,7 @@ export const PROVIDERS = {
         rings: ["patrol", "coding"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 131072,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -183,7 +198,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 1000000,
+        contextWindow: 1048576,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -193,7 +208,7 @@ export const PROVIDERS = {
         rings: ["patrol", "coding"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 1000000,
+        contextWindow: 1048576,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -203,7 +218,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 1000000,
+        contextWindow: 1048576,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -213,7 +228,7 @@ export const PROVIDERS = {
         rings: ["patrol"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 1000000,
+        contextWindow: 1048576,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -245,7 +260,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 1000000, // model card: "up to 1M"; its own recipe defaults to 256k
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -255,7 +270,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 1000000, // model card: "up to 1M"; "deployment recipes may use a smaller" one
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -265,7 +280,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 1048576, // stated for the NVIDIA-hosted endpoint, input and output together
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -275,7 +290,7 @@ export const PROVIDERS = {
         rings: ["patrol", "coding"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 1000000, // model card: "up to 1M"
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -285,7 +300,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 1000000, // model card: "up to 1M", input and output together
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -295,7 +310,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 1000000, // model card: "up to one million"
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -305,7 +320,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 256000, // model card: "up to 256k"
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -316,7 +331,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol", "dgk"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 1048576, // API reference: "up to 1,048,576"
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -326,7 +341,7 @@ export const PROVIDERS = {
         rings: ["coding", "dgk"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 1048576, // API reference: "model context window"
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -336,7 +351,7 @@ export const PROVIDERS = {
         rings: ["patrol", "coding"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 1000000, // model card: "up to 1,000,000", usable length depends on the deployment
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -388,7 +403,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol"],
         tierClass: "fast",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 200000,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -553,7 +568,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol", "dgk"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 1024000, // listed as 1024k
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -573,7 +588,7 @@ export const PROVIDERS = {
         rings: ["coding"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 131000, // listed as 131k
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -605,7 +620,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol"],
         tierClass: "frontier",
         criticalEligible: true,
-        contextWindow: 128000,
+        contextWindow: 1048576,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },
@@ -615,7 +630,7 @@ export const PROVIDERS = {
         rings: ["coding", "patrol"],
         tierClass: "standard",
         criticalEligible: false,
-        contextWindow: 128000,
+        contextWindow: 262144,
         inputCostUsd: 0,
         outputCostUsd: 0,
       },

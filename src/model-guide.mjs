@@ -51,7 +51,7 @@ const PER_MODEL_OVERRIDES = {
     measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244.3, ttftMs: 511 },
     overview: "Verified 8/8 NVIDIA NIM Zero-Train fast reasoning workhorse when bounded with reasoning_effort=low.",
     bestFor: ["Autonomous Polecat coding & multi-turn tool loops", "TypeScript/React/Remotion codegen", "Zero-Train private builds"],
-    notSuitableFor: ["Unbounded high-reasoning calls with tiny max_tokens (<256)", "1M-token full-monorepo dumps (>128k context)"],
+    notSuitableFor: ["Unbounded high-reasoning calls with tiny max_tokens (<256)", "Full-monorepo dumps: the model takes up to 1M tokens, this endpoint is not tested above 128k"],
   },
   "nvidia/nemotron-3-ultra-550b-a55b": {
     measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 118, ttftMs: 640 },
@@ -62,7 +62,7 @@ const PER_MODEL_OVERRIDES = {
   },
   "moonshotai/kimi-k3.1-pro": {
     measuredPerf: { benchmarkScore: "8/8 Vision+Code", speedTokPerSec: 64, ttftMs: 2400 },
-    overview: "Multimodal vision + 128k deep-reasoning frontier model on NVIDIA NIM.",
+    overview: "Multimodal vision + deep-reasoning frontier model on NVIDIA NIM.",
     bestFor: ["Visual screenshot QA & multimodal inspection", "Deep single-shot architectural analysis"],
     notSuitableFor: ["Sub-5s high-frequency interactive tool loops (can queue 30-75s on NIM)", "Witness/Deacon 30s health patrols"],
   },
