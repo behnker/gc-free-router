@@ -502,6 +502,7 @@ export function renderDashboardHtml() {
     body.calm-view .operator-only { display: none !important; }
     .hero-spend { padding: 22px 26px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; }
     .hero-spend .hero-val { font-family: var(--gc-font-display); font-size: 2.7rem; font-weight: 700; color: var(--gc-emerald); font-variant-numeric: tabular-nums; line-height: 1.05; }
+    .hero-spend .hero-val.charged { color: var(--gc-crimson); }
     .ready-chips { display: flex; flex-wrap: wrap; gap: 7px; }
     .ready-chip.idle { background: rgba(139, 152, 181, 0.12); color: var(--gc-text-dim); border-color: rgba(139, 152, 181, 0.3); }
     .provider-group { margin-bottom: 10px; }
@@ -1084,6 +1085,17 @@ let latestData = null;
         ).join("");
     }
 
+    // One line per free model that is stopped because an answer of it named a cost. It does not end by waiting.
+    function renderStoppedForCharge(p, charges) {
+      return (charges || [])
+        .filter((c) => c.providerId === p.id)
+        .map((c) =>
+          '<div class="reset-sub"><span class="badge danger">STOPPED: COST</span> <code>' + esc(c.modelId) +
+          '</code> is free, but named a cost of $' + esc(c.costUsd) + ' in ' + esc(c.count) + (c.count === 1 ? ' answer' : ' answers') +
+          '. Check the bill at the provider, then run <code>gc freerouter clear-refusals ' + esc(c.compositeId) + '</code></div>'
+        ).join("");
+    }
+
     function renderInflight(inflight, nowMs) {
       const panel = document.getElementById("inflight-panel");
       const dot = document.getElementById("inflight-dot");
@@ -1508,7 +1520,7 @@ let latestData = null;
             '<td class="reset-sub">' + esc(e.agent) + '</td>' +
             '<td><code>' + esc(modStr) + '</code>' + statusWarn + '</td>' +
             '<td>' + tolBadge + '</td>' +
-            '<td class="rationale-cell">' + esc(rationaleText) + '</td>' +
+            '<td class="rationale-cell">' + esc(rationaleText) + (e.droppedFields && e.droppedFields.length > 0 ? '<div class="reset-sub">Fields left out: ' + esc(e.droppedFields.join(", ")) + '</div>' : '') + '</td>' +
             '<td style="white-space:nowrap;">' + tierBadge + ' ' + trBadge + '</td>' +
             '<td style="font-family:var(--gc-font-mono);font-size:0.76rem;">' + esc(e.latencyMs) + 'ms</td>' +
             '<td style="font-family:var(--gc-font-mono);font-size:0.76rem;">' + fmtNum(e.tokensIn) + '/' + fmtNum(e.tokensOut) + '</td>' +
@@ -1554,6 +1566,14 @@ let latestData = null;
         if (paidBar) paidBar.style.width = "0%";
         paidSub.textContent = "All paid API models blocked pre-flight (HTTP 403)";
       }
+      const charges = d.unexpectedCharges || [];
+      if (charges.length > 0) {
+        policyBadge.textContent = "MONEY WAS CHARGED • " + charges.length + (charges.length === 1 ? " MODEL" : " MODELS") + " STOPPED";
+        policyBadge.className = "badge danger";
+        if (!pb.enabled) paidVal.textContent = "$" + pb.spentTodayUsd.toFixed(4);
+        paidSub.textContent = charges.length + (charges.length === 1 ? " free model" : " free models") + " named a cost: stopped, see Providers";
+      }
+      paidVal.classList.toggle("charged", charges.length > 0);
 
       const used = d.cloudflare.neuronsUsedToday;
       const cap = d.cloudflare.neuronWatermarkCap;
@@ -1624,6 +1644,8 @@ let latestData = null;
         if (p.configured) {
           if (p.quotaExhaustedUntilReset) {
             badge = '<span class="badge danger">DAILY CAP REACHED</span>';
+          } else if (p.stoppedModels > 0) {
+            badge = '<span class="badge danger">COST STOP ' + esc(p.stoppedModels) + '/' + esc(p.models.length) + '</span>';
           } else if (p.cooldownRemainingSec > 0) {
             const liveCd = fmtCountdownMs(p.nextResetAtMs, nowMs) || (p.cooldownRemainingSec + "s");
             badge = '<span class="badge copper">COOLDOWN ' + esc(liveCd) + '</span>';
@@ -1655,6 +1677,7 @@ let latestData = null;
             esc(p.lastUsedModel) +
             '</code></div>';
         }
+        modelCell += renderStoppedForCharge(p, d.unexpectedCharges);
         modelCell += renderOutOfService(p, nowMs);
         const sameRingModel = p.activeCodingModel === p.activePatrolModel;
         if (sameRingModel && p.activeCodingModel) {
@@ -1705,7 +1728,7 @@ let latestData = null;
               const link = p.signupUrl ? ' <a href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Sign up</a>' : '';
               return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">— run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect' + link + '</span></div>';
             }
-            return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span>' + renderOutOfService(p, nowMs) + '</div>';
+            return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span>' + renderStoppedForCharge(p, d.unexpectedCharges) + renderOutOfService(p, nowMs) + '</div>';
           }).join("");
           return '<div class="provider-group"><div class="provider-group-title ' + cls + '">' + esc(label) + '</div>' + items + '</div>';
         };

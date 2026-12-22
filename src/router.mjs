@@ -27,7 +27,7 @@ import {
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
-import { reportedChargeUsd, StreamMeter } from "./stream-usage.mjs";
+import { readWholeAnswer, reportedChargeUsd, StreamMeter, usageOf } from "./stream-usage.mjs";
 import {
   CostlyFieldError,
   costlyPart,
@@ -42,6 +42,7 @@ import {
   REFUSAL_STATUSES,
   describeRefusal,
   formatRefusalStep,
+  gatewayMissedKey,
   readErrorBody,
   requestQuoteTest,
   saysModelLimit,
@@ -197,6 +198,11 @@ function buildUpstreamHeaders(provider, env, useGateway) {
     if (cfToken.length > 0) {
       headers["cf-aig-authorization"] = `Bearer ${cfToken}`;
     }
+    // Without this, a gateway that does not recognise the provider's key pays with the account's Cloudflare credits,
+    // and no answer would say so. It then answers 400 instead, see gatewayMissedKey(). Workers AI takes no provider
+    // key, so there it changes nothing. Source, read 2026-12-22:
+    // developers.cloudflare.com/ai-gateway/features/unified-billing/ (gfr-mel).
+    headers["cf-aig-no-wholesale"] = "true";
   }
   return headers;
 }
@@ -386,6 +392,7 @@ export function buildStatusPayload(
       };
     });
     const refusedModels = problems.filter((r) => r.providerId === p.id).length;
+    const stoppedModels = modelStatuses.filter((m) => m.stoppedForCharge).length;
     const activeCooldownMin =
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
@@ -437,6 +444,7 @@ export function buildStatusPayload(
       // Refusals that do not end by themselves: a problem to solve, not a rest.
       needsAction: refusedModels > 0,
       refusedModels,
+      stoppedModels, // free models that named a cost, see unexpectedCharges
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
@@ -668,6 +676,12 @@ export async function handleChatCompletions({
   const cfNeuronsToReserve = (model) => estimateCloudflareNeurons(model, cfBudget.tokensIn, cfBudget.tokensOut);
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
+  const everDropped = new Set(); // fields that at least one provider did not get
+  let errorCostUsd = 0; // what error answers of free models named as their cost
+  const errorHeaders = (dropped) => ({
+    "x-gc-cost-usd": errorCostUsd.toFixed(6),
+    ...(dropped.length > 0 ? { "x-gc-dropped-fields": dropped.join(", ").slice(0, 512) } : {}),
+  });
   let networkAttempts = 0;
 
   // A client that leaves is no provider failure: stop the upstream request and try nobody else.
@@ -683,11 +697,16 @@ export async function handleChatCompletions({
   // The provider's own reason for a 401/402/403/404: never a key, an account id or the user's text.
   const quotesRequest = requestQuoteTest(body.messages);
   let refusalReadMsLeft = refusalReadBudgetMs;
-  const readRefusal = async (upstreamResp, controller, provider, model, viaGateway) => {
+  const readErrorText = async (upstreamResp, controller) => {
     const startedMs = performance.now();
     const waitMs = Math.min(MAX_BODY_WAIT_MS, refusalReadMsLeft);
     const errorBody = await readErrorBody(upstreamResp, controller, { waitMs });
     refusalReadMsLeft -= performance.now() - startedMs;
+    return errorBody;
+  };
+  const readRefusal = async (upstreamResp, controller, provider, model, viaGateway, noteErrorCost) => {
+    const errorBody = await readErrorText(upstreamResp, controller);
+    noteErrorCost(errorBody.text, viaGateway);
     return describeRefusal({
       status: upstreamResp.status,
       bodyText: errorBody.text,
@@ -817,6 +836,7 @@ export async function handleChatCompletions({
       tier: resolved.allowPaid ? "paid-api" : "free",
       attempts: networkAttempts,
       failoverTrail,
+      droppedFields: r.dropped,
       rationale: `The request was turned down by ${models} of the ring, so it was not sent to more. No model rests for it.`,
     });
     res.writeHead(r.status, {
@@ -825,7 +845,7 @@ export async function handleChatCompletions({
       "x-gc-model": r.modelId,
       "x-gc-attempts": String(networkAttempts),
       "x-gc-failover-trail": trailForHeader(failoverTrail),
-      "x-gc-cost-usd": "0.000000",
+      ...errorHeaders(r.dropped),
     });
     res.end(text);
   };
@@ -1030,6 +1050,29 @@ export async function handleChatCompletions({
       return `; WARNING: the provider named a cost of $${costUsd} for this free model, which is now stopped`;
     };
 
+    // An error answer that names a cost: the money is booked and the model stopped, as after a normal answer.
+    const noteErrorCost = (text, viaCfGateway) => {
+      if (isPaid || !text) return;
+      const { chargedUsd, model: answeredBy } = readWholeAnswer(text, chargeOptions);
+      if (!(chargedUsd > 0)) return;
+      errorCostUsd += chargedUsd;
+      ledger.recordPartialUse({ costUsd: chargedUsd });
+      failoverTrail.push(`${actualComposite}:error-answer-named-a-cost($${chargedUsd})`);
+      recordAudit({
+        status: "error",
+        errorCode: "FREE_MODEL_CHARGED_MONEY",
+        providerId: provider.id,
+        modelId: model.id,
+        trainsOnData: Boolean(provider.trainsOnData),
+        viaCfGateway,
+        attempts: networkAttempts,
+        costUsd: chargedUsd,
+        failoverTrail,
+        droppedFields: dropped,
+        rationale: `${actualComposite} answered with an error${stopIfCharged(chargedUsd, answeredBy)}`,
+      });
+    };
+
     // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
     const endBroken = ({ errorCode, reason, meter = null, useGateway }) => {
       const byClient = errorCode === "CLIENT_DISCONNECTED";
@@ -1060,6 +1103,7 @@ export async function handleChatCompletions({
         neuronsDelta,
         costUsd,
         failoverTrail,
+        droppedFields: dropped,
         rationale:
           (byClient
             ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.`
@@ -1070,12 +1114,14 @@ export async function handleChatCompletions({
     };
     let rejected = false; // this model turned the request down
     const { fields, dropped } = isPaid ? { fields: body, dropped: [] } : freeRequestFields(provider.id, body);
+    for (const name of dropped) everDropped.add(name);
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
       const modesToTry = tryGatewayFirst ? [true, false] : [false];
       let usageOptionRefused = false;
 
       for (const useGateway of modesToTry) {
+        if (!isPaid && ledger.isStoppedForCharge(provider.id, model.id)) break; // the try before this one cost money
         networkAttempts += 1;
         const modelTrainsOnData = isPaid ? false : Boolean(provider.trainsOnData);
         const inflightRationale = buildRoutingRationale({
@@ -1110,8 +1156,8 @@ export async function handleChatCompletions({
         ).replace(/\/+$/, "");
         const targetUrl = `${baseUrl}/chat/completions`;
         const upstreamHeaders = buildUpstreamHeaders(provider, env, useGateway);
-        const sanitizedMessages = Array.isArray(body.messages)
-          ? body.messages.map((m) => {
+        const sanitizedMessages = Array.isArray(fields.messages)
+          ? fields.messages.map((m) => {
               if (!m || typeof m !== "object") return m;
               if (
                 provider.id === "google" ||
@@ -1139,7 +1185,7 @@ export async function handleChatCompletions({
               }
               return m;
             })
-          : body.messages;
+          : fields.messages;
 
         const payloadObj = {
           ...fields,
@@ -1148,7 +1194,8 @@ export async function handleChatCompletions({
         };
         if (
           provider.id === "google" &&
-          !payloadObj.reasoning_effort
+          !payloadObj.reasoning_effort &&
+          !payloadObj.extra_body?.google?.thinking_config // Google does not take the two together
         ) {
           payloadObj.reasoning_effort = "low";
         } else if (
@@ -1241,7 +1288,7 @@ export async function handleChatCompletions({
             (upstreamResp.status === 401 && provider.id !== "cloudflare"))
         ) {
           ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
-          const gwRefusal = await readRefusal(upstreamResp, controller, provider, model, true);
+          const gwRefusal = await readRefusal(upstreamResp, controller, provider, model, true, noteErrorCost);
           failoverTrail.push(
             `${provider.id}/cf-gateway:${formatRefusalStep(gwRefusal)}-fallback-direct`
           );
@@ -1255,6 +1302,7 @@ export async function handleChatCompletions({
           } catch {
             // ignore
           }
+          noteErrorCost(errBody, useGateway);
           if (
             provider.id === "cloudflare" &&
             (errBody.includes("10,000 neurons") || errBody.includes("4006"))
@@ -1292,13 +1340,14 @@ export async function handleChatCompletions({
         }
 
         if (upstreamResp.status >= 500) {
+          if (!isPaid) noteErrorCost((await readErrorText(upstreamResp, controller)).text, useGateway);
           ledger.markCooldown(provider.id, model.id, 30, `http-${upstreamResp.status}`);
           failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
           break;
         }
 
         if (REFUSAL_STATUSES.has(upstreamResp.status)) {
-          const refusal = await readRefusal(upstreamResp, controller, provider, model, useGateway);
+          const refusal = await readRefusal(upstreamResp, controller, provider, model, useGateway, noteErrorCost);
           if (clientGone) {
             // The body was cut on this side: what it says is not the provider's reason.
             endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
@@ -1317,6 +1366,12 @@ export async function handleChatCompletions({
 
         if (!upstreamResp.ok) {
           const errText = await upstreamResp.text();
+          noteErrorCost(errText, useGateway);
+          if (useGateway && provider.id !== "cloudflare" && gatewayMissedKey(upstreamResp.status, errText)) {
+            ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+            failoverTrail.push(`${provider.id}/cf-gateway:http-400(code=2044 provider-key-not-seen)-fallback-direct`);
+            continue;
+          }
           if (
             upstreamResp.status === 400 &&
             /valid API key|API_KEY_INVALID/i.test(errText)
@@ -1359,6 +1414,7 @@ export async function handleChatCompletions({
               modelId: model.id,
               status: upstreamResp.status,
               text: errText,
+              dropped,
               modelLimit: saysModelLimit(upstreamResp.status, errText, hasMedia),
             });
             failoverTrail.push(
@@ -1370,11 +1426,24 @@ export async function handleChatCompletions({
             }
             break;
           }
+          recordAudit({
+            status: "error",
+            errorCode: "REQUEST_REJECTED",
+            providerId: provider.id,
+            modelId: model.id,
+            tier: isPaid ? "paid-api" : "free",
+            trainsOnData: modelTrainsOnData,
+            viaCfGateway: useGateway,
+            attempts: networkAttempts,
+            failoverTrail,
+            droppedFields: dropped,
+            rationale: `${actualComposite} turned the request down with HTTP ${upstreamResp.status}.`,
+          });
           res.writeHead(upstreamResp.status, {
             "content-type": "application/json",
             "x-gc-provider": provider.id,
             "x-gc-model": model.id,
-            "x-gc-cost-usd": "0.000000",
+            ...errorHeaders(dropped),
           });
           res.end(errText);
           return;
@@ -1522,6 +1591,7 @@ export async function handleChatCompletions({
             neuronsDelta: actualNeurons,
             costUsd: streamCostUsd,
             failoverTrail,
+            droppedFields: dropped,
             rationale: streamRationale,
             selection: auditSelection,
           });
@@ -1547,7 +1617,7 @@ export async function handleChatCompletions({
         try {
           const parsed = JSON.parse(rawText);
           answeredBy = parsed?.model;
-          chargedUsd = freeCharge(reportedChargeUsd(parsed?.usage, chargeOptions));
+          chargedUsd = freeCharge(reportedChargeUsd(usageOf(parsed), chargeOptions));
           if (parsed && parsed.usage) {
             tokensIn = Number(parsed.usage.prompt_tokens) || tokensIn;
             tokensOut = Number(parsed.usage.completion_tokens) || tokensOut;
@@ -1556,7 +1626,13 @@ export async function handleChatCompletions({
             }
           }
         } catch {
-          // Keep estimates if non-JSON body
+          // A stream, although none was asked for: its figures count too. Anything else keeps the estimates.
+          const meter = readWholeAnswer(rawText, chargeOptions);
+          answeredBy = meter.model;
+          chargedUsd = freeCharge(meter.chargedUsd);
+          tokensIn = meter.usage?.tokensIn || tokensIn;
+          tokensOut = meter.usage?.tokensOut || tokensOut;
+          reportedCostUsd = meter.usage?.costUsd ?? null;
         }
 
         const actualCostUsd = isPaid
@@ -1612,6 +1688,7 @@ export async function handleChatCompletions({
           neuronsDelta: actualNeurons,
           costUsd: actualCostUsd,
           failoverTrail,
+          droppedFields: dropped,
           rationale: finalRationale,
           selection: auditSelection,
         });
@@ -1678,13 +1755,14 @@ export async function handleChatCompletions({
     errorCode: exhaustedCode,
     attempts: networkAttempts,
     failoverTrail,
+    droppedFields: [...everDropped],
     rationale: exhaustedMessage,
   });
 
   // All candidates exhausted or skipped
   res.writeHead(503, {
     "content-type": "application/json",
-    "x-gc-cost-usd": "0.000000",
+    ...errorHeaders([...everDropped]),
     "x-gc-tolerance": effectiveTolerance,
     "x-gc-rationale": sanitizeHeaderAscii(exhaustedMessage),
   });
@@ -1698,6 +1776,7 @@ export async function handleChatCompletions({
         rationale: exhaustedMessage,
         requestedModel,
         failoverTrail,
+        droppedFields: [...everDropped],
       },
     })
   );

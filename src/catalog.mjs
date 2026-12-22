@@ -729,11 +729,15 @@ export function billedModelReason(m) {
   return `${why} (${m.source}, ${m.checkedOn}).`;
 }
 
+// True for an id that can stand for more than one model: '@preset' names a preset, which may hold a paid model, and a
+// comma or a line break could start a second id. Cloudflare's own ids begin with '@cf/'.
+export const isCompoundModelId = (modelId) => /@preset|[,\s\u0000-\u001f]/i.test(String(modelId || "").trim());
+
 // The id under which a model may be added as $0, or null when it may not. For a model in the `ids` of
 // FREE_ONLY_MODELS that is the id as the price page writes it, whatever spelling was given.
 export function addableModelId(providerId, modelId) {
   const id = String(modelId || "").trim();
-  if (!id || findBilledModel(providerId, id)) return null;
+  if (!id || isCompoundModelId(id) || findBilledModel(providerId, id)) return null;
   const freeOnly = FREE_ONLY_MODELS[providerId];
   if (!freeOnly) return id;
   // One suffix only: 'x:online:free' could switch on a web search, which is charged.
