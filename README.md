@@ -87,9 +87,9 @@ Pass a quality-loss tolerance class on any call via `x-gc-tolerance: critical|st
 
 - Pass `hours=24` (or `since=<ISO time or epoch ms>`) to count a whole time window. The router then reads back as far as the window needs, through the rotated `freerouter-audit.jsonl.1` too, however many requests that is.
 - Without a window it reads only the latest 5000 records (across rotation), as before.
-- Every response has a `coverage` object. `coverage.complete` is `false` when the count may be missing records, and `coverage.reason` says why: `scan_limit` (no window was given and older records were not read) or `rotated` (the log keeps one rotated file, and records of the window older than it are gone). `coverage.note` says the same in one plain sentence; it is `null` when the count is complete.
+- Every response has a `coverage` object. `coverage.complete` is `false` when the count may be missing records, and `coverage.reason` says why: `scan_limit` (no window was given and older records were not read) or `rotated` (the log keeps one rotated file, and records of the window older than it are gone). `coverage.note` says the same in one plain sentence, and names damaged lines (`coverage.skippedLines`) that could not be counted; it is `null` when there is nothing to say.
 - `totalMatched` is the count; `entries` holds at most `limit` (≤ 1000) of the newest matches.
-- A bad `hours` or `since`, or both at once, returns `400` with code `invalid_audit_window`.
+- A bad `hours` or `since` (also a time before 2020 or after tomorrow, such as seconds in place of milliseconds), or both at once, returns `400` with code `invalid_audit_window`.
 
 The CLI takes the same window: `node src/cli.mjs audit --hours 24 --project <rig>`.
 

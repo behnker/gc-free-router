@@ -7577,6 +7577,110 @@ test("177. V2: above the context limit, three providers that name another fault 
   assert.equal(served.r.status, 200);
 });
 
+const auditLine = (atMs, over = {}) => JSON.stringify({ atMs, at: new Date(atMs).toISOString(), project: "p", status: "ok", ...over });
+function auditFile(t, lines, rotated = null) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-aa2-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "audit.jsonl");
+  fs.writeFileSync(file, lines.map((l) => `${l}\n`).join(""));
+  if (rotated) fs.writeFileSync(`${file}.1`, rotated.map((l) => `${l}\n`).join(""));
+  return file;
+}
+
+test("178. G1, G2, G4: a wrong time hides nothing, and lines that cannot be counted are named", async (t) => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const H = 3600 * 1000;
+  const now = Date.now();
+  const day = { sinceMs: now - 24 * H };
+  const older = (n) => Array.from({ length: n }, (_, i) => auditLine(now - 48 * H + i));
+  const count = (file, filter = day) => new AuditStore(file).query(filter);
+
+  // One record, and 49 in a row, with a time of 1970.
+  for (const wrong of [1, 49]) {
+    const lines = [...older(60), auditLine(now - 3 * H), auditLine(now - 2 * H), ...Array(wrong).fill(auditLine(1000)), auditLine(now - H)];
+    const r = count(auditFile(t, lines, older(3)));
+    assert.deepEqual([r.totalMatched, r.coverage.complete, r.coverage.skippedLines], [3, true, wrong]);
+    assert.match(r.coverage.note, new RegExp(`^Not counted: ${wrong} lines? of the audit log`));
+  }
+  // Damaged lines, and lines that are JSON but no record. Those before the window do not matter.
+  const odd = ["null", "7", '"text"', "[1]", '{"cut', '{"project":"p"}'];
+  const lines = ["{", older(1)[0], "{", older(1)[0], auditLine(now - 2 * H), ...odd, auditLine(now - H)];
+  const r = count(auditFile(t, lines));
+  assert.deepEqual([r.totalMatched, r.coverage.complete, r.coverage.reason, r.coverage.skippedLines], [2, true, null, 6]);
+  assert.match(r.coverage.note, /^Not counted: 6 lines of the audit log/);
+  // Without a window: no failure, and a record without a time counts.
+  const all = count(auditFile(t, lines), {});
+  assert.deepEqual([all.totalMatched, all.coverage.skippedLines], [5, 7]);
+  // A partial count says both.
+  const partial = count(auditFile(t, [auditLine(now - H), "{"], [auditLine(now - 2 * H)]));
+  assert.match(partial.coverage.note, /^Partial: .* Not counted: 1 line of /);
+  // Nothing wrong: no note.
+  assert.equal(count(auditFile(t, [...older(2), auditLine(now - H)])).coverage.note, null);
+});
+
+test("179. G3: a start in seconds, before 2020 or after tomorrow is a 400, also over HTTP", async (t) => {
+  const { parseAuditWindow } = await import("../src/audit.mjs");
+  const now = Date.parse("2026-12-22T12:00:00Z");
+  for (const since of [String(now / 1000), "0", "1e3", "99999999999999999999", "2019-12-31", "2026-12-24T12:00:00Z", String(now * 1000)]) {
+    assert.throws(() => parseAuditWindow({ since }, now), (e) => e.statusCode === 400 && e.code === "invalid_audit_window", since);
+  }
+  for (const since of ["2020-01-01", "2026-12-23T11:00:00Z", String(now - 1000)]) assert.ok(parseAuditWindow({ since }, now) > 0, since);
+  const rig = await spreadRig(t);
+  for (const since of [Math.floor(Date.now() / 1000), "99999999999999999999"]) {
+    assert.equal((await fetch(`http://127.0.0.1:${rig.port}/v1/audit?since=${since}`)).status, 400);
+  }
+});
+
+test("180. G5: the audit log is read once, then only what was added; another file is read anew", async (t) => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const now = Date.now();
+  const line = (n) => auditLine(now - 10000 + n, { job: `j${n}` });
+  const file = auditFile(t, [0, 1, 2].map(line), [auditLine(now - 90000, { job: "rotated" })]);
+  const store = new AuditStore(file);
+  const jobs = () => store.readAll().map((r) => r.job).join();
+  let bytes = 0;
+  const { readSync } = fs;
+  fs.readSync = (...args) => {
+    const got = readSync(...args);
+    bytes += got;
+    return got;
+  };
+  t.after(() => (fs.readSync = readSync));
+  assert.equal(jobs(), "rotated,j0,j1,j2");
+  const whole = fs.statSync(file).size;
+  assert.ok(bytes > whole);
+  bytes = 0;
+  assert.equal(jobs(), "rotated,j0,j1,j2");
+  assert.equal(store.query({ sinceMs: now - 60000 }).totalMatched, 3, "another window, the same lines");
+  assert.equal(bytes, 0, "nothing changed, nothing read");
+
+  fs.appendFileSync(file, `${line(3)}\n`);
+  assert.equal(jobs(), "rotated,j0,j1,j2,j3");
+  assert.ok(bytes > 0 && bytes <= line(3).length + 1 + 256, `${bytes} bytes for one more line`);
+  // A line that is caught half written, with a character cut in two, is read again when it is whole.
+  const wide = Buffer.from(`${auditLine(now, { job: "漢" })}\n`);
+  const middle = wide.indexOf(Buffer.from("漢")) + 1;
+  fs.appendFileSync(file, wide.subarray(0, middle));
+  assert.equal(jobs(), "rotated,j0,j1,j2,j3");
+  assert.equal(store.scan().coverage.skippedLines, 1);
+  fs.appendFileSync(file, wide.subarray(middle));
+  assert.equal(jobs(), "rotated,j0,j1,j2,j3,漢");
+  assert.equal(store.scan().coverage.skippedLines, 0);
+
+  // Written anew in place, longer than before; shorter; rotated; gone.
+  fs.writeFileSync(file, Array.from({ length: 30 }, (_, i) => `${line(100 + i)}\n`).join(""));
+  assert.match(jobs(), /^rotated,j100,.*,j129$/);
+  fs.writeFileSync(file, `${line(7)}\n`);
+  assert.equal(jobs(), "rotated,j7");
+  fs.renameSync(file, `${file}.1`);
+  store.append({ atMs: now, job: "new" });
+  assert.equal(jobs(), "j7,new");
+  fs.rmSync(file);
+  assert.equal(jobs(), "j7");
+  store.append({ atMs: now, job: "again" });
+  assert.equal(jobs(), "j7,again");
+});
+
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
   assert.deepEqual(outsideCalls, []);
   assert.deepEqual(liveRouterCalls(), []);
