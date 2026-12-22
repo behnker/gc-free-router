@@ -6,26 +6,41 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { boxArgs, boxAvailable, plainEnv } from "./sandbox.mjs";
 
 const OUTPUT_LIMIT = 200_000;
 
-// Runs a program without a shell. Resolves with its code, its output (cut to a limit)
-// and whether it was stopped for taking too long; never rejects for a failing program.
-export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input } = {}) {
+// Runs a program without a shell, in a process group of its own. Resolves with its code,
+// its output (cut to a limit) and whether it was stopped for taking too long; never
+// rejects for a failing program. At the time limit the whole group is killed, so the
+// programs it started (rustc under cargo, the native tsc and esbuild under their Node
+// shims) stop too. With `box` ({ keep, limits }), it runs in the box of sandbox.mjs,
+// whose PID namespace dies with it; `env` is then required.
+export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input, box } = {}) {
   return new Promise((resolve) => {
     let out = "";
     let err = "";
     let timedOut = false;
     let child;
+    if (box && !boxAvailable()) {
+      resolve({ code: null, out: "", err: "user namespaces (unshare) are not available, so the sandbox cannot be made", timedOut: false, missing: true, boxMissing: true });
+      return;
+    }
+    if (box && !env) throw new Error("a boxed program needs its own environment");
+    const line = box ? boxArgs([cmd, ...args], { keep: box.keep, cwd, limits: box.limits }) : [cmd, ...args];
     try {
-      child = spawn(cmd, args, { cwd, env: env || process.env, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(line[0], line.slice(1), { cwd: box ? "/" : cwd, env: env || process.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
     } catch (e) {
       resolve({ code: null, out: "", err: e.message, timedOut: false, missing: true });
       return;
     }
+    const killAll = () => {
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* gone */ }
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killAll();
     }, timeoutMs);
     child.stdout.on("data", (c) => { if (out.length < OUTPUT_LIMIT) out += c; });
     child.stderr.on("data", (c) => { if (err.length < OUTPUT_LIMIT) err += c; });
@@ -35,6 +50,8 @@ export function run(cmd, args, { cwd, timeoutMs = 120_000, env, input } = {}) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      // nothing it started may outlive it
+      if (child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch { /* none left */ }
       resolve({ code, out, err, timedOut });
     });
     child.stdin.on("error", () => {});
@@ -84,19 +101,29 @@ export function findNpm() {
   return npm;
 }
 
-// The tools of each stage. A stage whose tools are missing sends no request.
-export function missingTools(stage, found = { chrome: findChrome(), ffmpeg: findFfmpeg(), cargo: findCargo() }) {
-  const need = { build: ["chrome", "cargo"], showcase: ["chrome", "cargo"], video: ["chrome", "ffmpeg"], promo: ["chrome", "ffmpeg"] }[stage] || [];
-  const names = { chrome: "headless Chrome (~/.cache/hyperframes/chrome or GC_MODEL_TEST_CHROME)", ffmpeg: "ffmpeg and ffprobe (/usr/bin or GC_MODEL_TEST_FFMPEG)", cargo: "Rust's cargo (~/.cargo/bin or GC_MODEL_TEST_CARGO)" };
-  return need.filter((t) => !found[t]).map((t) => names[t]);
+// The tools of each stage. A stage whose tools are missing sends no request. "box" is
+// the sandbox of sandbox.mjs (user namespaces), which every stage that runs model code
+// outside the browser needs.
+export function missingTools(stage, found = { chrome: findChrome(), ffmpeg: findFfmpeg(), cargo: findCargo(), box: boxAvailable() }) {
+  const need = { build: ["chrome", "cargo", "box"], showcase: ["chrome", "cargo", "box"], test: ["box"], video: ["chrome", "ffmpeg"], promo: ["chrome", "ffmpeg"] }[stage] || [];
+  const names = { chrome: "headless Chrome (~/.cache/hyperframes/chrome or GC_MODEL_TEST_CHROME)", ffmpeg: "ffmpeg and ffprobe (/usr/bin or GC_MODEL_TEST_FFMPEG)", cargo: "Rust's cargo (~/.cargo/bin or GC_MODEL_TEST_CARGO)", box: "user namespaces for the sandbox (unshare, prlimit and setpriv from util-linux)" };
+  const has = (t) => (t === "box" && !("box" in found) ? boxAvailable() : Boolean(found[t]));
+  return need.filter((t) => !has(t)).map((t) => names[t]);
 }
 
 // Runs a script written by a model with Node's permission model: it may read only the
 // given folder, may write nothing, and has no network, child processes, workers or addons.
+// Around that, the box of sandbox.mjs: it sees no file of the user but that folder (read
+// only), can signal no process outside, has no network namespace to leave, and has
+// limits on memory, CPU time, processes and file size.
+export const SANDBOX_NODE_LIMITS = { memoryBytes: 1024 ** 3, cpuSeconds: 60, processes: 64, fileBytes: 16 * 1024 ** 2, openFiles: 256 };
+
 export function runSandboxedNode(dir, args, { timeoutMs = 30_000 } = {}) {
   const real = fs.realpathSync(dir);
-  const env = { PATH: process.env.PATH, HOME: real, NODE_OPTIONS: "", NO_COLOR: "1" };
-  return run(process.execPath, ["--permission", `--allow-fs-read=${real}`, "--disallow-code-generation-from-strings", ...args], { cwd: real, timeoutMs, env });
+  const env = plainEnv(real, { NODE_OPTIONS: "" });
+  return run(process.execPath, ["--permission", `--allow-fs-read=${real}`, "--disallow-code-generation-from-strings", ...args], {
+    cwd: real, timeoutMs, env, box: { keep: [{ path: real, write: false }], limits: SANDBOX_NODE_LIMITS },
+  });
 }
 
 // A version line of each tool, for the notes of a run.

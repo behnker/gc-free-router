@@ -1,5 +1,6 @@
 // The report of a run: results.json, summary.md and the blind judge packet.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { listAllAllowlistedModels } from "../catalog.mjs";
@@ -68,14 +69,27 @@ export function buildResultsJson(runDir, opts = {}) {
   const order = (m) => ((i) => (i < 0 ? 1e9 : i))((meta.models || []).indexOf(m.model));
   models.sort((a, b) => order(a) - order(b) || a.model.localeCompare(b.model));
   const sources = readSources(runDir);
-  return {
+  return withoutHome({
     run_id: opts.runId ?? meta.runId ?? null,
     generated_at: new Date().toISOString(),
     out_dir: runDir,
     fixture_revision: Object.fromEntries(FIXTURE_IDS.map((id) => [id, loadFixture(id).revision ?? null])),
     sources: sources ? sources.map(({ id, kind, url, available, httpStatus, error, fetchedAt }) => ({ id, kind, url, available, httpStatus, error: error || null, fetchedAt })) : null,
     models,
+  }, opts.home);
+}
+
+// Every text of the results with the user's home folder written as "~" (tool output
+// names files under it), so that what is shown from a run does not hold the user name.
+export function withoutHome(value, home = os.homedir()) {
+  if (!home || home === "/") return value;
+  const walk = (v) => {
+    if (typeof v === "string") return v.split(home).join("~");
+    if (Array.isArray(v)) return v.map(walk);
+    if (isObject(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
   };
+  return walk(value);
 }
 
 // ---------- judge scores ----------

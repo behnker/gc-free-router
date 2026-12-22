@@ -1,6 +1,6 @@
 {
   "id": "design-v1",
-  "revision": 1,
+  "revision": 2,
   "stage": "design",
   "note": "Stage 4 of the model test set. Fixed input, the same for every model. The product facts are F1 to F9 of press-v1, copied here unchanged.",
   "brief": {
@@ -144,7 +144,8 @@
       "required_colour_roles: the share of the required roles that have at least one pair. Role names: case ignored, spaces and hyphens count as underscores.",
       "contrast: every stated pair is checked. A pair of a required role must reach the ratio of that role's size in required_colour_roles, whatever text_size it states; any other pair the ratio of its own text_size. A colour that is not #rrggbb fails its pair. The share of pairs that pass. No pair: 0.",
       "readable_type: body_px at least 16 and small_px at least 12, both numbers: all or nothing.",
-      "Ratios are WCAG 2.2 contrast ratios, not rounded before they are compared. check_samples gives known ratios, rounded to two decimals, for the tests."
+      "Ratios are WCAG 2.2 contrast ratios, not rounded before they are compared. check_samples gives known ratios, rounded to two decimals, for the tests.",
+      "Revision 2 (points unchanged): contrast is the smaller of the share of pairs that reach their ratio and the share of required roles whose pairs all reach it, so that extra easy pairs cannot hide a failing required role."
     ]
   }
 }

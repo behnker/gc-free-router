@@ -359,11 +359,15 @@ export class Runner {
         refusals += 1;
         const { code, trail } = routerError(raw);
         if (status === 503 && trail.some((t) => t === `${this.model}:http-404`)) notFound = true;
+        // the provider said it has no such model: waiting will not bring it back
+        if (notFound) {
+          const why = code || trail.length ? errorText({ code, message: trail.join(", ") }) : "";
+          fail(FAILED.notFound, `model not found at the provider: the provider answered HTTP 404 for ${this.model}, and the router said HTTP ${status}${why ? ` (${why})` : ""}`, { modelDown: true });
+        }
         if (waited + pause > MAX_WAIT_MS) {
           const why = code || trail.length ? errorText({ code, message: trail.join(", ") }) : "";
           const minutes = Math.round(waited / 60000);
           // a lasting 429 is a rate limit, not a model that is gone: the next stages are still asked
-          if (notFound) fail(FAILED.notFound, `model not found at the provider: the provider answered HTTP 404 for ${this.model}, and the router said HTTP ${status} for ${minutes} minutes${why ? ` (${why})` : ""}`, { modelDown: true });
           fail(FAILED.unavailable, `model unavailable: still HTTP ${status} after ${minutes} minutes of waiting${why ? ` (${why})` : ""}`, { modelDown: status === 503 });
         }
         waited += pause;

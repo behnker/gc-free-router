@@ -1,30 +1,57 @@
 // Headless Chrome through the DevTools protocol, with Node's own WebSocket.
 // No dependencies. The browser keeps its sandbox, starts with an empty profile in
 // a temporary folder, and can reach no host but 127.0.0.1: every other name fails
-// to resolve, and every request is recorded, so that a page that tries to load
-// anything from outside is seen.
+// to resolve. On top of that, Chrome itself refuses every request of the page that
+// does not go to the page's own address (Fetch.failRequest): navigations, meta refresh
+// and subresources alike, and every new window or tab (window.open) is closed before it
+// starts. Each refused request and window is recorded, so that a page that tries to
+// reach anything outside is seen.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
 const START_TIMEOUT_MS = 30_000;
+export const PROFILE_PREFIX = "gc-model-test-chrome-";
 const COMMAND_TIMEOUT_MS = 60_000;
 
 export class BrowserFailure extends Error {}
 
+// Every name but 127.0.0.1 fails to resolve; no background traffic of Chrome's own.
+export const CHROME_FLAGS = [
+  "--headless", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+  "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio",
+  "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--hide-scrollbars", "--force-color-profile=srgb",
+  "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+];
+
+let swept = false;
+
 export async function launchBrowser({ chrome, timeoutMs = START_TIMEOUT_MS } = {}) {
   if (!chrome) throw new BrowserFailure("no headless Chrome");
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "gc-model-test-chrome-"));
-  const child = spawn(chrome, [
-    "--headless", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
-    "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio",
-    "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--hide-scrollbars", "--force-color-profile=srgb",
-    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
-  const cleanup = () => {
+  if (!swept) {
+    swept = true;
+    removeStaleProfiles();
+  }
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+  const child = spawn(chrome, [`--user-data-dir=${profile}`, ...CHROME_FLAGS, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });
+  const exited = new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) resolve();
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  // Chrome and its helpers write the profile until they are gone: wait for the exit,
+  // then remove the folder, trying again for a moment; never throw from here.
+  // Chrome runs in a process group of its own, so its helpers (zygote, renderers, GPU)
+  // are killed with it.
+  const cleanup = async () => {
+    try { process.kill(-child.pid, "SIGKILL"); } catch { /* gone */ }
     try { child.kill("SIGKILL"); } catch { /* gone */ }
-    fs.rmSync(profile, { recursive: true, force: true });
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 10_000))]);
+    await new Promise((r) => setTimeout(r, 50));
+    try {
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch { /* left for removeStaleProfiles */ }
   };
   let wsUrl;
   try {
@@ -43,11 +70,39 @@ export async function launchBrowser({ chrome, timeoutMs = START_TIMEOUT_MS } = {
       child.on("exit", (code) => { clearTimeout(timer); reject(new BrowserFailure(`headless Chrome stopped at once (exit ${code}): ${err.slice(-300)}`)); });
     });
   } catch (e) {
-    cleanup();
+    await cleanup();
     throw e;
   }
-  const conn = await Connection.open(wsUrl).catch((e) => { cleanup(); throw new BrowserFailure(`cannot reach headless Chrome: ${e.message}`); });
+  let conn;
+  try {
+    conn = await Connection.open(wsUrl);
+  } catch (e) {
+    await cleanup();
+    throw new BrowserFailure(`cannot reach headless Chrome: ${e.message}`);
+  }
   return new Browser(conn, cleanup);
+}
+
+// Profile folders of this module that an earlier run left behind (a crash, a kill):
+// only names with its own prefix, and only those untouched for a day.
+export function removeStaleProfiles({ olderThanMs = 24 * 3600_000, dir = os.tmpdir() } = {}) {
+  let removed = 0;
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.startsWith(PROFILE_PREFIX));
+  } catch {
+    return 0;
+  }
+  for (const n of names) {
+    const p = path.join(dir, n);
+    try {
+      const st = fs.lstatSync(p);
+      if (!st.isDirectory() || st.uid !== process.getuid?.() || Date.now() - st.mtimeMs < olderThanMs) continue;
+      fs.rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      removed += 1;
+    } catch { /* in use or gone */ }
+  }
+  return removed;
 }
 
 class Connection {
@@ -106,22 +161,64 @@ class Browser {
   constructor(conn, cleanup) {
     this.conn = conn;
     this.cleanup = cleanup;
+    this.own = new Set();
+    this.pages = new Map();
+    this.closed = false;
+    // every target that this module did not open (a window.open, a popup, the first
+    // blank tab) is attached while it waits, recorded on the page that opened it, and
+    // closed before it can load anything
+    this.foreign = new Set();
+    conn.listeners.add((msg) => {
+      if (msg.method === "Fetch.requestPaused" && this.foreign.has(msg.sessionId)) {
+        this.conn.send("Fetch.failRequest", { requestId: msg.params.requestId, errorReason: "BlockedByClient" }, msg.sessionId, 5000).catch(() => {});
+        return;
+      }
+      if (msg.method !== "Target.attachedToTarget" || msg.sessionId) return;
+      const info = msg.params?.targetInfo || {};
+      if (this.own.has(info.targetId)) return;
+      const opener = this.pages.get(info.openerId);
+      if (opener) opener.refused.push(`a new ${info.type || "target"} was closed${info.url ? `: ${String(info.url).slice(0, 200)}` : ""}`);
+      // it waits for us: let it run with every request refused (the page that opened
+      // it is held until it runs), then close it
+      const sid = msg.params.sessionId;
+      this.foreign.add(sid);
+      (async () => {
+        await this.conn.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] }, sid, 5000).catch(() => {});
+        await this.conn.send("Runtime.runIfWaitingForDebugger", {}, sid, 5000).catch(() => {});
+        await this.conn.send("Target.closeTarget", { targetId: info.targetId }, undefined, 5000).catch(() => {});
+      })();
+    });
   }
 
   async newPage({ width = 1280, height = 720, origin } = {}) {
+    if (!origin) throw new Error("a page needs the address it may load from");
     const { targetId } = await this.conn.send("Target.createTarget", { url: "about:blank" });
+    this.own.add(targetId);
     const { sessionId } = await this.conn.send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(this.conn, sessionId, origin);
+    this.pages.set(targetId, page);
+    await page.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await Promise.all(["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].map((m) => page.send(m)));
+    await this.conn.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
     await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     return page;
   }
 
   async close() {
+    if (this.closed) return;
+    this.closed = true;
     try { await this.conn.send("Browser.close", {}, undefined, 5000); } catch { /* already gone */ }
     this.conn.close();
-    this.cleanup();
+    await this.cleanup();
   }
+}
+
+// Whether a page with this origin may request this URL: only its own address, and the
+// URLs a browser makes up itself.
+export function requestAllowed(url, origin) {
+  const u = String(url);
+  if (/^(?:data|blob|about):/i.test(u)) return true;
+  return u === origin || u.startsWith(`${origin}/`);
 }
 
 class Page {
@@ -130,12 +227,20 @@ class Page {
     this.consoleErrors = [];
     this.exceptions = [];
     this.outside = [];
+    this.refused = [];
     this.failed = [];
     this.loaded = null;
     conn.listeners.add((msg) => {
       if (msg.sessionId !== sessionId) return;
       const p = msg.params || {};
-      if (msg.method === "Runtime.consoleAPICalled" && (p.type === "error" || p.type === "assert")) {
+      if (msg.method === "Fetch.requestPaused") {
+        const url = p.request?.url || "";
+        if (requestAllowed(url, this.origin)) this.send("Fetch.continueRequest", { requestId: p.requestId }).catch(() => {});
+        else {
+          this.refused.push(`${p.resourceType || "request"} ${url.slice(0, 200)}`);
+          this.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
+        }
+      } else if (msg.method === "Runtime.consoleAPICalled" && (p.type === "error" || p.type === "assert")) {
         this.consoleErrors.push((p.args || []).map((a) => a.value ?? a.description ?? a.type).join(" ").slice(0, 300));
       } else if (msg.method === "Runtime.exceptionThrown") {
         const d = p.exceptionDetails || {};
@@ -144,7 +249,7 @@ class Page {
         this.consoleErrors.push(`${p.entry.source}: ${p.entry.text}`.slice(0, 300));
       } else if (msg.method === "Network.requestWillBeSent") {
         const url = p.request?.url || "";
-        if (this.origin && !url.startsWith(this.origin) && !/^(data|blob|about):/.test(url)) this.outside.push(url.slice(0, 200));
+        if (!requestAllowed(url, this.origin)) this.outside.push(url.slice(0, 200));
       } else if (msg.method === "Network.loadingFailed" && !p.canceled) {
         this.failed.push(`${p.errorText || "failed"}${p.blockedReason ? ` (${p.blockedReason})` : ""}`);
       } else if (msg.method === "Network.responseReceived" && p.response?.status >= 400) {
@@ -175,6 +280,45 @@ class Page {
     const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: timeoutMs }, timeoutMs + 5000);
     if (r.exceptionDetails) throw new BrowserFailure(`in the page: ${String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split("\n")[0]}`);
     return r.result.value;
+  }
+
+  // The same, in a world of its own (Page.createIsolatedWorld): it sees the page's DOM
+  // and styles, but none of the page's JavaScript, so the page cannot change what
+  // getComputedStyle, Range, document.fonts or elementsFromPoint answer here.
+  async evaluateIsolated(expression, { timeoutMs = 20_000, returnByValue = true } = {}) {
+    const contextId = await this.isolatedWorld();
+    const r = await this.send("Runtime.evaluate", { expression, contextId, awaitPromise: true, returnByValue, timeout: timeoutMs }, timeoutMs + 5000);
+    if (r.exceptionDetails) throw new BrowserFailure(`in the judge's world: ${String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split("\n")[0]}`);
+    return returnByValue ? r.result.value : r.result;
+  }
+
+  async isolatedWorld() {
+    const { frameTree } = await this.send("Page.getFrameTree");
+    const frameId = frameTree.frame.id;
+    if (this.world?.frameId === frameId && this.world.loaderId === frameTree.frame.loaderId) return this.world.contextId;
+    const { executionContextId } = await this.send("Page.createIsolatedWorld", { frameId, worldName: "gc-model-test-judge", grantUniveralAccess: false });
+    this.world = { frameId, loaderId: frameTree.frame.loaderId, contextId: executionContextId };
+    return executionContextId;
+  }
+
+  // The fonts Chrome really drew the text of each element with (CSS.getPlatformFontsForNode),
+  // for elements kept by the judge's world in a list named `listName`.
+  async drawnFonts(listName, count) {
+    await this.send("DOM.enable").catch(() => {});
+    await this.send("CSS.enable").catch(() => {});
+    await this.send("DOM.getDocument", { depth: 0 }).catch(() => {});
+    const out = [];
+    for (let i = 0; i < count; i += 1) {
+      try {
+        const r = await this.evaluateIsolated(`${listName}[${i}]`, { returnByValue: false });
+        const { nodeId } = await this.send("DOM.requestNode", { objectId: r.objectId });
+        const { fonts } = await this.send("CSS.getPlatformFontsForNode", { nodeId });
+        out.push((fonts || []).map((f) => ({ family: f.familyName, custom: Boolean(f.isCustomFont), glyphs: f.glyphCount })));
+      } catch {
+        out.push(null);
+      }
+    }
+    return out;
   }
 
   // Waits until the expression is true, checking every 100 ms.

@@ -1,6 +1,6 @@
 {
   "id": "build-v1",
-  "revision": 1,
+  "revision": 2,
   "stage": "build",
   "note": "Stage 5 of the model test set. The model fills the prepared project in build-v1/project (HTML, TypeScript, React, three.js and a small Rust module compiled to WebAssembly). Its packages are installed into a folder of the run, never into the router. The product facts are F1 to F9 of press-v1, copied here unchanged.",
   "project": "build-v1/project",
@@ -79,7 +79,8 @@
       "three_renders: createScene ended without an error, the canvas has a WebGL context, and the canvas area of the screenshot is not one flat colour.",
       "accessibility: 10 points, 2 less for each of the accessibility_rules that the page breaks, never below 0. text_contrast is the WCAG ratio of each text's colour on the nearest background colour behind it; text over the canvas or an image is not judged.",
       "size: dist/main.js at most bundle_bytes, dist/contrast.wasm at most wasm_bytes, index.html and src/styles.css together at most html_and_css_bytes. All three, or 0.",
-      "A layer that cannot be checked because the tools are missing is no score: the stage is not finished, and the answer is checked again on resume without a new request."
+      "A layer that cannot be checked because the tools are missing is no score: the stage is not finished, and the answer is checked again on resume without a new request.",
+      "Revision 2 (points unchanged): tsc, esbuild and cargo run in a sandbox (their own user, PID, mount and network namespace; only the project and the toolchain visible; a plain environment; limits). The bundle fails if esbuild read any file outside src/ and the installed packages. lib.rs is judged on its tokens: include!, include_str!, include_bytes!, env!, option_env!, macro_rules!, cfg_attr, asm!, global_asm!, #[path], extern crate and mod x; (a module in another file) are not allowed; inline modules are. The packages are installed with npm ci from package-lock.json. A page that requests anything outside its address, or opens a window, is refused by Chrome and loses page_loads."
     ]
   }
 }

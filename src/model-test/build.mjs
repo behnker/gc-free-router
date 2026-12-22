@@ -2,7 +2,9 @@
 // three.js and a Rust module compiled to WebAssembly). Each layer is compiled and
 // checked on its own, the page is opened in headless Chrome, and the score is a
 // pure function of the recorded checks.
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseHex } from "./colour.mjs";
@@ -11,7 +13,9 @@ import { fileFormatText, filesInAnswer } from "./files.mjs";
 import { decodePng } from "./png.mjs";
 import { scorecard } from "./scoring.mjs";
 import { serveFolder } from "./serve.mjs";
+import { plainEnv } from "./sandbox.mjs";
 import { findCargo, findChrome, findNpm, run, runSandboxedNode } from "./tools.mjs";
+import { importsOf, rustProblems } from "./lex.mjs";
 
 const FIXTURES = fileURLToPath(new URL("../../model-tests/fixtures/", import.meta.url));
 export const projectDir = (fixture) => path.join(FIXTURES, fixture.project);
@@ -79,45 +83,49 @@ export function htmlRules(html, css) {
   ].map(([rule, ok]) => ({ rule, ok }));
 }
 
-// Every module a TypeScript file asks for.
-export function importsOf(code) {
-  const s = String(code ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
-  const found = [];
-  for (const re of [/\bimport\s+(?:type\s+)?[^'"`;]*?\bfrom\s*["'`]([^"'`]+)["'`]/g, /\bimport\s*["'`]([^"'`]+)["'`]/g, /\bexport\s+[^'"`;]*?\bfrom\s*["'`]([^"'`]+)["'`]/g, /\bimport\s*\(\s*([^)]*)\)/g, /\brequire\s*\(\s*([^)]*)\)/g]) {
-    for (const m of s.matchAll(re)) found.push(m[1].trim().replace(/^["'`]|["'`]$/g, ""));
-  }
-  return found;
-}
+// Every module a TypeScript file asks for: see lex.mjs. The bundler's own list of the
+// files it read is checked again afterwards.
+export { importsOf };
 
 export function importAllowed(spec, allowed) {
   const s = spec.replace(/\.(?:tsx?|jsx?|mjs)$/, "");
-  return allowed.some((a) => (a.endsWith("/*") ? s.startsWith(a.slice(0, -1)) && !s.includes("..") : s === a));
+  if (/\\|%|\0/.test(s)) return false;
+  return allowed.some((a) => (a.endsWith("/*") ? s.startsWith(a.slice(0, -1)) && !s.split("/").includes("..") : s === a));
 }
 
-const RUST_BANNED = [
-  [/\binclude(?:_str|_bytes)?\s*!/, "include!"], [/\b(?:option_)?env\s*!/, "env!"], [/#\s*\[\s*path\b/, "#[path]"],
-  [/^\s*(?:pub\s+)?mod\s+\w+\s*;/m, "a mod declaration of another file"], [/\bextern\s+crate\b/, "extern crate"],
-];
-
-export const rustBanned = (code) => RUST_BANNED.filter(([re]) => re.test(String(code ?? "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""))).map(([, name]) => name);
+// What lib.rs may not use, found on its tokens (comments and strings taken out).
+export const rustBanned = (code) => rustProblems(code);
 
 // ---------- the packages, once per run ----------
 
 // Installs the prepared project's packages into <run>/toolchain/build-v1, never into
-// this project. Done once per run; every model of the run uses the same folder.
+// this project. Done once per run; every model of the run uses the same folder. The
+// lockfile of the fixture fixes every package, the nested ones too, with its hash
+// (npm ci); install scripts do not run; npm gets a plain environment and no ~/.npmrc.
 export async function ensureToolchain(runDir, fixture, { npm = findNpm(), timeoutMs = 600_000 } = {}) {
   const dir = path.join(runDir, "toolchain", fixture.id);
   const done = path.join(dir, "installed.json");
   const pkg = given(fixture, "package.json");
+  const lock = given(fixture, "package-lock.json");
   try {
     const info = JSON.parse(fs.readFileSync(done, "utf8"));
-    if (info.package_json === pkg && fs.existsSync(path.join(dir, "node_modules"))) return { dir, ...info };
+    if (info.package_json === pkg && info.lockfile_sha256 === sha256(lock) && fs.existsSync(path.join(dir, "node_modules"))) return { dir, ...info };
   } catch { /* not yet */ }
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "package.json"), pkg);
-  const r = await run(npm, ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"], { cwd: dir, timeoutMs });
-  if (r.code !== 0) return { dir, failed: `npm install failed${r.timedOut ? " (time limit)" : ""}: ${(r.err || r.out).slice(-500)}` };
+  fs.writeFileSync(path.join(dir, "package-lock.json"), lock);
+  fs.writeFileSync(path.join(dir, "user.npmrc"), "");
+  fs.writeFileSync(path.join(dir, "global.npmrc"), "");
+  const env = plainEnv(dir, {
+    PATH: `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`,
+    NPM_CONFIG_USERCONFIG: path.join(dir, "user.npmrc"), NPM_CONFIG_GLOBALCONFIG: path.join(dir, "global.npmrc"),
+    npm_config_cache: path.join(os.homedir(), ".npm"), npm_config_ignore_scripts: "true", npm_config_update_notifier: "false",
+  });
+  const r = await run(npm, ["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"], { cwd: dir, timeoutMs, env });
+  if (r.code !== 0) return { dir, failed: `npm ci failed${r.timedOut ? " (time limit)" : ""}: ${(r.err || r.out).slice(-500)}` };
+  const wrong = lockMismatch(dir, lock);
+  if (wrong.length) return { dir, failed: `the installed packages differ from the lockfile: ${wrong.slice(0, 5).join("; ")}` };
   const versions = Object.fromEntries(Object.keys(JSON.parse(pkg).devDependencies).map((name) => {
     try {
       return [name, JSON.parse(fs.readFileSync(path.join(dir, "node_modules", name, "package.json"), "utf8")).version];
@@ -125,9 +133,48 @@ export async function ensureToolchain(runDir, fixture, { npm = findNpm(), timeou
       return [name, null];
     }
   }));
-  const info = { package_json: pkg, versions, installed_at: new Date().toISOString() };
+  const info = { package_json: pkg, lockfile_sha256: sha256(lock), versions, installed_at: new Date().toISOString() };
   fs.writeFileSync(done, JSON.stringify(info, null, 2));
   return { dir, ...info };
+}
+
+const sha256 = (text) => crypto.createHash("sha256").update(text).digest("hex");
+
+// Every package of the lockfile is installed at its version, and nothing else is.
+export function lockMismatch(dir, lockText) {
+  const lock = JSON.parse(lockText);
+  const wrong = [];
+  const wanted = Object.entries(lock.packages || {}).filter(([k]) => k.startsWith("node_modules/"));
+  for (const [rel, info] of wanted) {
+    let got = null;
+    try {
+      got = JSON.parse(fs.readFileSync(path.join(dir, rel, "package.json"), "utf8")).version;
+    } catch { /* missing */ }
+    // optional packages for other systems are not installed here
+    if (got === null && info.optional) continue;
+    if (got !== info.version) wrong.push(`${rel.slice(13)} ${got ?? "missing"}, the lockfile has ${info.version}`);
+  }
+  const known = new Set(wanted.map(([k]) => k));
+  const walk = (base) => {
+    let names = [];
+    try {
+      names = fs.readdirSync(path.join(dir, base));
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      if (n.startsWith(".")) continue;
+      if (n.startsWith("@")) {
+        for (const m of fs.readdirSync(path.join(dir, base, n))) check(`${base}/${n}/${m}`);
+      } else check(`${base}/${n}`);
+    }
+  };
+  const check = (rel) => {
+    if (!known.has(rel)) wrong.push(`${rel.slice(13)} is installed but not in the lockfile`);
+    else walk(`${rel}/node_modules`);
+  };
+  walk("node_modules");
+  return wrong;
 }
 
 // ---------- the page in headless Chrome ----------
@@ -254,14 +301,18 @@ export async function checkPage(folder, fixture, { chrome = findChrome(), screen
     }
     // late errors of the first frames are part of loading
     await new Promise((r) => setTimeout(r, 300));
+    if (page.refused.some((r) => r.startsWith("Document "))) loadError ??= "the page tried to leave its own address";
     return {
-      ready: Boolean(ready), loadError, consoleErrors: page.consoleErrors, exceptions: page.exceptions, failed: page.failed, outside: page.outside,
+      ready: Boolean(ready), loadError, consoleErrors: page.consoleErrors, exceptions: page.exceptions, failed: page.failed, outside: page.outside, refused: page.refused,
       report: found?.report || null, rules: found?.rules || null, judged: found?.judged ?? 0, unjudged: found?.unjudged ?? 0,
       h1: found?.h1 || [], text: (found?.text || "").slice(0, 20000), canvasFlat: shot ? canvasIsFlat(shot, found?.canvas) : true,
     };
   } finally {
-    await browser?.close();
-    await server.close();
+    try {
+      await browser?.close();
+    } finally {
+      await server.close();
+    }
   }
 }
 
@@ -323,25 +374,98 @@ export async function checkBuild(answerText, fixture, { workDir, toolchain, tool
   return checks;
 }
 
+// tsc, esbuild and cargo run in the box (sandbox.mjs): they see the project (read-write)
+// and the toolchain (read-only), and no other file of the user; they get a plain
+// environment (no token, no key, no GC_* variable) and no network.
+const toolBox = (dir, extra = []) => ({ keep: [{ path: dir, write: true }, ...extra.map((p) => ({ path: p, write: false }))] });
+const packagesDir = (dir) => {
+  try {
+    return fs.realpathSync(path.join(dir, "node_modules"));
+  } catch {
+    return null;
+  }
+};
+const nodeEnv = (dir) => plainEnv(dir, { PATH: `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin` });
+
 async function runTsc(dir, fixture) {
-  const r = await run(process.execPath, [path.join(dir, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--pretty", "false"], { cwd: dir, timeoutMs: fixture.limits.seconds_tsc * 1000 });
+  const r = await run(process.execPath, [path.join(dir, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--pretty", "false"], {
+    cwd: dir, timeoutMs: fixture.limits.seconds_tsc * 1000, env: nodeEnv(dir), box: toolBox(dir, [packagesDir(dir)].filter(Boolean)),
+  });
+  if (r.boxMissing) return { ok: false, tool_missing: r.err };
   return { ok: r.code === 0 && !r.timedOut, errors: r.code === 0 ? "" : tail({ ...r, err: r.out || r.err }) };
 }
 
-async function runBundle(dir, fixture) {
-  const r = await run(path.join(dir, "node_modules", ".bin", "esbuild"), ["src/main.tsx", "--bundle", "--minify", "--format=esm", "--jsx=automatic", "--target=es2022", "--outfile=dist/main.js", "--log-level=error"], { cwd: dir, timeoutMs: fixture.limits.seconds_bundle * 1000 });
-  return { ok: r.code === 0 && !r.timedOut && fs.existsSync(path.join(dir, "dist", "main.js")), errors: r.code === 0 ? "" : tail(r) };
+// The files the bundle read, from esbuild's own record: each must be in src/ or among
+// the installed packages. Anything else (an absolute path, a file above the project)
+// fails the bundle, and the bundle is removed so that no page is made of it.
+export function bundleInputsOutside(dir, meta) {
+  const roots = [path.join(dir, "src"), packagesDir(dir)].filter(Boolean).map((r) => {
+    try {
+      return fs.realpathSync(r);
+    } catch {
+      return r;
+    }
+  });
+  const out = [];
+  for (const key of Object.keys(meta?.inputs || {})) {
+    const file = path.resolve(dir, key.replace(/^file:/, ""));
+    // the real place of the file, or of the nearest folder above it that exists
+    let real = file;
+    for (let up = file, rest = ""; ; rest = path.join(path.basename(up), rest), up = path.dirname(up)) {
+      try {
+        real = path.join(fs.realpathSync(up), rest);
+        break;
+      } catch {
+        if (up === path.dirname(up)) break;
+      }
+    }
+    if (!roots.some((r) => real === r || real.startsWith(`${r}${path.sep}`))) out.push(key);
+  }
+  return out;
 }
+
+async function runBundle(dir, fixture) {
+  const meta = path.join(dir, "dist", "meta.json");
+  const r = await run(path.join(dir, "node_modules", ".bin", "esbuild"), ["src/main.tsx", "--bundle", "--minify", "--format=esm", "--jsx=automatic", "--target=es2022", "--outfile=dist/main.js", `--metafile=${meta}`, "--log-level=error"], {
+    cwd: dir, timeoutMs: fixture.limits.seconds_bundle * 1000, env: nodeEnv(dir), box: toolBox(dir, [packagesDir(dir)].filter(Boolean)),
+  });
+  if (r.boxMissing) return { ok: false, tool_missing: r.err };
+  const out = path.join(dir, "dist", "main.js");
+  if (r.code !== 0 || r.timedOut || !fs.existsSync(out)) return { ok: false, errors: tail(r) };
+  let inputs;
+  try {
+    inputs = JSON.parse(fs.readFileSync(meta, "utf8"));
+  } catch {
+    fs.rmSync(out, { force: true });
+    return { ok: false, errors: "esbuild left no record of the files it read" };
+  }
+  const outside = bundleInputsOutside(dir, inputs);
+  if (outside.length) {
+    fs.rmSync(out, { force: true });
+    return { ok: false, errors: `the bundle read files outside src/ and the packages: ${outside.slice(0, 5).join(", ")}`, outside };
+  }
+  return { ok: true, errors: "" };
+}
+
+// Where cargo keeps its toolchain: CARGO_HOME is the folder above cargo's bin/.
+const rustHomes = (cargo) => {
+  const cargoHome = process.env.GC_MODEL_TEST_CARGO_HOME || path.dirname(path.dirname(cargo));
+  const rustupHome = process.env.RUSTUP_HOME || path.join(os.homedir(), ".rustup");
+  return { cargoHome, rustupHome };
+};
 
 async function runCargo(dir, fixture) {
   const cargo = findCargo();
   if (!cargo) return { ok: false, tool_missing: "cargo" };
   const rustDir = path.join(dir, "rust");
   const target = path.join(rustDir, "target");
+  const { cargoHome, rustupHome } = rustHomes(cargo);
   const r = await run(cargo, ["build", "--release", "--target", "wasm32-unknown-unknown", "--offline", "--quiet"], {
     cwd: rustDir, timeoutMs: fixture.limits.seconds_cargo * 1000,
-    env: { ...process.env, PATH: `${path.dirname(cargo)}:${process.env.PATH}`, CARGO_TARGET_DIR: target, CARGO_TERM_COLOR: "never" },
+    env: plainEnv(dir, { PATH: `${path.dirname(cargo)}:/usr/bin:/bin`, CARGO_HOME: cargoHome, RUSTUP_HOME: rustupHome, CARGO_TARGET_DIR: target, CARGO_TERM_COLOR: "never" }),
+    box: toolBox(dir, [cargoHome, rustupHome]),
   });
+  if (r.boxMissing) return { ok: false, tool_missing: r.err };
   const built = path.join(target, "wasm32-unknown-unknown", "release", "contrast.wasm");
   if (r.code !== 0 || r.timedOut || !fs.existsSync(built)) return { ok: false, errors: tail(r) };
   fs.copyFileSync(built, path.join(dir, "dist", "contrast.wasm"));
@@ -371,6 +495,9 @@ async function runWasmCheck(wasmFile, fixture) {
     return { ok: false, errors: tail(r) || "no result" };
   }
 }
+
+// The real tools, for tests that run them one at a time.
+export const buildTools = { runTsc, runBundle, runCargo, runWasmCheck };
 
 // ---------- the score ----------
 
@@ -403,6 +530,7 @@ export function scoreBuild(checks, fixture) {
       ...(p.loadError ? [`not loaded: ${p.loadError}`] : []), ...(p.ready ? [] : ["did not report ready"]),
       ...(p.consoleErrors || []).map((e) => `console error: ${e}`), ...(p.exceptions || []).map((e) => `uncaught: ${e}`),
       ...(p.failed || []).map((e) => `request failed: ${e}`), ...(p.outside || []).map((u) => `request outside its address: ${u}`),
+      ...(p.refused || []).map((u) => `refused: ${u}`),
     ];
     card.add("page_loads", problems.length ? 0 : 1, { reason: problems.length ? problems.slice(0, 8).join("; ") : "loads and reports ready, no error, no request outside", problems });
     const r = p.report || {};

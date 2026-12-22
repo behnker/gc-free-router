@@ -30,7 +30,7 @@ export function copyGcdsFonts(dir, gcds = GCDS_DIR) {
 }
 
 // The video page is ours to render, so its own inline CSS and script may run; it still reaches nothing outside.
-const VIDEO_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+export const VIDEO_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 export const defaultVideoBrief = (fixture) => [fixture.brief.task, "", "Facts (use no other facts, and no number that is not in them):", ...Object.entries(fixture.brief.facts).map(([id, f]) => `- ${id}: ${f}`)].join("\n");
 export const videoSourceText = (fixture) => Object.values(fixture.brief.facts).join("\n");
@@ -70,10 +70,13 @@ const HIDE_TEXT = `(() => {
 })()`;
 const SHOW_TEXT = `(() => { document.getElementById("__gc_hide_text")?.remove(); return true; })()`;
 
-// Runs in the page at one moment: every visible text (its line boxes, size, colour and
-// first font), every box that paints something (background, border, picture, shape),
-// the elements drawn above each text line, and the font faces that loaded. Nothing is
-// judged here; layoutProblems and fontProblems judge it in Node.
+// Runs at one moment in the judge's own world of the page (Page.createIsolatedWorld),
+// where the page's JavaScript cannot reach: every visible text (its line boxes, size,
+// colour, first font, and the box that clips it), every box that paints something
+// (background, border, picture, shape), the boxes drawn above each text line and those
+// hidden behind the text's own background, and the font faces that loaded. Nothing is
+// judged here; layoutProblems and fontProblems judge it in Node. The text elements are
+// kept in __gcJudgeItems for drawnFonts.
 function probePage(sceneId) {
   const scene = document.querySelector('[data-scene="' + CSS.escape(sceneId) + '"]');
   const opacityOf = (el) => { let o = 1; for (let a = el; a; a = a.parentElement) o *= Number(getComputedStyle(a).opacity); return o; };
@@ -85,17 +88,26 @@ function probePage(sceneId) {
   const index = new Map(all.map((e, i) => [e, i]));
   const chainOf = (el) => { const c = []; for (let a = el; a && index.has(a); a = a.parentElement) c.push(index.get(a)); return c; };
   const box = (r) => ({ x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top });
-  // the part of an element that can be seen: cut by every ancestor that clips, and by the frame
-  const visibleRect = (el) => {
-    const r = el.getBoundingClientRect();
-    let l = Math.max(0, r.left); let t = Math.max(0, r.top); let rr = Math.min(innerWidth, r.right); let b = Math.min(innerHeight, r.bottom);
-    for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
-      const s = getComputedStyle(a);
-      if (/hidden|clip|auto|scroll/.test(s.overflowX + s.overflowY)) {
+  const clips = (a) => { const s = getComputedStyle(a); return /hidden|clip|auto|scroll/.test(s.overflowX + s.overflowY); };
+  const describe = (el) => el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : "");
+  // the part of the frame where an element's content can be seen: cut by every box that
+  // clips it (from `from` up), and by the frame; and the boxes that cut it
+  const clipOf = (from) => {
+    let l = 0; let t = 0; let rr = innerWidth; let b = innerHeight; const by = [];
+    for (let a = from; a && a !== document.documentElement; a = a.parentElement) {
+      if (clips(a)) {
         const c = a.getBoundingClientRect();
         l = Math.max(l, c.left); t = Math.max(t, c.top); rr = Math.min(rr, c.right); b = Math.min(b, c.bottom);
+        by.push(describe(a));
       }
     }
+    return { x: l, y: t, width: Math.max(0, rr - l), height: Math.max(0, b - t), by };
+  };
+  // the part of an element that can be seen
+  const visibleRect = (el) => {
+    const r = el.getBoundingClientRect();
+    const c = clipOf(el.parentElement);
+    const l = Math.max(c.x, r.left); const t = Math.max(c.y, r.top); const rr = Math.min(c.x + c.width, r.right); const b = Math.min(c.y + c.height, r.bottom);
     return rr > l && b > t ? { x: l, y: t, width: rr - l, height: b - t } : null;
   };
   const alpha = (c) => {
@@ -118,8 +130,10 @@ function probePage(sceneId) {
     if (alpha(s.backgroundColor) > 0.05 || (s.backgroundImage && s.backgroundImage !== "none")) return { kind: "background", edge };
     return edge ? { kind: "border", edge } : null;
   };
-  const describe = (el) => el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : "");
+  const opaqueBackground = (el) => { const s = getComputedStyle(el); return alpha(s.backgroundColor) >= 0.95 && (!s.backgroundImage || s.backgroundImage === "none"); };
   const firstFamily = (list) => (String(list).match(/"[^"]*"|'[^']*'|[^,]+/g) || [""])[0].trim().replace(/^["']|["']$/g, "");
+  const meets = (a, b) => Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1 && Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1;
+  const core = (r) => ({ x: r.x + 2, y: r.y + r.height * 0.2, width: Math.max(0, r.width - 4), height: r.height * 0.6 });
 
   // hit testing must see every element, also those that let the pointer through
   const hit = document.createElement("style");
@@ -127,6 +141,8 @@ function probePage(sceneId) {
   document.documentElement.appendChild(hit);
   const items = [];
   const painted = [];
+  const textEls = [];
+  const paintedEls = [];
   try {
     for (const el of all) {
       if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"].includes(el.tagName)) continue;
@@ -134,7 +150,7 @@ function probePage(sceneId) {
       const paint = paints(el);
       if (paint) {
         const r = visibleRect(el);
-        if (r && r.width >= 2 && r.height >= 2 && painted.length < 300) painted.push({ idx: index.get(el), chain: chainOf(el), ...paint, desc: describe(el), rect: r });
+        if (r && r.width >= 2 && r.height >= 2 && painted.length < 300) { painted.push({ idx: index.get(el), chain: chainOf(el), ...paint, desc: describe(el), rect: r }); paintedEls.push(el); }
       }
       const nodes = [...el.childNodes].filter((n) => n.nodeType === 3 && n.textContent.trim());
       if (!nodes.length) continue;
@@ -160,17 +176,48 @@ function probePage(sceneId) {
           if (at > 0) for (const e of stack.slice(0, at)) if (index.has(e)) above.add(index.get(e));
         }
       }
+      let backdrop = null;
+      for (let a = el; a && a !== document.documentElement; a = a.parentElement) if (opaqueBackground(a)) { backdrop = a; break; }
+      const clip = clipOf(el);
       items.push({
         text: nodes.map((n) => n.textContent).join(" ").replace(/\s+/g, " ").trim(),
         px: parseFloat(s.fontSize) * (Number.isFinite(scale) && scale > 0 ? scale : 1),
         color: s.color, fill: s.webkitTextFillColor, clip: s.backgroundClip || s.webkitBackgroundClip || "",
         opacity: opacityOf(el), rect: { x: all1.l, y: all1.t, width: all1.r - all1.l, height: all1.b - all1.t },
         lines, font: firstFamily(s.fontFamily), idx: index.get(el), chain: chainOf(el), above: [...above],
+        cut: { x: clip.x, y: clip.y, width: clip.width, height: clip.height, by: clip.by.slice(0, 3) },
+        backdrop: backdrop ? index.get(backdrop) : null, el,
       });
+      textEls.push(el);
+    }
+    // a box that meets a line of a text but lies under the text's own opaque background
+    // there cannot be seen through the letters: it is hidden, not crossing
+    for (const it of items) {
+      const hidden = new Set();
+      const back = it.backdrop === null ? null : all[it.backdrop];
+      const backRect = back ? visibleRect(back) : null;
+      for (let k = 0; k < painted.length; k += 1) {
+        const p = painted[k];
+        if (!back || p.idx === it.backdrop || it.chain.includes(p.idx)) continue;
+        for (const ln of it.lines) {
+          const c = core(ln);
+          if (!meets(c, p.rect)) continue;
+          const x0 = Math.max(c.x, p.rect.x); const y0 = Math.max(c.y, p.rect.y);
+          const x1 = Math.min(c.x + c.width, p.rect.x + p.rect.width); const y1 = Math.min(c.y + c.height, p.rect.y + p.rect.height);
+          const inside = backRect && backRect.x <= x0 + 0.5 && backRect.y <= y0 + 0.5 && backRect.x + backRect.width >= x1 - 0.5 && backRect.y + backRect.height >= y1 - 0.5;
+          const stack = document.elementsFromPoint((x0 + x1) / 2, (y0 + y1) / 2);
+          const bi = stack.indexOf(back); const pi = stack.indexOf(paintedEls[k]); const ti = stack.indexOf(it.el);
+          if (pi >= 0 && ti >= 0 && pi < ti) it.above.includes(p.idx) || it.above.push(p.idx);
+          if (inside && bi >= 0 && (pi < 0 || pi > bi)) hidden.add(p.idx);
+        }
+      }
+      it.hidden = [...hidden];
     }
   } finally {
     hit.remove();
   }
+  for (const it of items) delete it.el;
+  globalThis.__gcJudgeItems = textEls;
   const faces = document.fonts ? [...document.fonts].map((f) => ({ family: f.family.replace(/^["']|["']$/g, ""), status: f.status })) : [];
   return { sceneVisible: Boolean(scene && shown(scene)), items, painted, faces, frame: { width: innerWidth, height: innerHeight } };
 }
@@ -184,6 +231,7 @@ const holds = (outer, inner) => outer.x <= inner.x + 0.5 && outer.y <= inner.y +
 // The core of a line: a line box has room above and below the letters, which lines set close may share.
 const core = (r) => ({ x: r.x + 2, y: r.y + r.height * 0.2, width: Math.max(0, r.width - 4), height: r.height * 0.6 });
 const quote = (t) => `"${String(t).slice(0, 40)}"`;
+const overlapArea = (a, b) => Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
 const related = (a, b) => a.chain?.includes(b.idx) || b.chain?.includes(a.idx);
 
 // What is wrong with the layout of one sampled frame: texts on each other, a box it is
@@ -204,10 +252,24 @@ export function layoutProblems(mid) {
       if (items[i].lines.some((a) => items[j].lines.some((b) => meet(core(a), core(b))))) out.push(`text ${quote(items[i].text)} runs into text ${quote(items[j].text)}`);
     }
   }
+  const fw = mid.frame?.width || 1280;
+  const fh = mid.frame?.height || 720;
+  const frame = { x: 0, y: 0, width: fw, height: fh };
+  for (const it of items) {
+    // a text that runs off the frame, or that a box cuts off (overflow hidden)
+    const shownShare = (c, by) => (c.width * c.height ? overlapArea(c, by) / (c.width * c.height) : 1);
+    const cores = it.lines.map(core).filter((c) => c.width > 0 && c.height > 0);
+    const byBox = it.cut && cores.find((c) => shownShare(c, it.cut) < 0.95 && shownShare(c, it.cut) < shownShare(c, frame) - 0.01);
+    const boxName = (it.cut?.by || []).find((d) => !/^(?:body|html)\b/.test(d));
+    if (byBox && boxName) out.push(`text ${quote(it.text)} is cut off by ${boxName}`);
+    else if (cores.some((c) => Math.min(shownShare(c, frame), it.cut ? shownShare(c, it.cut) : 1) < 0.95)) out.push(`text ${quote(it.text)} runs off the frame`);
+  }
   for (const it of items) {
     const seen = new Set();
     for (const p of boxes) {
       if (related(it, p) || seen.has(p.idx)) continue;
+      // under the text's own opaque background there: it cannot be seen through the letters
+      if ((it.hidden || []).includes(p.idx) && !(it.above || []).includes(p.idx)) continue;
       const lines = it.lines.map(core).filter((c) => c.width > 0 && c.height > 0);
       const over = (it.above || []).includes(p.idx);
       const tall = Math.max(...it.lines.map((l) => l.height));
@@ -225,7 +287,10 @@ export function layoutProblems(mid) {
   return out;
 }
 
-// The fonts of one sampled frame: every text names a font first, and that font loaded.
+// The fonts of one sampled frame: every text names a font first, that font loaded, and
+// Chrome really drew the text with it (CSS.getPlatformFontsForNode, which the page cannot
+// change). A face of the family ("Space Grotesk Light" for "Space Grotesk") counts.
+const fontKey = (f) => String(f ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 export function fontProblems(mid) {
   const loaded = new Set((mid.faces || []).filter((f) => f.status === "loaded").map((f) => String(f.family).toLowerCase()));
   const out = [];
@@ -233,13 +298,19 @@ export function fontProblems(mid) {
   for (const it of mid.items || []) {
     const font = String(it.font ?? "");
     const key = font.toLowerCase();
-    if (said.has(key)) continue;
     if (GENERIC_FAMILIES.has(key)) {
+      if (said.has(key)) continue;
       said.add(key);
       out.push(`${quote(it.text)} names no font, only ${font ? `the generic ${font}` : "none"}`);
     } else if (!loaded.has(key)) {
+      if (said.has(key)) continue;
       said.add(key);
       out.push(`${quote(it.text)} asks for ${font}, which did not load, so another font was drawn`);
+    } else if (Array.isArray(it.drawn) && it.drawn.length && !it.drawn.some((d) => d.custom && fontKey(d.family).startsWith(fontKey(font)))) {
+      const k = `${key} drawn`;
+      if (said.has(k)) continue;
+      said.add(k);
+      out.push(`${quote(it.text)} asks for ${font}, but Chrome drew it in ${[...new Set(it.drawn.map((d) => d.family))].join(", ")}`);
     }
   }
   return out;
@@ -306,8 +377,15 @@ async function probeSeconds(ffprobe, file) {
   return r.code === 0 && Number.isFinite(n) ? n : null;
 }
 
+// The time a render may take: in all (frames and the reading of every scene), and for
+// one frame (seek and screenshot). A frame that takes longer stops the render.
+export const RENDER_BUDGET_MS = 240_000;
+export const FRAME_LIMIT_MS = 1500;
+
 // Opens the page, renders it, and reads it at the middle of every scene.
-export async function renderVideo(folder, scenes, fixture, { chrome = findChrome(), ff = findFfmpeg(), outFile } = {}) {
+export async function renderVideo(folder, scenes, fixture, { chrome = findChrome(), ff = findFfmpeg(), outFile, budgetMs = RENDER_BUDGET_MS, frameMs = FRAME_LIMIT_MS } = {}) {
+  const started = Date.now();
+  const overBudget = () => Date.now() - started > budgetMs;
   const { width, height, fps } = fixture.frame;
   const server = await serveFolder(folder, { csp: VIDEO_CSP });
   let browser;
@@ -326,8 +404,11 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
       const hashes = new Set();
       try {
         for (let i = 0; i < Math.round(total * fps); i += 1) {
-          await page.evaluate(SEEK(i / fps), { timeoutMs: 5000 });
+          const t0 = Date.now();
+          await page.evaluate(SEEK(i / fps), { timeoutMs: frameMs });
           const shot = await page.screenshot({ format: "jpeg", quality: 92 });
+          if (Date.now() - t0 > frameMs) throw new Error(`frame ${i} took ${((Date.now() - t0) / 1000).toFixed(1)} s, more than the ${frameMs / 1000} s a frame may take`);
+          if (overBudget()) throw new Error(`the render took more than the ${budgetMs / 1000} s it may take in all`);
           hashes.add(crypto.createHash("sha1").update(shot).digest("hex"));
           await enc.write(shot);
           out.frames += 1;
@@ -345,13 +426,19 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
       }
       for (const s of scenes) {
         const mid = s.start + s.duration / 2;
+        if (overBudget()) {
+          out.mids.push({ scene: s.id, time: mid, error: `not read: the render took more than the ${budgetMs / 1000} s it may take in all`, items: [] });
+          continue;
+        }
         try {
           await page.evaluate(SEEK(mid), { timeoutMs: 5000 });
-          const probe = await page.evaluate(PROBE(s.id));
-          await page.evaluate(HIDE_TEXT);
+          const probe = await page.evaluateIsolated(PROBE(s.id));
+          const drawn = await page.drawnFonts("globalThis.__gcJudgeItems", probe.items.length);
+          probe.items.forEach((it, k) => { it.drawn = drawn[k]; });
+          await page.evaluateIsolated(HIDE_TEXT);
           await page.evaluate(SEEK(mid), { timeoutMs: 5000 });
           const bg = decodePng(await page.screenshot());
-          await page.evaluate(SHOW_TEXT);
+          await page.evaluateIsolated(SHOW_TEXT);
           out.mids.push({ scene: s.id, time: mid, sceneVisible: probe.sceneVisible, items: probe.items.map((it) => ({ ...it, contrast: textContrast(it, bg, fixture.text.contrast) })), painted: probe.painted, faces: probe.faces, frame: probe.frame });
         } catch (err) {
           out.mids.push({ scene: s.id, time: mid, error: err.message, items: [] });
@@ -359,10 +446,14 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
       }
     }
     await new Promise((r) => setTimeout(r, 200));
-    return { ...out, consoleErrors: page.consoleErrors, exceptions: page.exceptions, outside: page.outside, failed: page.failed };
+    if (page.refused.some((r) => r.startsWith("Document "))) out.loadError ??= "the page tried to leave its own address";
+    return { ...out, consoleErrors: page.consoleErrors, exceptions: page.exceptions, outside: page.outside, refused: page.refused, failed: page.failed };
   } finally {
-    await browser?.close();
-    await server.close();
+    try {
+      await browser?.close();
+    } finally {
+      await server.close();
+    }
   }
 }
 
@@ -408,7 +499,7 @@ export function scoreVideo(checks, fixture, sourceText = videoSourceText(fixture
   const errors = checks.storyboardErrors || [];
   const scenes = checks.scenes || [];
   const r = checks.render || {};
-  const problems = [...(r.consoleErrors || []).map((e) => `console error: ${e}`), ...(r.exceptions || []).map((e) => `uncaught: ${e}`), ...(r.outside || []).map((u) => `request outside the page: ${u}`)];
+  const problems = [...(r.consoleErrors || []).map((e) => `console error: ${e}`), ...(r.exceptions || []).map((e) => `uncaught: ${e}`), ...(r.outside || []).map((u) => `request outside the page: ${u}`), ...(r.refused || []).map((u) => `refused: ${u}`)];
   const noErrors = () => card.add("no_errors", !r.skipped && !problems.length && !r.loadError ? 1 : 0, { reason: r.skipped ? `not rendered: ${r.skipped}` : r.loadError ? `the page broke: ${r.loadError}` : problems.length ? problems.slice(0, 6).join("; ") : "no error, nothing outside" });
   if (!checks.storyboard || !scenes.length) {
     card.add("storyboard_valid", checks.storyboard ? Math.max(0, 10 - 4 * errors.length) / 10 : 0, { reason: checks.storyboard ? `no usable list of scenes; ${errors.length} errors` : "no storyboard", errors: errors.slice(0, 20) });
@@ -479,7 +570,7 @@ export function slimVideoChecks(checks) {
     ...m,
     painted_boxes: Array.isArray(painted) ? painted.length : undefined,
     fonts_loaded: Array.isArray(faces) ? [...new Set(faces.filter((f) => f.status === "loaded").map((f) => f.family))] : undefined,
-    items: (m.items || []).map(({ chain, above, idx, lines, ...i }) => i),
+    items: (m.items || []).map(({ chain, above, idx, lines, cut, hidden, backdrop, drawn, ...i }) => ({ ...i, ...(Array.isArray(drawn) ? { drawn: [...new Set(drawn.map((d) => d.family))] } : {}) })),
   }));
   return { ...checks, render: { ...checks.render, mids } };
 }

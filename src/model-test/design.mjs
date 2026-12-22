@@ -77,8 +77,16 @@ export function scoreDesign(answer, fixture) {
     return { role: textOf(p.role), ratio: Number(ratio.toFixed(2)), needed, pass: ratio >= needed };
   });
   const passed = checked.filter((c) => c.pass).length;
-  card.add("contrast", checked.length ? passed / checked.length : 0, {
-    reason: checked.length ? `${passed} of ${checked.length} pairs reach their ratio` : "no colour pair", pairs: checked,
+  // every required role must reach its ratio: easy extra pairs cannot make up for one
+  const roleOk = Object.keys(required).filter((r) => {
+    const mine = checked.filter((c) => roleKey(c.role) === r);
+    return mine.length && mine.every((c) => c.pass);
+  });
+  const requiredShare = roleOk.length / Object.keys(required).length;
+  const share = checked.length ? Math.min(passed / checked.length, requiredShare) : 0;
+  card.add("contrast", share, {
+    reason: checked.length ? `${passed} of ${checked.length} pairs reach their ratio; ${roleOk.length} of ${Object.keys(required).length} required roles do` : "no colour pair",
+    pairs: checked, required_roles_failing: Object.keys(required).filter((r) => !roleOk.includes(r)),
   });
 
   const t = isObject(answer.type_scale) ? answer.type_scale : {};

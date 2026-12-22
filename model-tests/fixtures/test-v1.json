@@ -1,6 +1,6 @@
 {
   "id": "test-v1",
-  "revision": 1,
+  "revision": 2,
   "stage": "test",
   "note": "Stage 6 of the model test set. A small program with three planted faults. The model sees only given/ (the program and its README). hidden/ holds the reference version, one version per fault and the hidden tests; none of it is ever sent.",
   "program": {
@@ -19,6 +19,15 @@
   "reference": "hidden/reference/allowance.mjs",
   "unchanged_test": "hidden/tests/general.test.mjs",
   "limits": { "seconds_per_test_run": 30, "minimum_tests": 3 },
+  "test_rules": {
+    "imports_allowed": ["node:test", "node:assert", "node:assert/strict", "../src/allowance.mjs"],
+    "names_refused": ["process", "require", "getBuiltinModule", "globalThis"],
+    "note": "The model's tests may import only node:test, node:assert and the module, and may not use process, require, getBuiltinModule, globalThis, import() or import.meta: they test behaviour, not the module's text. Tests that break this rule are not run."
+  },
+  "disguise": {
+    "note": "The model's tests run against the reference and the fault versions with the comments taken out and these names changed (never in a string, after a dot or as an object key), so that tests reading the module's text instead of its behaviour find nothing they can match. Behaviour and messages are the same.",
+    "rename": { "allowance": "a", "time": "t", "units": "n", "utcOffsetMinutes": "z", "ms": "v", "day": "k", "MINUTE": "M" }
+  },
   "scoring": {
     "points": {
       "files_present": 5,
@@ -42,7 +51,8 @@
       "faultN_caught: the model's tests fail on the version that has only fault N. Counts only if they pass on the reference version, so that tests that always fail catch nothing.",
       "faultN_fixed: the hidden test of fault N passes on the model's fixed module.",
       "unchanged_behaviour_kept: the hidden tests of the behaviour that was already right pass on the model's fixed module.",
-      "Without the model's tests, every item about them is 0; without its fixed module, every item about the fix is 0."
+      "Without the model's tests, every item about them is 0; without its fixed module, every item about the fix is 0.",
+      "Revision 2: tests that import anything but node:test, node:assert and the module, or use process, require, getBuiltinModule, globalThis, import() or import.meta, are not run (every item about them is 0). They run against the reference and fault versions in a disguised form (comments out, names changed). Points unchanged."
     ]
   }
 }

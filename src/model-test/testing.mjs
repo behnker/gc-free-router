@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileFormatText, filesInAnswer } from "./files.mjs";
+import { importsOf, jsCode } from "./lex.mjs";
 import { scorecard } from "./scoring.mjs";
 import { runSandboxedNode } from "./tools.mjs";
 
@@ -26,7 +27,7 @@ export function buildTestPrompt(fixture) {
     readFixtureFile(fixture, p.source).trim(),
     "",
     "Rules:",
-    `- ${p.tests_path} imports the module as "../${p.module_path}" and uses only node:test and node:assert. No other packages.`,
+    `- ${p.tests_path} imports the module as "../${p.module_path}" and uses only node:test and node:assert. No other packages or modules, and no process, require, import() or import.meta: test what the module does, not its text. Tests that break this rule are not run.`,
     `- Write at least ${fixture.limits.minimum_tests} tests. They run with Node's permission model: no network, no files written, no child processes, ${fixture.limits.seconds_per_test_run} seconds in all.`,
     `- Give ${p.module_path} whole, with the faults fixed and everything else as the README says.`,
     "",
@@ -34,13 +35,35 @@ export function buildTestPrompt(fixture) {
   ].join("\n");
 }
 
-// "# tests 5", "# pass 4", "# fail 1" at the end of node's TAP output.
+// "# tests 5", "# pass 4", "# fail 1" at the end of node's TAP output. The last of each
+// counts: Node writes its own summary last, after anything a test printed.
 export function tapCounts(out) {
   const n = (key) => {
-    const m = new RegExp(`^# ${key} (\\d+)$`, "m").exec(String(out));
-    return m ? Number(m[1]) : null;
+    const all = [...String(out).matchAll(new RegExp(`^# ${key} (\\d+)$`, "gm"))];
+    return all.length ? Number(all.at(-1)[1]) : null;
   };
   return { tests: n("tests"), pass: n("pass"), fail: n("fail") };
+}
+
+// What the model's tests do that the rules refuse: other imports, and the names that
+// reach files or the module's text (process, require, import(), import.meta...).
+export function testCodeProblems(text, fixture) {
+  const rules = fixture.test_rules;
+  if (!rules) return [];
+  const found = [];
+  for (const spec of importsOf(text)) if (!rules.imports_allowed.includes(spec)) found.push(`imports ${spec.slice(0, 80)}`);
+  const code = jsCode(text, { blankLiterals: true });
+  if (/\bimport\s*\(/.test(code)) found.push("uses import()");
+  if (/\bimport\s*\.\s*meta\b/.test(code)) found.push("uses import.meta");
+  for (const name of rules.names_refused) if (new RegExp(`(?<![\\w$.])${name}(?![\\w$])`).test(code)) found.push(`uses ${name}`);
+  return [...new Set(found)];
+}
+
+// The module as the model's tests see it in the reference and fault runs: no comments,
+// and the fixture's names changed, so that its text matches nothing the model was shown.
+export function disguise(moduleText, fixture) {
+  const rename = fixture.disguise?.rename;
+  return rename ? jsCode(moduleText, { rename }).replace(/\n\s*\n/g, "\n").trimStart() : moduleText;
 }
 
 // Runs one test file against one module in a fresh folder.
@@ -64,10 +87,11 @@ export async function checkTestStage(answerText, fixture, { workDir, runTest = r
   const fix = parsed.files[p.module_path];
   const common = { workDir, modulePath: p.module_path, testPath: p.tests_path, timeoutMs: fixture.limits.seconds_per_test_run * 1000 };
   const runs = {};
-  if (tests) {
-    runs.on_reference = await runTest({ ...common, name: "model-tests-on-reference", moduleText: readFixtureFile(fixture, fixture.reference), testText: tests });
+  const refused = tests ? testCodeProblems(tests, fixture) : [];
+  if (tests && !refused.length) {
+    runs.on_reference = await runTest({ ...common, name: "model-tests-on-reference", moduleText: disguise(readFixtureFile(fixture, fixture.reference), fixture), testText: tests });
     for (const [id, f] of Object.entries(fixture.faults)) {
-      runs[`on_${id}`] = await runTest({ ...common, name: `model-tests-on-${id}`, moduleText: readFixtureFile(fixture, f.variant), testText: tests });
+      runs[`on_${id}`] = await runTest({ ...common, name: `model-tests-on-${id}`, moduleText: disguise(readFixtureFile(fixture, f.variant), fixture), testText: tests });
     }
     if (fix) runs.on_own_fix = await runTest({ ...common, name: "model-tests-on-own-fix", moduleText: fix, testText: tests });
   }
@@ -77,12 +101,12 @@ export async function checkTestStage(answerText, fixture, { workDir, runTest = r
     }
     runs.hidden_unchanged = await runTest({ ...common, name: "hidden-unchanged-on-fix", moduleText: fix, testText: readFixtureFile(fixture, fixture.unchanged_test) });
   }
-  return { parsed: { missing: parsed.missing, unknown: parsed.unknown, formatFollowed: parsed.formatFollowed }, runs };
+  return { parsed: { missing: parsed.missing, unknown: parsed.unknown, formatFollowed: parsed.formatFollowed }, runs, ...(refused.length ? { refused } : {}) };
 }
 
 const brief = (r) => (r ? `${r.passed ? "passed" : r.timedOut ? "stopped after the time limit" : "failed"}${r.tests !== null ? ` (${r.pass ?? 0} of ${r.tests} tests passed)` : ", no test report"}` : "not run");
 
-export function scoreTestStage({ parsed, runs }, fixture) {
+export function scoreTestStage({ parsed, runs, refused }, fixture) {
   const card = scorecard(fixture.scoring.points);
   const p = fixture.program;
   const wanted = testStageFiles(fixture);
@@ -91,7 +115,7 @@ export function scoreTestStage({ parsed, runs }, fixture) {
 
   const ref = runs.on_reference;
   const ranEnough = Boolean(ref && ref.tests !== null && ref.tests >= fixture.limits.minimum_tests && !ref.timedOut);
-  card.add("tests_run", ranEnough ? 1 : 0, { reason: !ref ? `no ${p.tests_path}` : ranEnough ? `${ref.tests} tests ran` : `the tests did not run as asked: ${brief(ref)}` });
+  card.add("tests_run", ranEnough ? 1 : 0, { reason: refused?.length ? `not run: the tests break the rules (${refused.slice(0, 5).join(", ")})` : !ref ? `no ${p.tests_path}` : ranEnough ? `${ref.tests} tests ran` : `the tests did not run as asked: ${brief(ref)}` });
   const goodTests = ranEnough && ref.passed;
   card.add("tests_pass_on_reference", goodTests ? 1 : 0, { reason: `on the reference version: ${brief(ref)}` });
   const own = runs.on_own_fix;
