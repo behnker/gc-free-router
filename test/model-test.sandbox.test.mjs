@@ -366,6 +366,19 @@ test("real Chrome: navigation, window.open and requests to another port of 127.0
   assert.equal(profiles(), before, "no Chrome profile folder left behind");
 });
 
+test("build: a page that loads clean but asked for something outside its address does not count as loading", () => {
+  const clean = { ready: true, loadError: null, consoleErrors: [], exceptions: [], failed: [], outside: [], refused: [], text: "x" };
+  const loads = (page) => itemOf(scoreBuild({ parsed: { missing: [], unknown: [], formatFollowed: true }, html: [], tsc: { ok: true }, bundle: { ok: true }, cargo: { ok: true }, wasm: { ok: false, errors: "x" }, sizes: {}, page }, fx("build")), "page_loads");
+  assert.equal(loads(clean).points, loads(clean).max, "nothing asked for outside");
+  // each on its own: in a real page a blocked request often logs a console error too, which would hide it
+  const outside = loads({ ...clean, outside: ["http://127.0.0.1:9/img"] });
+  assert.equal(outside.points, 0);
+  assert.match(outside.reason, /request outside its address: http:\/\/127\.0\.0\.1:9\/img/);
+  const refused = loads({ ...clean, refused: ["a new page was closed"] });
+  assert.equal(refused.points, 0);
+  assert.match(refused.reason, /refused: a new page was closed/);
+});
+
 test("Chrome: a closed browser leaves no profile folder; old ones of this module are cleared, nothing else", { skip: !chrome && "no headless Chrome here" }, async () => {
   const b = await launchBrowser({ chrome });
   const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
