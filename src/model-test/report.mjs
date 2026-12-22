@@ -188,6 +188,15 @@ function scoreCell(r) {
   return r.status === "ok" ? `${r.score}/100` : `failed: ${r.status}`;
 }
 
+// What the report says of a score that was given by a later check of the saved answer.
+function checkedAgain(r) {
+  const revision = (n) => `revision ${n ?? "unknown"} of the fixture`;
+  const parts = [`checked again${r.checked_at ? ` on ${String(r.checked_at).slice(0, 10)}` : ""}`];
+  if (r.earlier_scores?.length) parts.push(`${r.score} now, before ${r.earlier_scores.map((e) => `${e.score} (${revision(e.fixture_revision)})`).join(", then ")}`);
+  if ((r.asked_revision ?? null) !== (r.fixture_revision ?? null)) parts.push(`asked with ${revision(r.asked_revision)}, checked with ${revision(r.fixture_revision)}`);
+  return parts.join("; ");
+}
+
 export function writeSummary(runDir, results) {
   const models = results.models || [];
   const table = (head, rows) => [`| ${head.join(" | ")} |`, `| ${head.map(() => "---").join(" | ")} |`, ...rows.map((r) => `| ${r.map(cell).join(" | ")} |`)];
@@ -225,6 +234,8 @@ export function writeSummary(runDir, results) {
       else if (r.format_not_followed) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: format not followed (text or a code fence around the JSON; costs nothing)`);
       if (stage !== "probes" && r.status === "ok" && r.tokens === null) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: tokens not reported`);
       for (const i of (r.items || []).filter((x) => x.not_applicable)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${i.reason}; the score is out of the other points`);
+      if (r.status === "ok" && r.checks?.slow_page) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: scored as slow: ${r.checks.slow_page}`);
+      if (r.status === "ok" && r.checked_again) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${checkedAgain(r)}`);
       for (const e of r.remarks || []) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
       for (const e of new Set(r.events || [])) if (!String(r.reason || "").includes(e)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
     }

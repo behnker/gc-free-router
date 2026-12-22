@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listAllAllowlistedModels } from "../catalog.mjs";
 import { defaultOutDir, ensureDir, isInsideRepo, isValidRunId, loadRunMeta, newRunId, RouterNotReachable, saveRunMeta, stageResultPath, readJson, resolveRouter, writeJsonAtomic } from "./runner.mjs";
-import { STAGES, formatPlan, planRun, recheckAnswers, runAllStages } from "./stages-runner.mjs";
+import { STAGES, formatPlan, planRun, putBackFiles, recheckAnswers, runAllStages } from "./stages-runner.mjs";
 import { fetchSources, readSources } from "./sources.mjs";
 import { loadFixture } from "./stages.mjs";
 import { writeModelCards } from "./card.mjs";
@@ -164,6 +164,8 @@ function cmdReport(argv) {
   const flags = parseArgs(argv, { run: "value", "judge-scores": "value", out: "value" });
   const dir = existingRun(flags);
   const results = buildResultsJson(dir, { runId: flags.run });
+  // the cards show the files of the scores
+  for (const { model } of results.models) putBackFiles(dir, model);
   if (flags["judge-scores"]) {
     const scores = readJson(flags["judge-scores"]);
     if (!scores) throw new UsageError(`cannot read the judge scores as JSON: ${flags["judge-scores"]}`);

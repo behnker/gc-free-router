@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { BrowserFailure, TimeLimit, launchBrowser } from "./chrome.mjs";
+import { BrowserFailure, TimeLimit, launchBrowser, othersShare } from "./chrome.mjs";
 import { contrastRatio, over, parseCssColour } from "./colour.mjs";
 import { fileFormatText, filesInAnswer } from "./files.mjs";
 import { extractFirstJsonObject, isObject, normText, stripOuterFence } from "./normalize.mjs";
@@ -393,24 +393,30 @@ async function probeSeconds(ffprobe, file) {
 export const RENDER_BUDGET_MS = 240_000;
 export const FRAME_LIMIT_MS = 5000;
 export const FRAME_TRIES = 3;
-// A render that is too slow is held against the page only if the page itself had the
-// processor for this share of the time. Otherwise the host was busy: no score, and the
-// answer is checked again.
+// A render that is too slow is held against the page at once only if the page itself had
+// the processor for this share of the time, on a free host. Otherwise there is no score,
+// and the answer is checked again.
 export const PAGE_BUSY_SHARE = 0.8;
+// The host is free when other programs use no more than this share of its processors.
+export const FREE_HOST_SHARE = 0.1;
 
 class TooSlow extends Error {}
 
-// What a render that was too slow says, and whether the host is to blame: `share` is the
-// part of that time that the page itself worked.
-export function tooSlow(message, share) {
-  const known = Number.isFinite(share);
-  const err = new TooSlow(`${message}${known ? `; the page itself worked for ${Math.round(share * 100)}% of that time` : ""}`);
-  err.host = !(known && share >= PAGE_BUSY_SHARE);
+// What a render that was too slow says, and whether the page is to blame: `share` is the
+// part of that time that the page itself worked, `others` the share of the processors that
+// other programs used. A host whose load is not known is not free.
+export function tooSlow(message, share, others) {
+  const percent = (x) => `${Math.round(x * 100)}%`;
+  const page = Number.isFinite(share) ? `; the page itself worked for ${percent(share)} of that time` : "";
+  const rest = Number.isFinite(others) ? `; other programs used ${percent(others)} of the processors` : "";
+  const err = new TooSlow(`${message}${page}${rest}`);
+  err.hostFree = others <= FREE_HOST_SHARE;
+  err.host = !(share >= PAGE_BUSY_SHARE && err.hostFree);
   return err;
 }
 
 // Opens the page, renders it, and reads it at the middle of every scene.
-export async function renderVideo(folder, scenes, fixture, { chrome = findChrome(), ff = findFfmpeg(), outFile, budgetMs = RENDER_BUDGET_MS, frameMs = FRAME_LIMIT_MS } = {}) {
+export async function renderVideo(folder, scenes, fixture, { chrome = findChrome(), ff = findFfmpeg(), outFile, budgetMs = RENDER_BUDGET_MS, frameMs = FRAME_LIMIT_MS, loadMs = 20_000, readMs = 20_000 } = {}) {
   const started = Date.now();
   const overBudget = () => Date.now() - started > budgetMs;
   const { width, height, fps } = fixture.frame;
@@ -419,24 +425,39 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
   try {
     browser = await launchBrowser({ chrome });
     const page = await browser.newPage({ width, height, origin: server.origin });
-    const out = { loadError: null, tooSlow: null, frames: 0, distinct: 0, mp4: null, seconds: null, encodeError: null, mids: [] };
+    const out = { loadError: null, tooSlow: null, slowPage: null, frames: 0, distinct: 0, mp4: null, seconds: null, encodeError: null, mids: [] };
+    const slow = (err) => {
+      if (!(err instanceof TooSlow)) return;
+      if (!err.host) {
+        out.slowPage ??= err.message;
+        return;
+      }
+      out.tooSlow ??= `${err.message} (load ${os.loadavg()[0].toFixed(0)} on ${os.availableParallelism()} processors)`;
+      // free only if it was free each time
+      out.hostFree = (out.hostFree ?? true) && err.hostFree;
+    };
+    // A limit that was reached once and is not tried again: how much of the time the page
+    // itself worked is not known then, so more checks have to tell.
+    const once = async (what, from) => tooSlow(what, NaN, othersShare(from, await browser.processorTimes()));
+    const hostAtLoad = await browser.processorTimes();
     try {
-      await page.goto(`${server.origin}/video.html`, { timeoutMs: 20_000 });
+      await page.goto(`${server.origin}/video.html`, { timeoutMs: loadMs });
     } catch (err) {
       out.loadError = err.message;
+      if (err instanceof TimeLimit) slow(await once(err.message, hostAtLoad));
     }
     const renderStart = Date.now();
     const cpuAtStart = out.loadError ? 0 : await page.cpuSeconds();
-    const overall = async () => tooSlow(`the render took more than the ${budgetMs / 1000} s it may take in all`, ((await page.cpuSeconds()) - cpuAtStart) * 1000 / (Date.now() - renderStart));
-    const slow = (err) => {
-      if (err instanceof TooSlow && err.host) out.tooSlow ??= `${err.message} (load ${os.loadavg()[0].toFixed(0)} on ${os.availableParallelism()} processors)`;
-    };
+    const hostAtStart = await browser.processorTimes();
+    const overall = async () => tooSlow(`the render took more than the ${budgetMs / 1000} s it may take in all`, ((await page.cpuSeconds()) - cpuAtStart) * 1000 / (Date.now() - renderStart), othersShare(hostAtStart, await browser.processorTimes()));
     // Runs `work`, again if it was too slow, and gives its value. The tries after the
     // first are measured, for the share of the time that the page itself worked.
     const inTime = async (what, work) => {
       const spent = { ms: 0, cpu: 0 };
+      let host = null;
       for (let n = 1; ; n += 1) {
         const cpu = n > 1 ? await page.cpuSeconds() : 0;
+        if (n === 2) host = await browser.processorTimes();
         const t0 = Date.now();
         try {
           const value = await work();
@@ -449,7 +470,7 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
           spent.ms += Date.now() - t0;
           spent.cpu += ((await page.cpuSeconds()) - cpu) * 1000;
         }
-        if (n === FRAME_TRIES) throw tooSlow(`${what} took more than the ${frameMs / 1000} s a frame may take, ${n} times`, spent.cpu / spent.ms);
+        if (n === FRAME_TRIES) throw tooSlow(`${what} took more than the ${frameMs / 1000} s a frame may take, ${n} times`, spent.cpu / spent.ms, othersShare(host, await browser.processorTimes()));
       }
     };
     const total = Math.min(scenes.reduce((a, s) => a + s.duration, 0), fixture.duration_seconds.max + 5);
@@ -482,10 +503,12 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
       for (const s of scenes) {
         const mid = s.start + s.duration / 2;
         const seekMid = () => inTime(`the middle of scene ${s.id}`, () => page.evaluate(SEEK(mid, frameMs), { timeoutMs: frameMs }));
+        let host = null;
         try {
           if (overBudget()) throw await overall();
           await seekMid();
-          const probe = await page.evaluateIsolated(PROBE(s.id));
+          host = await browser.processorTimes();
+          const probe = await page.evaluateIsolated(PROBE(s.id), { timeoutMs: readMs });
           const drawn = await page.drawnFonts("globalThis.__gcJudgeItems", probe.items.length);
           probe.items.forEach((it, k) => { it.drawn = drawn[k]; });
           await page.evaluateIsolated(HIDE_TEXT);
@@ -494,11 +517,13 @@ export async function renderVideo(folder, scenes, fixture, { chrome = findChrome
           await page.evaluateIsolated(SHOW_TEXT);
           out.mids.push({ scene: s.id, time: mid, sceneVisible: probe.sceneVisible, items: probe.items.map((it) => ({ ...it, contrast: textContrast(it, bg, fixture.text.contrast) })), painted: probe.painted, faces: probe.faces, frame: probe.frame });
         } catch (err) {
-          slow(err);
+          slow(err instanceof TimeLimit ? await once(`scene ${s.id} could not be read in time: ${err.message}`, host) : err);
           out.mids.push({ scene: s.id, time: mid, error: err.message, items: [] });
         }
       }
     }
+    out.tookMs = Date.now() - renderStart;
+    out.others = othersShare(hostAtStart, await browser.processorTimes().catch(() => null));
     await new Promise((r) => setTimeout(r, 200));
     if (page.refused.some((r) => r.startsWith("Document "))) out.loadError ??= "the page tried to leave its own address";
     return { ...out, consoleErrors: page.consoleErrors, exceptions: page.exceptions, outside: page.outside, refused: page.refused, failed: page.failed };
@@ -542,6 +567,7 @@ export async function checkVideo(answerText, fixture, { workDir, render = render
       if (!(err instanceof BrowserFailure)) throw err;
       checks.render = { browserFailure: err.message };
     }
+    if (checks.render.slowPage && !checks.render.tooSlow) checks.slow_page = checks.render.slowPage;
   }
   return checks;
 }
@@ -632,23 +658,33 @@ export function slimVideoChecks(checks) {
 // The host's fault, not the answer's: no score, the answer is checked again.
 export function videoToolProblem(checks) {
   if (checks.render?.browserFailure) return `headless Chrome: ${checks.render.browserFailure}`;
-  return checks.render?.tooSlow ? `the host was too busy: ${checks.render.tooSlow}` : null;
+  if (!checks.render?.tooSlow) return null;
+  return `${checks.render.hostFree ? "too slow, and not yet clear why" : "the host was too busy"}: ${checks.render.tooSlow}`;
 }
 
 // Drawing is not counted as the page's own work, so a page that is too heavy to draw looks
-// like a busy host each time. After this many such checks the known-good sample decides.
+// like a busy host each time. After this many such checks the next one decides, if the
+// host is free then: see pageIsSlow.
 export const SLOW_CHECKS_BEFORE_CONTROL = 2;
+// About twice what the known-good sample takes on a free host (33 s on 12 processors).
+export const KNOWN_GOOD_MS = 60_000;
 const KNOWN_GOOD = fileURLToPath(new URL("../../model-tests/known-good/video/", import.meta.url));
 
-// Whether this host, as it is now, renders the known-good sample in time. If it does, a
-// page that stayed too slow is itself the reason.
+// Whether a page that was too slow is itself the reason. The sample alone cannot tell: it is
+// light, and in time on a very busy host too, where a page with more to draw is not. So
+// other programs must have left the processors free while the page was slow, and the sample
+// must be rendered at its normal speed right after.
+export const pageIsSlow = async (checks, fixture, opts) => checks.render?.hostFree === true && (await hostRendersKnownGood(fixture, opts));
+
+// Whether this host, as it is now, is free and renders the known-good sample at its normal speed.
 export async function hostRendersKnownGood(fixture, { workDir, ...opts }) {
   const answer = fixture.files.map((f) => `=== FILE: ${f} ===\n${fs.readFileSync(path.join(KNOWN_GOOD, f), "utf8").trimEnd()}\n=== END FILE ===`).join("\n\n");
   const dir = path.join(workDir, "known-good");
   try {
     fs.mkdirSync(dir, { recursive: true });
     const { render } = await checkVideo(answer, fixture, { ...opts, workDir: dir });
-    return Boolean(render.mp4) && !render.browserFailure && !render.tooSlow && !render.loadError && render.mids.every((m) => !m.error);
+    const good = Boolean(render.mp4) && !render.browserFailure && !render.tooSlow && !render.loadError && render.mids.every((m) => !m.error);
+    return good && render.tookMs <= KNOWN_GOOD_MS && render.others <= FREE_HOST_SHARE;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

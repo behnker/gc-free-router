@@ -5229,6 +5229,13 @@ test("124. N4: a limit that ends by itself is no paid plan, and the model is ask
     ["You have exceeded your free allowance, more requires a paid plan", "quota"],
     ["The free tier is busy: upgrade to a paid plan or try again later", "quota"],
     ["Quota: free tier limit: 0. Please retry in 34.07s", "quota"],
+    // times in one word, in ms, and as in the name of the header
+    ["Quota: free tier limit: 0. Please retry in 5h12m3s", "quota"],
+    ["Quota: free tier limit: 0. Please try again in 2m59.56s.", "quota"],
+    ["Quota: free tier limit: 0. Please retry in 734ms", "quota"],
+    ["Please upgrade to a paid plan or retry after 1d2h", "quota"],
+    ["More requires a paid plan. Retry-After: 60", "quota"],
+    ["More requires a paid plan. retry_after=60", "quota"],
     ["This model requires no paid plan; permission denied for this key", "permission"],
     ["This model does not require a paid plan, permission denied", "permission"],
     ["No paid plan needed, permission denied", "permission"],
@@ -5242,6 +5249,9 @@ test("124. N4: a limit that ends by itself is no paid plan, and the model is ask
     ["This model is not available on the free plan. Please upgrade your plan and retry your request.", "paid-plan-required"],
     ["This model is only available on paid plans. Upgrade today!", "paid-plan-required"],
     ["Please upgrade your plan and try again", "paid-plan-required"],
+    ["Requires a paid plan. Retry after you upgrade", "paid-plan-required"],
+    ["Images in 3D or in 4k require a paid plan", "paid-plan-required"],
+    ["This model requires a paid plan, as announced in 2025", "paid-plan-required"],
     ["Your free quota for this model is 0. Upgrade today and try again", "paid-plan-required"],
     ["You exceeded your current quota: free_tier_requests, limit: 0", "paid-plan-required"],
   ];
@@ -6252,6 +6262,7 @@ test("131. R2: the name of a model is not taken for an id", async () => {
   for (const message of [
     "No such model @cf/zai-org/glm-5.3 or task",
     "This model was retired, use @cf/zai-org/glm-4.7-flash.",
+    "This model was retired, use zai-org/glm-5.3 now",
   ]) {
     assert.equal(sanitizeRefusalMessage(message), message);
   }
@@ -6267,6 +6278,7 @@ test("131. R2: the name of a model is not taken for an id", async () => {
   for (const [message, leak] of [
     ["cf-account-id: ab12cd34ef56 refused", "ab12cd34"],
     ["x-org/ab12cd34ef56 refused", "ab12cd34"],
+    ["zai-org: ab12cd34ef56 refused", "ab12cd34"],
     ["@cf/zai-org/glm-5.3 is off for org ab12cd34ef56", "ab12cd34"],
   ]) {
     const r = await describe({ providerId: "cloudflare", modelId: "@cf/zai-org/glm-5.3", body: { error: { message } } });
@@ -6285,6 +6297,8 @@ test("132. R3: the end of a known key and short or spaced account numbers do not
     ["Invalid key (rStUv)", "StUv"],
     ["Invalid key ...QrStUv.", "StUv"],
     ["Invalid key: 4QrStUv", "StUv"],
+    ["Invalid key-StUv", "StUv"],
+    ["Invalid key_4QrStUv", "StUv"],
     ["Invalid key that ends with 'test'", "'test'"],
     ["Invalid key, last 4 characters: test", ": test"],
     ["Unknown account ending in 5018", "5018"],
@@ -6301,6 +6315,7 @@ test("132. R3: the end of a known key and short or spaced account numbers do not
   // Ordinary words, codes and amounts stay.
   for (const message of [
     "This is a test, error 5018",
+    "This is a pre-test, error-5018",
     "AiError: 5018: this account cannot use the model",
     "Limit per user: 10000 tokens, per account 10 000 requests, per project 50000 input tokens",
     "Account 5018 plan 12",

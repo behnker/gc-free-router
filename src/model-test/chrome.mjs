@@ -197,6 +197,13 @@ class Connection {
   }
 }
 
+// The share of all processors that other programs used between two processorTimes(). NaN
+// when it is not known, also for less than a second: the system counts in steps of 10 ms.
+export function othersShare(from, to) {
+  if (!from || !to || to.at - from.at < 1000 || !(to.all > from.all)) return NaN;
+  return Math.max(0, to.all - from.all - (to.own - from.own)) / ((to.at - from.at) * to.processors);
+}
+
 class Browser {
   constructor(conn, cleanup, pid) {
     this.conn = conn;
@@ -229,6 +236,25 @@ class Browser {
         await this.conn.send("Target.closeTarget", { targetId: info.targetId }, undefined, 5000).catch(() => {});
       })();
     });
+  }
+
+  // The processor time used so far, in ms, by every program on this host and by Chrome and
+  // the runner alone: see othersShare. Null when Chrome does not say.
+  async processorTimes() {
+    try {
+      const { processInfo } = await this.conn.send("SystemInfo.getProcessInfo", {}, undefined, 5000);
+      const cpus = os.cpus();
+      const runner = process.cpuUsage();
+      return {
+        at: Date.now(),
+        processors: cpus.length,
+        all: cpus.reduce((a, { times: t }) => a + t.user + t.nice + t.sys + t.irq, 0),
+        own: processInfo.reduce((a, p) => a + p.cpuTime * 1000, 0) + (runner.user + runner.system) / 1000,
+      };
+    } catch (err) {
+      if (/closed the connection/.test(err.message)) throw err;
+      return null;
+    }
   }
 
   async newPage({ width = 1280, height = 720, origin } = {}) {
@@ -308,21 +334,27 @@ class Page {
   // Resolves when the load event has fired, or fails after the time limit.
   async goto(url, { timeoutMs = 20_000 } = {}) {
     const loaded = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new BrowserFailure(`the page did not finish loading within ${timeoutMs / 1000} s`)), timeoutMs);
+      const timer = setTimeout(() => reject(new TimeLimit(`the page did not finish loading within ${timeoutMs / 1000} s`)), timeoutMs);
       this.loaded = () => { clearTimeout(timer); resolve(); };
     });
+    // on a very busy host the time may be up before Chrome has answered the next line
+    loaded.catch(() => {});
     const nav = await this.send("Page.navigate", { url });
     if (nav.errorText) throw new BrowserFailure(`the page could not be opened: ${nav.errorText}`);
     await loaded;
   }
 
-  // The value of an expression; a promise is awaited. Throws with the page's error text,
-  // or TimeLimit when Chrome stopped the script (it then says only "Internal error").
-  async evaluate(expression, { timeoutMs = 20_000 } = {}) {
+  // Throws TimeLimit when Chrome stopped the script (it then says only "Internal error").
+  async runScript(params, timeoutMs, where) {
     const t0 = Date.now();
-    const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: timeoutMs }, timeoutMs + 5000).catch((err) => {
-      throw Date.now() - t0 >= timeoutMs && !/closed the connection/.test(err.message) ? new TimeLimit(`a script in the page took more than ${timeoutMs / 1000} s`) : err;
+    return this.send("Runtime.evaluate", { ...params, awaitPromise: true, timeout: timeoutMs }, timeoutMs + 5000).catch((err) => {
+      throw Date.now() - t0 >= timeoutMs && !/closed the connection/.test(err.message) ? new TimeLimit(`a script in ${where} took more than ${timeoutMs / 1000} s`) : err;
     });
+  }
+
+  // The value of an expression; a promise is awaited. Throws with the page's error text.
+  async evaluate(expression, { timeoutMs = 20_000 } = {}) {
+    const r = await this.runScript({ expression, returnByValue: true }, timeoutMs, "the page");
     if (r.exceptionDetails) throw new BrowserFailure(`in the page: ${String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split("\n")[0]}`);
     return r.result.value;
   }
@@ -332,7 +364,7 @@ class Page {
   // getComputedStyle, Range, document.fonts or elementsFromPoint answer here.
   async evaluateIsolated(expression, { timeoutMs = 20_000, returnByValue = true } = {}) {
     const contextId = await this.isolatedWorld();
-    const r = await this.send("Runtime.evaluate", { expression, contextId, awaitPromise: true, returnByValue, timeout: timeoutMs }, timeoutMs + 5000);
+    const r = await this.runScript({ expression, contextId, returnByValue }, timeoutMs, "the judge's world");
     if (r.exceptionDetails) throw new BrowserFailure(`in the judge's world: ${String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split("\n")[0]}`);
     return returnByValue ? r.result.value : r.result;
   }

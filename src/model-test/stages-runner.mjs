@@ -16,7 +16,7 @@ import { promoBrief, sentPromoBrief, showcaseBrief } from "./chain.mjs";
 import { buildDesignPrompt, extractDesign, scoreDesign } from "./design.mjs";
 import { buildTestPrompt, checkTestStage, scoreTestStage, testToolProblem } from "./testing.mjs";
 import { missingTools } from "./tools.mjs";
-import { SLOW_CHECKS_BEFORE_CONTROL, buildVideoPrompt, checkVideo, gcdsFontsMissing, hostRendersKnownGood, scoreVideo, slimVideoChecks, videoSourceText, videoToolProblem } from "./video.mjs";
+import { SLOW_CHECKS_BEFORE_CONTROL, buildVideoPrompt, checkVideo, gcdsFontsMissing, pageIsSlow, scoreVideo, slimVideoChecks, videoSourceText, videoToolProblem } from "./video.mjs";
 
 // Part 1, the text stages; part 2, the stages that make and check code, pages and video;
 // then the chained run on the model's own answers, which is not scored.
@@ -213,16 +213,17 @@ function trimChecks(checks) {
 // A stage whose answer is made into something and checked by tools. Tools that are
 // missing stop it before anything is sent. An answer whose checks could not be made
 // (a tool broke, not the answer) is kept, and checked again on resume without a new request.
-// `tooSlow` says whether the checks failed for want of time, and `hostIsFast` whether this
-// host does the same work on a known-good answer: after SLOW_CHECKS_BEFORE_CONTROL slow
-// checks of one answer, a fast host means that the answer is slow, and it is scored.
-async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () => null, before, slim = (c) => c, needs = () => null, tooSlow = () => false, hostIsFast }) {
+// `tooSlow` says whether the checks failed for want of time, and `answerIsSlow` whether this
+// host was free and does the same work on a known-good answer at its normal speed: after
+// SLOW_CHECKS_BEFORE_CONTROL slow checks of one answer that means that the answer is slow,
+// and it is scored.
+async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () => null, before, slim = (c) => c, needs = () => null, tooSlow = () => false, answerIsSlow }) {
   const missing = missingTools(stage, ctx.opts.found);
   const need = needs();
   if (need) missing.push(need);
   if (missing.length) throw new StageFailure(FAILED.notFinished, `tools missing, nothing was sent: ${missing.join("; ")}`);
   const prepared = before ? await before() : null;
-  const work = path.join(modelDir(ctx.dir, ctx.model), stage);
+  const work = ctx.work ?? path.join(modelDir(ctx.dir, ctx.model), stage);
   const reuse = (ctx.again || ctx.previous?.recheck) && typeof ctx.previous.answer_text === "string";
   let answer;
   if (reuse) answer = { text: ctx.previous.answer_text, finish: ctx.previous.finish_reason };
@@ -241,9 +242,9 @@ async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () 
     checks = await check(answer.text, work, prepared);
     problem = toolProblem(checks);
     if (problem && tooSlow(checks)) {
-      if (slowChecks >= SLOW_CHECKS_BEFORE_CONTROL && (await hostIsFast(work))) {
+      if (slowChecks >= SLOW_CHECKS_BEFORE_CONTROL && (await answerIsSlow(checks, work))) {
         problem = null;
-        checks.slow_page = `too slow in ${slowChecks + 1} checks, while the known-good sample was rendered in time on the same host`;
+        checks.slow_page = `too slow in ${slowChecks + 1} checks, in the last one on a free host that rendered the known-good sample at its normal speed: ${checks.render.tooSlow}`;
       }
       slowChecks += 1;
     }
@@ -288,7 +289,7 @@ function runVideoStage(ctx, stage = "video", brief, sourceText) {
     prompt: () => buildVideoPrompt(fixture, brief),
     check: (text, workDir) => checkVideo(text, fixture, { workDir, ...tools }),
     tooSlow: (checks) => Boolean(checks.render?.tooSlow),
-    hostIsFast: (workDir) => hostRendersKnownGood(fixture, { workDir, ...tools }),
+    answerIsSlow: (checks, workDir) => pageIsSlow(checks, fixture, { workDir, ...tools }),
     score: (checks) => scoreVideo(checks, fixture, sourceText ?? videoSourceText(fixture)),
     toolProblem: videoToolProblem,
     slim: slimVideoChecks,
@@ -301,11 +302,17 @@ function runShowcase(ctx) {
   return runBuildStage(ctx, "showcase", brief);
 }
 
-function runPromo(ctx) {
+async function runPromo(ctx) {
   // a saved answer is judged on the material it was made from, not on today's scores
   const saved = (ctx.again || ctx.previous?.recheck) && typeof ctx.previous.answer_text === "string";
-  const brief = (saved && sentPromoBrief(ctx.dir, ctx.model, ctx.previous.answer_text)) || promoBrief(ctx.dir, ctx.model, ctx.label);
-  return runVideoStage(ctx, "promo", brief, brief);
+  const sent = saved ? sentPromoBrief(ctx.dir, ctx.model, ctx.previous.answer_text) : null;
+  const unknown = saved && !sent;
+  // a score that stands is better than one on figures that the answer may never have seen
+  if (unknown && ctx.previous.status === "ok") throw new StageFailure(FAILED.notFinished, "the record of its request is gone, so the figures it was given are not known");
+  const brief = sent || promoBrief(ctx.dir, ctx.model, ctx.label);
+  const result = await runVideoStage(ctx, "promo", brief, brief);
+  if (unknown && result.status === "ok") result.remarks = [...(result.remarks || []), "judged on the scores of the day of the check, because the record of its request is gone; figures it was given before may count as invented"];
+  return result;
 }
 
 const RUN = {
@@ -323,6 +330,7 @@ const askedRevision = (previous) => previous?.asked_revision ?? previous?.fixtur
 // `opts` replaces tools in tests: { found, ensureToolchain, buildTools, runTest, render, gcds }.
 export async function runAllStages({ dir, model, maxRequests = 30, stages = STAGES, catalogLabel = model, clock, opts = {} }) {
   const runner = new Runner({ dir, model, maxRequests, clock });
+  putBackFiles(dir, model);
   writeJsonAtomic(path.join(modelDir(dir, model), "model.json"), { model, label: catalogLabel, max_requests: maxRequests });
 
   // a stage after which the model stayed unavailable or was not found
@@ -374,35 +382,57 @@ export async function runAllStages({ dir, model, maxRequests = 30, stages = STAG
 
 // ---------- saved answers, checked again ----------
 
-// The promo comes first: when the record of its request is gone, its material is built
-// again from the scores of the other stages, which must then still be the old ones.
+// The promo comes first: when it has no score yet and the record of its request is gone, its
+// material is built again from the scores of the other stages, which must then still be the
+// old ones.
 export const RECHECK_ORDER = ["promo", ...STAGES.filter((s) => s !== "probes" && s !== "promo")];
+
+// What a stage made from its answer stands in the folder of the stage. A recheck makes its
+// files in "<stage>.new", and only when it is through are they put in the place of the old
+// ones, which are in "<stage>.before" for that moment. A folder of that name that is still
+// there comes from a recheck that was broken off, and holds the files of the score that stands.
+const besides = (dir, model, stage, end = "") => path.join(path.dirname(stageResultPath(dir, model, stage)), `${stage}${end}`);
+export function putBackFiles(dir, model) {
+  for (const stage of STAGES) {
+    const before = besides(dir, model, stage, ".before");
+    if (!fs.existsSync(before)) continue;
+    const work = besides(dir, model, stage);
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.renameSync(before, work);
+  }
+}
+
+// The same result, with every path in the folder `from` written as one in `to`.
+function withFolder(result, from, to) {
+  const inJson = (p) => JSON.stringify(p).slice(1, -1);
+  return JSON.parse(JSON.stringify(result).split(inJson(from)).join(inJson(to)));
+}
+
+// The scores that a result had before, the oldest first, with the one that is replaced now.
+function earlierScores(previous, score, revision) {
+  const list = previous.earlier_scores || [];
+  if (previous.status !== "ok" || (previous.score === score && (previous.fixture_revision ?? null) === revision)) return list;
+  return [...list, { score: previous.score, fixture_revision: previous.fixture_revision ?? null, scored_at: previous.checked_at ?? previous.recorded_at ?? null }];
+}
 
 // Checks the saved answers of one model again with today's checks, and sends nothing. A
 // score that stood stays, with what was made from the answer, when the new check cannot be
-// made. Returns for each stage { stage, before, now, reason?, kept?, asked_revision, revision }.
+// made or is broken off; one that is replaced is kept in `earlier_scores`. Returns for each
+// stage { stage, before, now, reason?, kept?, asked_revision, revision }.
 export async function recheckAnswers({ dir, model, stages = STAGES, catalogLabel = model, opts = {} }) {
   const done = [];
+  putBackFiles(dir, model);
   for (const stage of RECHECK_ORDER.filter((s) => stages.includes(s))) {
     const file = stageResultPath(dir, model, stage);
     const previous = readJson(file);
     if (!hasSavedAnswer(stage, previous)) continue;
     const had = previous.status === "ok";
-    // what was made from the answer is put aside until the new check is through; one that
-    // is still aside comes from a check that was broken off
-    const work = path.join(modelDir(dir, model), stage);
-    const aside = `${work}.before`;
-    const putBack = () => {
-      if (!fs.existsSync(aside)) return;
-      fs.rmSync(work, { recursive: true, force: true });
-      fs.renameSync(aside, work);
-    };
-    putBack();
-    const existed = fs.existsSync(work);
-    if (had && existed) fs.renameSync(work, aside);
+    const [work, fresh, before] = ["", ".new", ".before"].map((end) => besides(dir, model, stage, end));
+    const dropFresh = () => fs.rmSync(fresh, { recursive: true, force: true });
+    dropFresh();
     let result;
     try {
-      result = await RUN[stage]({ dir, model, label: catalogLabel, runner: null, previous, opts, again: true });
+      result = await RUN[stage]({ dir, model, label: catalogLabel, runner: null, previous, opts, again: true, work: fresh });
     } catch (err) {
       result = { status: FAILED.notFinished, reason: err instanceof StageFailure ? err.reason : `fault in the test set: ${err.message}` };
     }
@@ -411,17 +441,24 @@ export async function recheckAnswers({ dir, model, stages = STAGES, catalogLabel
     if (result.status !== "ok") row.reason = result.reason;
     if (result.status !== "ok" && (had || !result.recheck)) {
       // the old result says more than this one
-      if (existed) putBack();
-      else fs.rmSync(work, { recursive: true, force: true });
+      dropFresh();
       done.push({ ...row, kept: true });
       continue;
     }
+    const earlier = earlierScores(previous, result.score, row.revision);
+    const made = fs.existsSync(fresh);
+    if (made) {
+      if (fs.existsSync(work)) fs.renameSync(work, before);
+      fs.renameSync(fresh, work);
+    }
     writeJsonAtomic(file, {
-      stage, model, ...result, checked_again: true, asked_revision: row.asked_revision,
+      stage, model, ...withFolder(result, fresh, work), checked_again: true, asked_revision: row.asked_revision, ...(earlier.length ? { earlier_scores: earlier } : {}),
       ...Object.fromEntries(FIGURES.map((key) => [key, previous[key] ?? null])),
       events: previous.events || [], fixture_revision: row.revision, recorded_at: previous.recorded_at ?? null, checked_at: new Date().toISOString(),
     });
-    fs.rmSync(aside, { recursive: true, force: true });
+    // under a name that is never put back, so that it may also be broken off here
+    if (fs.existsSync(before)) fs.renameSync(before, fresh);
+    dropFresh();
     done.push(row);
   }
   return done;

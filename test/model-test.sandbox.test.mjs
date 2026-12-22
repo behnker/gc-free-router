@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CHROME_FLAGS, PROFILE_PREFIX, TimeLimit, launchBrowser, removeStaleProfiles, requestAllowed } from "../src/model-test/chrome.mjs";
+import { CHROME_FLAGS, PROFILE_PREFIX, TimeLimit, launchBrowser, removeStaleProfiles, requestAllowed, othersShare } from "../src/model-test/chrome.mjs";
 import { buildToolProblem, buildTools, bundleInputsOutside, checkPage, ensureToolchain, importAllowed, importsOf, lockMismatch, rustBanned, scoreBuild } from "../src/model-test/build.mjs";
 import { jsCode } from "../src/model-test/lex.mjs";
 import { solidPng, decodePng } from "../src/model-test/png.mjs";
@@ -21,7 +21,7 @@ import { STRICT_CSP, serveFolder } from "../src/model-test/serve.mjs";
 import { loadFixture } from "../src/model-test/stages.mjs";
 import { RUNS_PER_VERSION, WELL_INSIDE, buildTestPrompt, checkTestStage, disguise, readFixtureFile, runOneTest, runPassed, scoreTestStage, tapCounts, testCodeProblems, testToolProblem } from "../src/model-test/testing.mjs";
 import { findCargo, findChrome, findFfmpeg, keptOutput, run, runSandboxedNode, runSandboxedPair } from "../src/model-test/tools.mjs";
-import { FRAME_LIMIT_MS, VIDEO_CSP, checkVideo, fontProblems, hostRendersKnownGood, layoutProblems, renderVideo, scoreVideo, textContrast, tooSlow, videoToolProblem } from "../src/model-test/video.mjs";
+import { FRAME_LIMIT_MS, FREE_HOST_SHARE, KNOWN_GOOD_MS, VIDEO_CSP, checkVideo, fontProblems, hostRendersKnownGood, layoutProblems, renderVideo, scoreVideo, textContrast, tooSlow, videoToolProblem } from "../src/model-test/video.mjs";
 import { Objects } from "../src/model-test/apart/link.mjs";
 import { withoutHome } from "../src/model-test/report.mjs";
 
@@ -990,10 +990,42 @@ test("real Chrome and ffmpeg: meta refresh to another port is refused; a seek th
 
 // ---------- the video's time limits on a busy host ----------
 
-test("video: too slow is the page's fault only if the page itself worked for most of the time", () => {
+test("video: too slow is the page's fault only if the page itself worked for most of the time, on a free host", () => {
   assert.ok(FRAME_LIMIT_MS >= 5000);
-  assert.deepEqual([tooSlow("x", 0.95).host, tooSlow("x", 0.8).host, tooSlow("x", 0.79).host, tooSlow("x", 0).host, tooSlow("x", NaN).host], [false, false, true, true, true]);
-  assert.match(tooSlow("frame 3 took too long", 0.5).message, /^frame 3 took too long; the page itself worked for 50% of that time$/);
+  assert.deepEqual([0.95, 0.8, 0.79, 0, NaN].map((share) => tooSlow("x", share, 0.02).host), [false, false, true, true, true]);
+  // a page that worked all the time may still have been held up by other programs
+  assert.deepEqual([0, 0.1, 0.11, 0.8, NaN, undefined].map((others) => tooSlow("x", 0.95, others).host), [false, false, true, true, true, true]);
+  assert.deepEqual([0, 0.1, 0.11, 0.8, NaN, undefined].map((others) => tooSlow("x", 0.1, others).hostFree), [true, true, false, false, false, false]);
+  assert.equal(tooSlow("frame 3 took too long", 0.5, 0.123).message, "frame 3 took too long; the page itself worked for 50% of that time; other programs used 12% of the processors");
+  assert.equal(tooSlow("frame 3 took too long", NaN, NaN).message, "frame 3 took too long");
+});
+
+test("video: the share of the processors that other programs used", () => {
+  const at = (ms, all, own) => ({ at: ms, processors: 4, all, own });
+  assert.equal(othersShare(at(0, 100, 50), at(10_000, 20_100, 50)), 0.5);
+  assert.equal(othersShare(at(0, 100, 50), at(10_000, 20_100, 18_050)), 0.05, "Chrome's own work is not counted, however much");
+  assert.equal(othersShare(at(0, 100, 50), at(10_000, 1100, 1100)), 0);
+  // not known: no figures, too short a time, or a system that does not count
+  for (const [a, b] of [[null, at(9000, 9, 9)], [at(0, 0, 0), null], [at(0, 0, 0), at(999, 900, 1)], [at(0, 0, 0), at(5000, 0, 400)]]) assert.ok(Number.isNaN(othersShare(a, b)));
+});
+
+test("real Chrome: its own work is told from that of other programs", { skip: !chrome && "no headless Chrome here" }, async () => {
+  const b = await launchBrowser({ chrome });
+  const other = spawn(process.execPath, ["-e", "for (;;);"], { stdio: "ignore" });
+  try {
+    const page = await b.newPage({ origin: "http://127.0.0.1:1" });
+    const from = await b.processorTimes();
+    const cpu = await page.cpuSeconds();
+    await page.evaluate("for (const e = performance.now() + 2000; performance.now() < e;);", { timeoutMs: 20_000 });
+    const worked = ((await page.cpuSeconds()) - cpu) * 1000;
+    const to = await b.processorTimes();
+    assert.ok(worked > 0 && to.own - from.own >= worked * 0.8, `${to.own - from.own} ms counted, the page alone worked ${worked}`);
+    assert.ok(othersShare(from, to) > 0, "the other program is seen");
+    assert.ok(othersShare(from, to) <= 1.05);
+  } finally {
+    other.kill("SIGKILL");
+    await b.close();
+  }
 });
 
 const noVideo = (!chrome || !ff) && "no headless Chrome or ffmpeg here";
@@ -1019,28 +1051,44 @@ test("real Chrome and ffmpeg: a slow middle of a scene is tried again and costs 
 
 test("real Chrome and ffmpeg: the known-good sample tells whether the host is fast enough", { skip: noVideo }, async () => {
   const workDir = tmp("known-good");
-  const at = (opts) => hostRendersKnownGood(VIDEO, { workDir, render: (d, s, f, o) => renderVideo(d, s.slice(0, 1), f, { ...o, ...opts }) });
-  assert.equal(await at({ frameMs: 60_000, budgetMs: 600_000 }), true);
-  assert.equal(await at({ frameMs: 1 }), false);
+  const at = (opts, over) => hostRendersKnownGood(VIDEO, { workDir, render: async (d, s, f, o) => ({ ...(await renderVideo(d, s.slice(0, 1), f, { ...o, ...opts })), ...over }) });
+  let real;
+  const free = { others: FREE_HOST_SHARE, tookMs: KNOWN_GOOD_MS };
+  assert.equal(await hostRendersKnownGood(VIDEO, { workDir, render: async (d, s, f, o) => { real = await renderVideo(d, s.slice(0, 1), f, { ...o, frameMs: 60_000, budgetMs: 600_000 }); return { ...real, ...free }; } }), true);
+  assert.ok(real.tookMs > 0 && real.others >= 0, "both are measured");
+  // rendered well, but on a host that other programs use, at half the speed, or with neither known
+  for (const over of [{ others: FREE_HOST_SHARE + 0.01 }, { others: NaN }, { tookMs: KNOWN_GOOD_MS + 1 }, { others: undefined, tookMs: undefined }]) {
+    assert.equal(await hostRendersKnownGood(VIDEO, { workDir, render: async () => ({ ...real, ...free, ...over }) }), false, JSON.stringify(over));
+  }
+  assert.equal(await at({ frameMs: 1 }, free), false);
   assert.deepEqual(fs.readdirSync(workDir), [], "nothing of it stays beside the answer");
 });
 
 test("real Chrome and ffmpeg: a render that stays too slow though the page does little is set aside; the limit is named", { skip: noVideo }, async () => {
   // no frame can be taken in 1 ms, and the page is not the reason
   const frame = await videoRun(twoScenes, fakePage(""), { frameMs: 1 });
-  assert.match(videoToolProblem(frame.checks) || "", /the host was too busy: frame 0 took more than the 0\.001 s a frame may take, 3 times; the page itself worked for \d+% of that time \(load \d+ on \d+ processors\)/);
+  assert.match(videoToolProblem(frame.checks) || "", /the host was too busy: frame 0 took more than the 0\.001 s a frame may take, 3 times; the page itself worked for \d+% of that time(?:; other programs used \d+% of the processors)? \(load \d+ on \d+ processors\)/);
   const budget = await videoRun(twoScenes, fakePage(""), { budgetMs: 1 });
   assert.match(videoToolProblem(budget.checks) || "", /the host was too busy: the render took more than the 0\.001 s it may take in all/);
+  // the same for a page that is not loaded, or a scene that is not read, in time
+  const load = await videoRun(twoScenes, fakePage(""), { loadMs: 1 });
+  assert.match(videoToolProblem(load.checks) || "", /the host was too busy: the page did not finish loading within 0\.001 s/);
+  const many = fakePage("", 'for (let i = 0; i < 3000; i += 1) document.querySelector("section").append(Object.assign(document.createElement("i"), { textContent: "x" }));');
+  const read = await videoRun(twoScenes, many, { readMs: 1 });
+  assert.match(videoToolProblem(read.checks) || "", /the host was too busy: scene one could not be read in time: a script in the judge's world took more than 0\.001 s/);
 });
 
 test("real Chrome and ffmpeg: a page that never ends a frame is stopped, and judged by the processor time it had", { skip: noVideo }, async () => {
   const { checks } = await videoRun(twoScenes, withSeek("for (;;);"), { frameMs: 700 });
-  const m = /frame 0 took more than the 0\.7 s a frame may take, 3 times; the page itself worked for (\d+)% of that time/.exec(checks.render.loadError);
+  const m = /frame 0 took more than the 0\.7 s a frame may take, 3 times; the page itself worked for (\d+)% of that time; other programs used (\d+)% of the processors/.exec(checks.render.loadError);
   assert.ok(m, checks.render.loadError);
-  const share = Number(m[1]);
+  const [share, others] = m.slice(1).map(Number);
   assert.ok(share > 5 && share <= 110, `${share}%: the page's own work is measured`);
-  // on a busy host the page may not have had the processor; at the threshold rounding decides
-  if (share !== 80) assert.equal(videoToolProblem(checks) === null, share > 80, `${share}%`);
+  // on a busy host the page may not have had the processor; at the thresholds rounding decides
+  if (share !== 80 && others !== 10) {
+    assert.equal(videoToolProblem(checks) === null, share > 80 && others < 10, m[0]);
+    assert.equal(Boolean(checks.slow_page), share > 80 && others < 10, "a page that is to blame is named as slow");
+  }
 });
 
 test("real Chrome: a script that Chrome stops is named as a time limit; an error of the page is not", { skip: !chrome && "no headless Chrome here" }, async () => {

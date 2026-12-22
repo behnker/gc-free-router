@@ -1309,6 +1309,12 @@ test("command: recheck gives saved answers today's score and needs no router", a
   assert.equal(text.code, 0, text.err);
   assert.match(text.out, /press: 100\/100 \(was 7; asked with revision 1 of the fixture, checked with 2\)[\s\S]*Nothing was sent/);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).score, 100);
+  // the report shows both scores, and puts back the files of a recheck that was broken off
+  const promo = path.join(path.dirname(file), "promo");
+  fs.mkdirSync(`${promo}.before`);
+  assert.equal((await cli(["report", ...at])).code, 0);
+  assert.match(fs.readFileSync(path.join(out, "old", "summary.md"), "utf8"), /Press release: checked again on [\d-]{10}; 100 now, before 7 \(revision 1 of the fixture\)/);
+  assert.deepEqual([fs.existsSync(promo), fs.existsSync(`${promo}.before`)], [true, false]);
   const json = JSON.parse((await cli(["recheck", ...at, "--models", M, "--stages", "press,video", "--json"])).out);
   assert.deepEqual(json.results.map((m) => [m.model, m.stages.map((s) => [s.stage, s.before, s.now])]), [[M, [["press", 100, 100]]]]);
   for (const [args, want] of [[["recheck", "--out", out], /--run RUN_ID is required/], [["recheck", ...at, "--models", "a/b"], /model not in this run: a\/b/], [["recheck", ...at, "--stages", "x"], /unknown stage x/]]) {
