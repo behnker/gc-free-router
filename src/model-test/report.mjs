@@ -273,7 +273,12 @@ export function maskNames(text, models, keep = "") {
 }
 
 const ALPHABET = "BCDFGHJKLMNPQRSTVWXZ23456789";
-const newCode = () => Array.from(crypto.randomBytes(4), (b) => ALPHABET[b % ALPHABET.length]).join("");
+// A code starts with two letters: "V4TV", "K3BC" or "55BX" would read like the version or size of a model.
+const newCode = () => {
+  let code;
+  do code = Array.from(crypto.randomBytes(4), (b) => ALPHABET[b % ALPHABET.length]).join(""); while (!/^[A-Z]{2}/.test(code));
+  return code;
+};
 
 // The packet shows every answer under a random code and in the order of the codes.
 // Which code is whose stands only in judge-key.json. An answer keeps its code when

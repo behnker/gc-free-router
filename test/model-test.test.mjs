@@ -1,6 +1,7 @@
 import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -1284,6 +1285,29 @@ test("the packet names no product, family or version of a model either", async (
   assert.doesNotMatch(guides, LEAK);
   const others = ["nvidia/moonshotai/kimi-k3.1-pro", "nvidia/minimaxai/minimax-m3.1-flash"];
   for (const text of ["K3.1 Pro here", "the K3 family", "Kimi-K3.1-Pro", "MiniMax-M3.1 Flash", "M3.1 is fast", "Hailuo video", "Moonshot AI's Kimi", "NVIDIA Megatron-LM"]) assert.doesNotMatch(maskNames(text, others), LEAK, text);
+});
+
+test("a random code in the packet never reads like the version or size of a model", async (t) => {
+  const letters = "BCDFGHJKLMNPQRSTVWXZ23456789";
+  const bad = ["V4TV", "K3BC", "M3XX", "55BX", "2222"];
+  const real = crypto.randomBytes;
+  const drawn = [];
+  t.mock.method(crypto, "randomBytes", (n, ...rest) => {
+    if (n !== 4 || !bad.length) return real(n, ...rest);
+    drawn.push(bad[0]);
+    return Buffer.from([...bad.shift()].map((c) => letters.indexOf(c)));
+  });
+  const models = [...PILOT, THIRD];
+  const dir = await finishedRun(models, (model, body) => rightAnswer(body));
+  const { md } = writeJudgePacket(dir, buildResultsJson(dir));
+  assert.deepEqual(drawn, ["V4TV", "K3BC", "M3XX", "55BX", "2222"]);
+  const codes = Object.keys(JSON.parse(fs.readFileSync(path.join(dir, "judge-key.json"), "utf8")).answers);
+  assert.ok(codes.length >= 4);
+  for (const code of codes) {
+    assert.match(code, /^[A-Z]{2}[A-Z2-9]{2}$/);
+    assert.ok(md.includes(`<<<<< START ${code} >>>>>`), code);
+    assert.doesNotMatch(code, LEAK);
+  }
 });
 
 test("masking and the last look leave ordinary text alone", () => {

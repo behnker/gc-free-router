@@ -152,6 +152,21 @@ function redactPieces(text, value) {
   return out + text.slice(done);
 }
 
+// Providers often name a key by its last characters ("key ending in StUv"). The last 4 to 7 characters of a known
+// value of 12 or more go when they stand alone. An end that looks like a word or a number only goes when the text
+// says that it is an end: "test" or "5018" may be an ordinary part of the message.
+function redactEnds(text, value) {
+  let out = text;
+  for (let n = Math.min(PIECE - 1, value.length - PIECE); n >= 4; n -= 1) {
+    const end = value.slice(-n);
+    if (!/^[A-Za-z0-9]+$/.test(end)) continue;
+    const ordinary = /^(?:\d+|[A-Z]?[a-z]+|[A-Z]+)$/.test(end);
+    const before = ordinary ? "\\b(?:end(?:s|ing)?|last)\\b[^.]{0,25}?" : "";
+    out = out.replace(new RegExp(`(${before})(?<![\\w-])${end}(?![\\w-])`, "g"), "$1[redacted]");
+  }
+  return out;
+}
+
 // Every key, token, password and account, project or gateway id in the environment, however it is broken up.
 function redactKnownValues(text, env) {
   let out = text;
@@ -164,7 +179,7 @@ function redactKnownValues(text, env) {
     if (core.length >= 8) {
       out = out.replace(new RegExp(core.split("").join("[^A-Za-z0-9]{0,6}"), "gi"), "[redacted]");
     }
-    out = redactPieces(out, value);
+    out = redactEnds(redactPieces(out, value), value);
   }
   return out;
 }
@@ -173,20 +188,32 @@ function redactKnownValues(text, env) {
 const isPlainWords = (s) => /^(?:[a-z]+(?:[_-][a-z]+)+|[A-Z]+(?:[_-][A-Z]+)+)$/.test(s);
 
 // What follows a word that announces an id or a key: "account_id=...", "API key provided: ...", "tenant '...'".
-const NAMED_VALUE = new RegExp(
-  "(?<![A-Za-z])" +
-    "((?:accounts?|acct|tenant|org|organi[sz]ation|users?|projects?|team|workspace|customer|(?:api|access|auth|secret)?[_-]?(?:key|token|secret))" +
-    "(?:[\\s_-]?id)?" +
-    "(?:\\s+(?:is|was|with|id|number|named|provided|given|used|value))*" +
-    "[\\s:=#/\"'`(\\[_-]{1,4})" +
-    "([A-Za-z0-9][A-Za-z0-9_.-]{5,})",
-  "gi"
+// In "@cf/zai-org/glm-5.3" the word is part of a model's name and announces nothing.
+const OWNER = "accounts?|acct|tenant|org|organi[sz]ation|users?|projects?|team|workspace|customer";
+const announced = (words, value) =>
+  new RegExp(
+    `(?<![A-Za-z]|@(?:cf|hf)/[\\w.-]{0,40})((?:${words})(?:[\\s_-]?id)?` +
+      "(?:\\s+(?:is|was|with|id|number|no\\.?|named|provided|given|used|value))*" +
+      `[\\s:=#/"'\`(\\[_-]{1,4})(${value})`,
+    "gi"
+  );
+const NAMED_VALUE = announced(
+  `${OWNER}|(?:api|access|auth|secret)?[_-]?(?:key|token|secret)`,
+  "[A-Za-z0-9][A-Za-z0-9_.-]{5,}"
+);
+// Account numbers of five digits, or with spaces: "account number: 12345", "ACCOUNT 1234 5678 9012". An amount
+// ("per user: 10000 tokens", "10 000 requests") is none.
+const NAMED_NUMBER = announced(
+  OWNER,
+  "(?:\\d{1,9}(?: \\d{1,9})+|\\d{5})(?![\\w-]|[.,]\\d| \\d)" +
+    "(?! ?(?:/|(?:[a-z]+ )?(?:requests?|tokens?|neurons?|credits?|calls?|characters?|images?|seconds?|minutes?|hours?|days?|per)\\b))"
 );
 // A word with a digit, or a long one that is no word: not "account restricted" or "key authentication_failed".
 const looksLikeId = (s) => /\d/.test(s) || (s.length >= 16 && !isPlainWords(s) && !/^(?:[a-z]+|[A-Z]+)$/.test(s));
 
-// Expects the output of normaliseText().
-function redactSecrets(text, env) {
+// Expects the output of normaliseText(). ownNames: the provider and the model that were asked; no secret.
+function redactSecrets(text, env, ownNames = []) {
+  const isOwnName = (s) => ownNames.some((n) => lowerAscii(n).includes(lowerAscii(s).replace(/[.]+$/, "")));
   return redactKnownValues(text, env)
     .replace(/\bBearer\s+[^\s"',;()]+/gi, "[redacted]")
     .replace(
@@ -207,8 +234,9 @@ function redactSecrets(text, env) {
     )
     .replace(/[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g, "[email]")
     .replace(/([?&][\w.-]*(?:key|token|secret|sig|auth|password|code|id)[\w.-]*=)[^&\s"'<>]+/gi, "$1[redacted]") // in a URL
-    .replace(NAMED_VALUE, (m, name, value) => (looksLikeId(value) ? `${name}[id]` : m))
-    .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}/g, (m) => (isPlainWords(m) ? m : "[redacted]"))
+    .replace(NAMED_NUMBER, (m, name, value) => (value.replace(/ /g, "").length >= 5 ? `${name}[id]` : m))
+    .replace(NAMED_VALUE, (m, name, value) => (looksLikeId(value) && !isOwnName(value) ? `${name}[id]` : m))
+    .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,}/g, (m) => (isPlainWords(m) || isOwnName(m) ? m : "[redacted]"))
     // Shorter than that: hex digits, or a mix of digits, small and capital letters.
     .replace(/(?<![A-Za-z0-9])(?=[0-9]*[a-f])(?=[a-f]*[0-9])[0-9a-f]{16,}(?![A-Za-z0-9])/gi, "[redacted]")
     .replace(/(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=[A-Z0-9]*[a-z])(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{16,}/g, "[redacted]")
@@ -233,10 +261,10 @@ function dropLastWord(text) {
 }
 
 // Safe to show, but not yet cut to its length.
-function cleanText(text, env) {
+function cleanText(text, env, ownNames) {
   const raw = String(text || "");
   const start = raw.length > MAX_TEXT_CHARS ? dropLastWord(raw.slice(0, MAX_TEXT_CHARS)) : raw;
-  return toPrintableAscii(redactSecrets(normaliseText(start), env));
+  return toPrintableAscii(redactSecrets(normaliseText(start), env, ownNames));
 }
 
 function shorten(text) {
@@ -289,15 +317,16 @@ export function requestQuoteTest(messages) {
     const start = text.slice(0, 3 * MAX_MESSAGE_CHARS); // no more than the start is ever kept
     const said = ` ${wordsOf(start)} `;
     if (short.some((t) => said.includes(` ${t} `))) return true;
+    const names = ownNames.map((n) => ` ${wordsOf(n)} `);
+    const isOwn = (t) => names.some((n) => n.includes(` ${t} `));
     const words = said.trim().split(" ");
     for (let i = 0; i + 4 <= words.length; i += 1) {
       const run = words.slice(i, i + 4).join(" ");
-      if (run.length >= 16 && all.includes(` ${run} `)) return true;
+      if (run.length >= 16 && all.includes(` ${run} `) && !isOwn(run)) return true;
     }
-    const names = ownNames.map((n) => ` ${wordsOf(n)} `);
     for (const [, double, single, back] of start.matchAll(/"([^"]{4,})(?:"|$)|(?<![A-Za-z0-9])'([^']{4,})(?:'|$)|`([^`]{4,})(?:`|$)/g)) {
       const quoted = wordsOf(double || single || back);
-      if (quoted.length >= 4 && all.includes(` ${quoted} `) && !names.some((n) => n.includes(` ${quoted} `))) return true;
+      if (quoted.length >= 4 && all.includes(` ${quoted} `) && !isOwn(quoted)) return true;
     }
     return false;
   };
@@ -376,9 +405,24 @@ export function extractProviderError(bodyText, httpStatus, complete = true) {
 
 // ---- What the refusal means ----
 
-// A limit that ends by itself. "Try again after upgrading" does not.
-const PASSES_LATER =
-  /\b(?:resets?|tomorrow|today|daily|hourly|midnight|24 hours|temporar(?:y|ily)|(?:try again|retry)(?! (?:after|once|when|with)\b[^.]{0,30}\b(?:upgrad|paid|subscri|billing|payment)))\b/i;
+// A limit that ends by itself: the text names a time or a used-up amount. "Try again", "retry" or "today" alone
+// do not say that: "Requires a paid plan. Please upgrade and try again", "Upgrade today!".
+const NAMES_A_TIME = new RegExp(
+  [
+    "\\b(?:resets?|tomorrow|daily|hourly|midnight|24 hours|temporar(?:y|ily))\\b",
+    "\\b(?:try again|retry) (?:later|shortly|soon)\\b",
+    "\\b(?:in|after) (?:an?|a few|\\d+(?:\\.\\d+)?) ?(?:s|m|h|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|moments?)\\b",
+  ].join("|"),
+  "i"
+);
+const USED_UP = new RegExp(
+  [
+    "\\b(?:used up|exhausted)\\b",
+    "\\b(?:limit|quota|allowance|allocation) (?:is |was |has been |have been )?(?:reached|exceeded|hit)\\b",
+    "\\b(?:reached|exceeded|hit) (?:the|your)\\b[^.]{0,40}\\b(?:limit|quota|allowance|allocation)\\b",
+  ].join("|"),
+  "i"
+);
 const NEEDS_PAID_PLAN = new RegExp(
   [
     "workers paid",
@@ -413,9 +457,13 @@ function classify({ status, code, text, fromCloudflare }) {
     return known("input-flagged");
   }
   // "Daily limit reached, upgrade to a paid plan" is a used-up allowance: the model answers again tomorrow.
-  const passesLater = PASSES_LATER.test(m);
+  const namesATime = NAMES_A_TIME.test(m);
+  const passesLater = namesATime || USED_UP.test(m);
   if (NEEDS_PAID_PLAN.test(m)) return known(passesLater ? "quota" : "paid-plan-required");
-  if (NO_FREE_QUOTA.test(m) && !passesLater && !/\bremaining\b/i.test(m)) return known("paid-plan-required");
+  // "Quota exceeded, limit: 0": there was nothing to use up, so only a time says that it ends.
+  if (NO_FREE_QUOTA.test(m) && !namesATime && !/\bremaining\b|(?<!\bupgrade )\btoday\b/i.test(m)) {
+    return known("paid-plan-required");
+  }
   if (/\btotal limit\b/i.test(m)) return known("key-limit-reached");
   if (/quota|rate.?limit|too many requests|exhausted|limit exceeded/i.test(m)) return known("quota");
   if (status === 402) return ["payment-required", /credit|balance|payment|billing|fund/i.test(m)];
@@ -489,14 +537,14 @@ export function describeRefusal({
   quotesRequest = () => false,
 }) {
   const { code, message, cfEnvelope } = extractProviderError(bodyText, status, bodyComplete);
-  const text = cleanText(message, env);
+  const ownNames = [providerId, modelId];
+  const text = cleanText(message, env, ownNames);
   const fromCfApi = providerId === "cloudflare";
   // Another provider's request that the gateway itself refused, instead of passing on the provider's answer.
   const gatewayRefused = Boolean(viaGateway) && !fromCfApi && cfEnvelope;
   const fromCloudflare = fromCfApi || gatewayRefused;
   // Cloudflare may give the code only in the text: "AiError: 5035: ..." or "AiGatewayError: 2042: ...".
   const codeInText = fromCloudflare ? text.match(/\bAi(?:Gateway)?Error: (\d{4,5})\b/) : null;
-  const ownNames = [providerId, modelId];
   const codeQuotes = typeof code === "string" && quotesRequest(cleanText(code, env), ownNames);
   const safeCode = codeQuotes ? "redacted" : sanitizeCode(code, env) ?? (codeInText ? codeInText[1] : null);
   const messageLeftOut = quotesRequest(text, ownNames);
