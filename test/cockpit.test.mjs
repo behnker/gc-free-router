@@ -94,6 +94,8 @@ test("cockpit: every kind of trail step the router writes gets a plain reason", 
     ["nvidia/a/b:network-error", "nvidia", "a/b", "tried", "provider-error"],
     ["nvidia/a/b:client-disconnected", "nvidia", "a/b", "tried", "client-left"],
     ["nvidia/a/b:network-fallback-direct", "nvidia", "a/b", "note", "gateway"],
+    ["nvidia/a/b:http-400-out-of-service", "nvidia", "a/b", "tried", "out-of-service"],
+    ["nvidia/a/b:http-400-retry-without-usage-option", "nvidia", "a/b", "note", "asked-again"],
   ]) {
     const p = parseTrailStep(step);
     assert.deepEqual([p.providerId, p.modelId], [provider, model], step);
@@ -296,6 +298,54 @@ test("cockpit: providers are grouped by what can be done with them", () => {
   assert.equal(plainCooldownReason(null), null);
 });
 
+// A provider's card with the given models resting: { id: seconds or the status fields }.
+function cardWith(providerId, models, over = {}) {
+  const st = status({ [providerId]: { models: Object.entries(models).map(([id, m]) => ({ id, ...(typeof m === "number" ? { cooldownSec: m, cooldown: { reason: "http-429", untilMs: NOW + m * 1000 } } : m) })), ...over } });
+  return build({ st }).providers.find((p) => p.id === providerId);
+}
+const idsOf = (providerId) => catalogue.filter((m) => m.providerId === providerId).map((m) => m.id);
+
+test("cockpit: every resting model has its own wait and reason, out of service first", () => {
+  const [a, b, c, d] = idsOf("nvidia");
+  const card = cardWith("nvidia", {
+    [a]: 7200,
+    [b]: { cooldownSec: 30, cooldown: { reason: "network-error", untilMs: NOW + 30000 } },
+    [c]: { cooldownSec: 590, cooldown: { reason: "http-400-out-of-service", untilMs: NOW + 590000 }, outOfServiceUntilMs: NOW + 590000 },
+    [d]: { cooldownSec: 60, cooldown: { reason: "http-403", untilMs: NOW + 60000 }, refusal: { needsAction: true } },
+  });
+  assert.equal(card.group, "unused", "one resting model does not make the provider wait");
+  assert.deepEqual(card.waits, [
+    { model: c, sec: 590, why: "taken out of service by the provider", outOfService: true },
+    { model: b, sec: 30, why: "no connection, or no answer in time", outOfService: false },
+    { model: a, sec: 7200, why: "over its limit (HTTP 429)", outOfService: false },
+  ], "a refusal does not end by waiting, so it is not a wait");
+  assert.equal(cardWith("nvidia", { [c]: { cooldownSec: 0, outOfServiceUntilMs: NOW } }).models.find((m) => m.id === c).outOfService, false);
+  // Without a key nothing waits, and a used-up daily allowance is one wait for all.
+  assert.deepEqual(cardWith("nvidia", { [a]: 60 }, { configured: false }).waits, []);
+  const capped = cardWith("nvidia", { [a]: 60 }, { quotaExhaustedUntilReset: true });
+  assert.deepEqual([capped.waits, capped.group, capped.restReason], [[], "waiting", "the free quota is used up"]);
+});
+
+test("cockpit: when all models rest, the reason given is that of the first one back", () => {
+  const ids = idsOf("nvidia");
+  const all = Object.fromEntries(ids.map((id, i) => [id, { cooldownSec: 100 + i, cooldown: { reason: i ? "http-429" : "http-503", untilMs: NOW + 1e5 } }]));
+  const card = cardWith("nvidia", all, { lastCooldownReason: "http-429(retry-86400s)" });
+  assert.deepEqual([card.group, card.restSec, card.restReason], ["waiting", 100, "provider error (HTTP 503)"]);
+});
+
+test("cockpit: a later time the provider named, and a limit it reported, stay with their model", () => {
+  const [a, b] = idsOf("groq");
+  const at = (ms) => new Date(NOW + ms).toISOString();
+  const said = (ms) => cardWith("groq", { [a]: { cooldownSec: 60, cooldown: { reason: "http-429", untilMs: NOW + 60000, namedResetAtIso: ms && at(ms) } } }).models.find((m) => m.id === a).providerSaysAt;
+  assert.deepEqual([said(9e8), said(60000), said(null)], [at(9e8), null, null]);
+  const limit = (over, models = {}, more = {}) => cardWith("groq", models, { headerReset: { modelId: b, atMs: NOW + 120000, ...over }, ...more }).limitReset;
+  assert.deepEqual(limit({}), { model: b, atMs: NOW + 120000 });
+  assert.equal(limit({ atMs: NOW + 7000 }), null, "over before it is read");
+  assert.equal(limit({ modelId: null }), null, "nobody knows whose limit it is");
+  assert.equal(limit({}, { [b]: 60 }), null, "its own wait is shown already");
+  assert.equal(limit({}, {}, { configured: false }), null);
+});
+
 // ---------------------------------------------------------------- model scores and roles
 
 const run = (id, at, model, stages, speed) => ({ run_id: id, generated_at: at, models: [{ model, capability: speed ? { speed: { seconds: speed } } : {}, stageResults: stages }] });
@@ -332,11 +382,16 @@ test("cockpit: two models are compared only on tests both took, and one lucky ru
   const s = mergeScores([
     run("a", "1", "a", { test: ok(100) }), run("a", "1", "b", { analyse: ok(99) }),
     run("a", "1", "c", { test: ok(80), analyse: ok(90) }), run("a", "1", "d", { analyse: ok(10) }), run("b", "2", "d", { analyse: ok(100) }),
+    run("a", "1", "e", { build: ok(100), test: ok(100), analyse: ok(40) }), run("a", "1", "f", { build: ok(0), test: ok(0), analyse: ok(95) }), run("a", "1", "d2", { analyse: ok(50) }),
   ]);
   assert.equal(compareScores(s.a, s.b, tests), null);
   assert.equal(compareScores(s.a, undefined, tests), null);
   assert.deepEqual(compareScores(s.b, s.c, tests), { stages: ["Analyse"], score: 99, currentScore: 90, better: true });
   assert.equal(compareScores(s.c, s.b, tests).better, false);
+  // The candidate's own extra tests count neither for it nor against it.
+  assert.deepEqual(compareScores(s.c, s.a, tests), { stages: ["Test"], score: 80, currentScore: 100, better: false });
+  assert.deepEqual(compareScores(s.e, s.b, tests), { stages: ["Analyse"], score: 40, currentScore: 99, better: false }, "100 in Build and Test do not help");
+  assert.deepEqual(compareScores(s.f, s.d2, tests), { stages: ["Analyse"], score: 95, currentScore: 50, better: true }, "0 in Build and Test do not hurt");
   assert.equal(compareScores(s.d, s.c, tests).better, false, "10 in one run, 100 in another");
 });
 

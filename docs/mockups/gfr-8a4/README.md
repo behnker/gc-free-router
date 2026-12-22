@@ -26,3 +26,8 @@ the catalogue offers only models that cannot be used (gfr-0yl). The HTML is rebu
 `stage-2/<page>-<width>.jpg` shows the real cockpit at the same five widths, on a copy of this machine's data from
 22 Dec 2026, after the first review. Plates and crew characters are the GCDS 1.2.0 components `.gc-plate` and
 `.gc-character`; the stand-ins used before that release are gone.
+
+Last round, 22 Dec 2026: `providers-*` and `models-*` are new, on a fresh copy of the data. Three states were set up by hand on
+that copy: `providers-waits-*` (resting models and one out of service at NVIDIA and Groq are made up; OVHcloud's are real),
+`models-may-train-*` (a picked model that may train on data: plain button) and `models-withdrawn-1280` (the offered model started
+to rest while the page was open). The other pages did not change.

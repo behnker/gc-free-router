@@ -21,6 +21,8 @@
     unanswered: false,
     role: null, // the job shown under "Change a job's model"
     model: null, // the model shown as "After"
+    picked: false, // the operator picked that model; otherwise the page offers it
+    withdrawn: null, // a model that was offered until its recommendation went away
     shownFor: null, // the job that role and model were settled for: a refresh never swaps them
     done: null, // the change just made: { role, before, after }, as it was shown
     provider: null,
@@ -121,7 +123,10 @@
 
     const windowBlock = (w) => '<div class="fr-window"><h3>' + esc(w.label) + "</h3>" + shareBar(w) + (coverageNote(w) ? note("info", coverageNote(w)) : "") + "</div>";
     // The same requests are not drawn twice.
-    const traffic = windowBlock(day) + (d.weekAddsNothing ? (week.requests ? note("info", "The last 7 days hold the same requests, so they have no bar of their own.") : "") : windowBlock(week)) +
+    const sameWeek = week.coverage.complete ? "The last 7 days hold the same requests, so they have no bar of their own."
+      : day.coverage.complete ? "No bar for the last 7 days: requests from before " + esc(clock(week.coverage.countedFrom)) + " are no longer in the log the router reads."
+      : "The last 7 days have no bar of their own for the same reason.";
+    const traffic = windowBlock(day) + (d.weekAddsNothing ? (week.requests ? note("info", sameWeek) : "") : windowBlock(week)) +
       '<div class="fr-stats" aria-label="Last 24 hours">' +
       stat("queue", "Requests, 24 h", num(day.requests)) + stat("check", "Answered", day.answeredPct == null ? "not known" : day.answeredPct + "%") +
       stat("clock", "Median wait", wait(day.medianWaitMs)) + stat("coin", "Spent", money(day.costUsd)) + "</div>";
@@ -244,14 +249,24 @@
   function showJob(role, model, picked) {
     state.role = role;
     state.model = model;
+    state.picked = Boolean(picked);
+    state.withdrawn = null;
     state.shownFor = picked ? role : null;
     state.done = null;
     state.notice = null;
   }
 
-  // Settles the job and the offered model once. After that only the operator changes them, never a refresh.
+  // Settles the job and the offered model once. After that only the operator changes them; a refresh may only take back
+  // an offer that is no longer a recommendation, and never puts another one in its place.
   function settleJob(rows) {
-    if (state.shownFor && rows.some((r) => r.id === state.shownFor && r.id === state.role)) return;
+    const shown = rows.find((r) => r.id === state.shownFor && r.id === state.role);
+    if (shown) {
+      if (state.model && !state.picked && !state.done && !shown.options.some((o) => o.model === state.model && o.recommended)) {
+        state.withdrawn = shown.current && shown.current.model === state.model ? null : state.model;
+        state.model = null;
+      }
+      return;
+    }
     const row = rows.find((r) => r.id === state.role) || rows.find((r) => r.better) || rows.find((r) => r.requests > 0) || rows[0];
     if (row.id !== state.role || !state.model) state.model = row.better;
     state.role = row.id;
@@ -299,9 +314,9 @@
     const send = !after ? ""
       : done
         ? '<button class="gc-btn" type="button" id="role-apply" aria-disabled="true">' + "Sent " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>"
-        : '<button class="gc-btn gc-btn--primary" type="button" id="role-apply" data-act="apply-role" data-role="' + row.id + '" data-model="' + esc(after.model) + '"' + busy + ">Send " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>";
+        : '<button class="gc-btn' + (after.trainsOnData ? "" : " gc-btn--primary") + '" type="button" id="role-apply" data-act="apply-role" data-role="' + row.id + '" data-model="' + esc(after.model) + '"' + busy + ">Send " + esc(role.jobs) + " to " + esc(shortModel(after.modelId)) + "</button>";
     const undo = cur && cur.chosen ? '<div class="gc-btn-row"><button class="gc-btn gc-btn--ghost" type="button" id="role-clear" data-act="clear-role" data-role="' + row.id + '"' + busy + ">Let the router choose again</button></div>" : "";
-    const pickOne = gone ? esc(shortModel(state.model)) + " can't be chosen now. Pick another model above." : row.better ? "Pick a model above to compare it." : "No model is recommended for this job. Pick one above to compare it.";
+    const pickOne = gone ? esc(shortModel(state.model)) + " can't be chosen now. Pick another model above." : state.withdrawn ? esc(shortModel(state.withdrawn)) + " is no longer recommended for this job. Pick a model above to compare it." : row.better ? "Pick a model above to compare it." : "No model is recommended for this job. Pick one above to compare it.";
     return select + '<div class="fr-change">' + side("Before", before, "", "The router chooses for each request. No recent requests to compare with.", compared && { points: compared.currentScore, stages: compared.stages }) + icon("arrow-right") +
       side("After", after, " fr-side--after", pickOne, compared && { points: compared.score, stages: compared.stages }) + "</div>" +
       note("info", "This applies to requests that let the router choose. If the model is resting or refuses, the router goes on with its usual order.") +
@@ -391,12 +406,33 @@
     if (p.group !== "attention" && p.refusedModels) parts.push(count(p.refusedModels, "model") + (p.refusedModels === 1 ? " is" : " are") + " refused by the provider.");
     if (p.keyNote) parts.push(p.keyNote);
     if (p.group === "needs-key") parts.push("Add one with: gc freerouter add-key " + p.id + ".");
-    if (p.group === "waiting") parts.push(p.outOfQuota && !p.restSec ? "The free quota is used up." : "All its models rest for another " + duration(p.restSec) + (p.restReason ? ": " + p.restReason : "") + ".");
+    if (p.group === "waiting") parts.push(p.outOfQuota && !p.restSec ? "The free quota is used up." : (p.usableModels === 1 ? "Its only usable model rests for another " : "All its models rest. The first is back in ") + duration(p.restSec) + (p.restReason ? ": " + p.restReason : "") + ".");
     if (p.group === "off") parts.push("The provider no longer offers any of the listed models for free.");
-    if (p.restingModels && p.group !== "waiting" && p.group !== "attention" && p.configured) parts.push(num(p.restingModels) + " of " + count(p.usableModels, "model") + (p.restingModels === 1 ? " is resting." : " are resting."));
     if (["unused", "in-use"].includes(p.group) && p.topSkip && p.answered < p.topSkip.count) parts.push("Skipped " + num(p.topSkip.count) + " times in 24 h, mostly: " + p.topSkip.label.toLowerCase() + ".");
     if (p.headroom.left != null && p.headroom.resetsAtMs && p.group !== "attention") parts.push("The count starts again at " + clock(p.headroom.resetsAtMs) + ".");
+    if (p.limitReset && !(p.headroom.left != null && p.headroom.resetsAtMs)) parts.push("The limit of " + shortModel(p.limitReset.model) + " starts again at " + clock(p.limitReset.atMs) + ".");
     return parts.join(" ");
+  }
+
+  // Which models rest, each with its own wait. The first few here, all of them in the model list below.
+  const SHOWN_WAITS = 3;
+  function waitLines(p) {
+    // When all rest, the sentence above says it; only what is out of service gets its own line then.
+    const all = p.group === "waiting" ? p.waits.filter((w) => w.outOfService) : p.waits;
+    if (!all.length) return "";
+    const more = all.length - SHOWN_WAITS;
+    return '<ul class="fr-waits">' + all.slice(0, SHOWN_WAITS).map((w) =>
+      "<li>" + icon(w.outOfService ? "error" : "clock", true) + '<span><span class="fr-model">' + esc(shortModel(w.model)) + "</span> " +
+      (w.outOfService ? "is out of service at the provider. The router asks again in " + duration(w.sec) + "." : "rests for another " + duration(w.sec) + (w.why ? ": " + esc(w.why) : "") + ".") + "</span></li>").join("") +
+      (more > 0 ? "<li>" + icon("more", true) + "<span>" + num(more) + " more " + (more === 1 ? "rests" : "rest") + ", see the list below.</span></li>" : "") + "</ul>";
+  }
+  function modelState(m) {
+    if (m.retired) return " (retired)";
+    if (m.refused) return " (refused)";
+    if (m.notFree) return " (needs a paid plan)";
+    if (m.outOfService) return " · out of service, asked again in " + duration(m.coolingSec);
+    if (m.coolingSec) return " · rests " + duration(m.coolingSec) + (m.coolingWhy ? ": " + m.coolingWhy : "") + (m.providerSaysAt ? "; the provider says until " + clock(m.providerSaysAt) + ", the router asks sooner" : "");
+    return "";
   }
 
   function tile(p, tone, badgeIcon, badgeText) {
@@ -406,8 +442,8 @@
     if (p.configured) meta.push(num(p.requestsToday) + " today");
     if (left) meta.push(esc(left));
     return '<li class="fr-tile' + (state.provider === p.id ? " fr-tile--focus" : "") + '" id="provider-' + p.id + '" tabindex="-1"><div class="fr-tile-head">' + icon("cloud") + "<h3>" + esc(p.name) + "</h3>" + badge(tone, badgeIcon, badgeText) + '</div><ul class="gc-meta">' +
-      meta.map((m) => "<li>" + m + "</li>").join("") + "</ul>" + (why ? "<p>" + esc(why) + "</p>" : "") + '<details class="fr-details" id="models-of-' + p.id + '"><summary>' + count(p.usableModels, "usable model") + (p.models.length > p.usableModels ? ", " + num(p.models.length - p.usableModels) + " retired" : "") + "</summary><ul>" +
-      p.models.map((m) => '<li class="fr-model">' + esc(shortModel(m.id)) + (m.retired ? " (retired)" : m.refused ? " (refused)" : m.notFree ? " (needs a paid plan)" : m.coolingSec ? " (resting " + duration(m.coolingSec) + ")" : "") + "</li>").join("") + "</ul>" + (p.quotaRule ? '<p>Quota: ' + esc(p.quotaRule) + "</p>" : "") + "</details>" +
+      meta.map((m) => "<li>" + m + "</li>").join("") + "</ul>" + (why ? "<p>" + esc(why) + "</p>" : "") + waitLines(p) + '<details class="fr-details" id="models-of-' + p.id + '"><summary>' + count(p.usableModels, "usable model") + (p.models.length > p.usableModels ? ", " + num(p.models.length - p.usableModels) + " retired" : "") + "</summary><ul>" +
+      p.models.map((m) => '<li class="fr-model">' + esc(shortModel(m.id) + modelState(m)) + "</li>").join("") + "</ul>" + (p.quotaRule ? '<p>Quota: ' + esc(p.quotaRule) + "</p>" : "") + "</details>" +
       (!p.configured && p.signupUrl ? '<a class="fr-small" href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Get a key from ' + esc(p.name) + "</a>" : "") +
       '<span class="gc-id">' + icon(p.trainsOnData ? "warning" : "shield", true) + " " + (p.trainsOnData ? "May train on your data" : "Doesn't train on your data") + "</span></li>";
   }
@@ -484,6 +520,8 @@
       again.focus({ preventScroll: true });
       // What the operator is using stays where it was, also when something above it grew.
       window.scrollBy(0, again.getBoundingClientRect().top - wasAt);
+    } else if (focusId === "role-apply" && document.getElementById("pick-model")) {
+      document.getElementById("pick-model").focus({ preventScroll: true }); // the offer was taken back: the keyboard stays with the choice
     }
   }
 

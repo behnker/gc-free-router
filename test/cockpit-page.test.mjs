@@ -31,13 +31,13 @@ function record(over = {}) {
 const graded = (runId, model, score) => ({ run_id: runId, generated_at: runId, models: [{ model, stageResults: { analyse: { status: "ok", score } } }] });
 const SCORES = [graded("1", LIGHTNING, 50), graded("1", ULTRA, 90), graded("1", INKLING, 80), graded("1", GEMINI, 99)];
 
-function payload({ records = [record()], runs = SCORES, choices = {}, provider = {}, inflight = [] } = {}) {
+function payload({ records = [record()], runs = SCORES, choices = {}, provider = {}, inflight = [], oldestMs = NOW - 9 * 86400e3, wholeLog = true } = {}) {
   const providers = [...new Set(catalogue.map((m) => m.providerId))].map((p) => ({
     id: p, name: p, configured: true, authMode: "key", trainsOnData: ["google", "openrouter", "zai", "kilo", "opencode", "tokenrouter", "blockrun"].includes(p),
     requestsToday: 0, quotaExhaustedUntilReset: false, remainingRequestsHeader: null, lastCooldownReason: null, models: [], ...(provider[p] || {}),
   }));
   const status = { policy: { utcDate: "2026-12-22" }, totalsToday: { requests: 0, costUsd: 0 }, paidBudget: { enabled: false }, cloudflare: { neuronsUsedToday: 0, neuronWatermarkCap: 9500, resetsAtMs: NOW + 1000 }, providers };
-  const data = buildCockpitPayload({ status, ledgerProviders: {}, audit: { records, oldestMs: NOW - 9 * 86400e3, wholeLog: true }, choices, scores: mergeScores(runs), isRetired: () => false, inflight, nowMs: NOW });
+  const data = buildCockpitPayload({ status, ledgerProviders: {}, audit: { records, oldestMs, wholeLog }, choices, scores: mergeScores(runs), isRetired: () => false, inflight, nowMs: NOW });
   return JSON.parse(JSON.stringify(data));
 }
 
@@ -74,6 +74,7 @@ async function open(hash, answer, { onPost } = {}) {
   const html = () => element("page").innerHTML;
   return {
     html, sent, settle,
+    bar: () => element("decision-bar").innerHTML,
     text: () => html().replace(/<[^>]+>/g, " ").replace(/\s+/g, " "),
     button: (act) => (html().match(new RegExp(`<button[^>]*data-act="${act}"[^>]*>.*?</button>`)) || [null])[0],
     // Presses the button that is on the page now, like a browser would; a press where none is does nothing.
@@ -153,9 +154,44 @@ test("page: without a real recommendation there is no button until a model is pi
     assert.equal(page.button("apply-role"), null, name);
     assert.ok(golds(page.html()).every((n) => n === 0), name);
     page.pick("model", GEMINI);
-    assert.match(page.button("apply-role"), /gc-btn--primary.*Send Builder jobs to gemini-3\.5-flash/, name);
+    assert.match(page.button("apply-role"), /class="gc-btn" .*Send Builder jobs to gemini-3\.5-flash/, `${name}: never gold for a model that may train on data`);
     assert.match(page.text(), /may train on your data/i, name);
   }
+});
+
+test("page: an offered button goes with its recommendation and does not come back by itself", async () => {
+  const id7 = ULTRA.slice(7);
+  const rest = { nvidia: { models: [{ id: id7, cooldownSec: 600 }] } };
+  for (const [name, change] of [["it rests", { provider: rest }], ["a worse run", { runs: [...SCORES, graded("2", ULTRA, 20)] }], ["it is refused", { provider: { nvidia: { models: [{ id: id7, cooldownSec: 0, refusal: { needsAction: true } }] } } }]]) {
+    let now = {};
+    const page = await open("#models", () => payload(now));
+    assert.match(page.button("apply-role"), new RegExp(`gc-btn--primary.*${short(ULTRA)}`), name);
+    now = change;
+    await page.refresh();
+    assert.equal(page.button("apply-role"), null, name);
+    assert.ok(golds(page.html()).every((n) => n === 0), name);
+    assert.match(page.text(), new RegExp(`${short(ULTRA)} is no longer recommended for this job\\. Pick a model above`), name);
+    now = {};
+    await page.refresh();
+    assert.equal(page.button("apply-role"), null, `${name}: nothing appears under the pointer`);
+  }
+  // What the operator picked stays, with a warning.
+  let now = {};
+  const page = await open("#models", () => payload(now));
+  page.pick("model", ULTRA);
+  now = { provider: rest };
+  await page.refresh();
+  assert.match(page.button("apply-role"), new RegExp(short(ULTRA)));
+  assert.match(page.text(), /This model is resting for another 10 minutes/);
+});
+
+test("page: a linked model that may train on data gets a plain button and the warning", async () => {
+  const page = await open(`#models?role=builders&model=${encodeURIComponent(GEMINI)}`, () => payload());
+  assert.match(page.button("apply-role"), /^<button class="gc-btn" /);
+  assert.match(page.text(), /This provider may train on your data\. Private projects never use it/);
+  page.press("apply-role");
+  await page.settle();
+  assert.equal(page.sent[0].body.model, GEMINI, "it can still be chosen");
 });
 
 test("page: a link that names a job and a model shows exactly those", async () => {
@@ -201,6 +237,9 @@ test("page: text from the log is shown as text, never as markup", async () => {
   data.providers[0].refusal = { status: 403, message: evil };
   data.providers[0].group = "attention";
   data.providers[0].refusalText = evil;
+  data.providers[1].waits = [{ model: evil, sec: 60, why: evil, outOfService: false }, { model: evil, sec: 60, why: evil, outOfService: true }];
+  data.providers[1].models = [{ id: evil, coolingSec: 60, coolingWhy: evil }];
+  data.providers[1].limitReset = { model: evil, atMs: NOW };
   data.testedModels = [{ model: evil, stages: [], unfinished: evil }];
   for (const hash of ["#overview", "#traffic", "#traffic?unanswered=1", "#models", "#providers"]) {
     const html = (await open(hash, () => data)).html();
@@ -208,6 +247,9 @@ test("page: text from the log is shown as text, never as markup", async () => {
     assert.ok(!/<img/i.test(html), hash);
     assert.ok(!/<[^>]*\sonerror=/i.test(html), hash);
   }
+  const { bar } = await open("#overview", () => data);
+  assert.match(bar(), /refuses requests \(HTTP 403\): “&lt;img src=x/);
+  assert.ok(!/<img/i.test(bar()), "the provider's own words in the top bar");
   assert.match((await open("#traffic", () => data)).html(), /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
 });
 
@@ -237,6 +279,40 @@ test("page: 24 hours and 7 days are drawn once when they hold the same requests"
   assert.equal(bars(same.html()), 1);
   assert.match(same.text(), /The last 7 days hold the same requests/);
   assert.equal(bars((await open("#overview", () => payload({ records: [record({ atMs: NOW - 3 * 86400e3 }), record()] }))).html()), 2);
+  // Older requests are no longer read: nobody knows that the week holds nothing else, so the page doesn't say so.
+  for (const [hours, says] of [[3, /older requests of this period are no longer in the log.*The last 7 days have no bar of their own for the same reason/], [30, /No bar for the last 7 days: requests from before .+ are no longer in the log the router reads/]]) {
+    const cut = await open("#overview", () => payload({ oldestMs: NOW - hours * 3600e3, wholeLog: false }));
+    assert.equal(bars(cut.html()), 1);
+    assert.match(cut.text(), says);
+    assert.doesNotMatch(cut.text(), /hold the same requests/);
+  }
+});
+
+test("page: Providers says which model rests, how long and why, and which is out of service", async () => {
+  const ids = catalogue.filter((m) => m.providerId === "nvidia").map((m) => m.id);
+  const rest = (id, sec, reason = "http-429", more = {}) => ({ id, cooldownSec: sec, cooldown: { reason, untilMs: NOW + sec * 1000 }, ...more });
+  const gone = (id) => rest(id, 540, "http-400-out-of-service", { outOfServiceUntilMs: NOW + 540000 });
+  const nvidia = async (models, over = {}) => {
+    const html = (await open("#providers", () => payload({ provider: { nvidia: { models, ...over } } }))).html();
+    const tile = html.slice(html.indexOf('id="provider-nvidia"')).split('<li class="fr-tile')[0];
+    return { tile, waits: (tile.match(/<ul class="fr-waits">.*?<\/ul>/) || [""])[0].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(), text: tile.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ") };
+  };
+  const two = await nvidia([rest(ids[0], 18000), gone(ids[1])]);
+  assert.equal(two.waits, `${short(ids[1])} is out of service at the provider. The router asks again in 9 minutes. ${short(ids[0])} rests for another 5 hours: over its limit (HTTP 429).`);
+  assert.match(two.tile, /icons\.svg#gc-error.*icons\.svg#gc-clock/s);
+  assert.match(two.text, new RegExp(`${short(ids[0])} · rests 5 hours: over its limit \\(HTTP 429\\)`));
+  assert.match(two.text, new RegExp(`${short(ids[1])} · out of service, asked again in 9 minutes`));
+  assert.match((await nvidia(ids.slice(0, 5).map((id) => rest(id, 60)))).waits, /2 more rest, see the list below\.$/);
+  assert.equal((await nvidia([])).waits, "");
+  assert.equal((await nvidia([rest(ids[0], 60)], { configured: false })).waits, "");
+  // All rest: one sentence, and a line only for what is out of service.
+  const all = await nvidia(ids.map((id, i) => (i ? rest(id, 18000) : gone(id))));
+  assert.match(all.text, /All its models rest\. The first is back in 9 minutes: taken out of service by the provider\./);
+  assert.match(all.waits, /^\S+ is out of service at the provider\. The router asks again in 9 minutes\.$/);
+  const limited = await nvidia([], { headerReset: { modelId: ids[0], atMs: NOW + 7200e3, header: "x-ratelimit-reset" } });
+  assert.match(limited.text, new RegExp(`The limit of ${short(ids[0])} starts again at `));
+  const later = await nvidia([rest(ids[0], 60)].map((m) => ({ ...m, cooldown: { ...m.cooldown, namedResetAtIso: new Date(NOW + 9e8).toISOString() } })));
+  assert.match(later.text, /the provider says until .+, the router asks sooner /);
 });
 
 test("page: main panes are brass plates, the crew are GCDS characters, and every icon exists", async () => {
@@ -247,6 +323,60 @@ test("page: main panes are brass plates, the crew are GCDS characters, and every
   for (const [, name] of html.matchAll(/icons\.svg#(gc-[a-z-]+)/g)) assert.ok(sprite.includes(`id="${name}"`), name);
   for (const name of ["mayor", "polecat", "refinery", "witness", "deacon", "boot", "dog"]) assert.ok(html.includes(`gc-character__tile gc-glass"><svg class="gc-icon" aria-hidden="true"><use href="/cockpit/gcds/icons.svg#gc-${name}"`), name);
   for (const [section] of html.matchAll(/<section class="gc-pane[^"]*"/g)) assert.match(section, /gc-plate gc-plate--pane/);
+});
+
+// public/more.js, with every text the router could send replaced by markup.
+test("more: the tools behind More show text as text, never as markup", async () => {
+  const evil = '<img src=x onerror="alert(1)">';
+  const long = evil.repeat(5);
+  const answers = {
+    "/v1/collections": { packs: [{ title: evil, tagline: evil, whyTheseWorkTogether: evil, recommendedTolerance: evil, recommendedVirtualModel: evil, applySnippet: evil, freeTierStack: [{ role: evil, modelId: evil }], paidApiStack: [{ role: evil, modelId: evil, estCostPerTask: evil }], subscriptionStack: [{ role: evil, tool: evil, model: evil }] }] },
+    "/v1/recommend": {
+      rationale: evil, tolerance: evil, beadStampCommand: evil, formulaMetadata: { "gc.run_target": evil, "gc.provider": evil, "gc.model": evil },
+      comparison: { bestFreeReadyNow: { id: evil, suitabilityScore: evil, readyNow: true }, bestSubscriptionReadyNow: { id: evil, suitabilityScore: evil, quotaStatus: evil, cityProvider: evil }, bestPaidApi: { id: evil, suitabilityScore: evil, costSummary: evil } },
+    },
+    "/v1/model-guide": { models: [{ id: evil, providerId: evil, label: evil, providerName: evil, overview: evil, bestFor: [evil], notSuitableFor: [evil], recommendedRoles: [evil], contextWindow: 5, measuredPerf: { benchmarkScore: evil, speedTokPerSec: evil } }] },
+    "/v1/benchmark-selector": { results: { a: { label: evil, qualityGatePassPct: 1, privacyCompliancePct: 1, availabilityUnder429Pct: 1, simulatedDailyCostUsd: 0, overallCompositeScore: 1 } } },
+    "/v1/status": {
+      projectPolicies: ["free-only", "subscription-only"].map((mode) => ({ project: evil, mode, preferredSubscription: evil })),
+      cloudflare: { gatewayRoutingReady: true, gatewayId: evil, neuronsUsedToday: 1, neuronWatermarkCap: 2, resetsAtMs: NOW + 1e6 },
+      accounts: {
+        subscriptions: [
+          { provider: "antigravity", loggedIn: true, groups: [{ name: evil, displayName: evil, buckets: [{ name: evil, usedPct: 5, resetAtMs: NOW + 1e6, note: evil, dayOfCycle: evil }, { name: evil, description: evil }] }] },
+          { provider: "claude", loggedIn: true, buckets: [{ name: evil, usedPct: 90, note: evil }] }, { provider: "codex", loggedIn: true, buckets: [{ name: evil, note: evil }] },
+        ],
+        openrouter: { configured: true, accountCredits: { totalCreditsUsd: 1 }, keyScoped: { limitUsd: 1 } }, gasCityLedger: { available: true, totalInvocations: 3 },
+      },
+    },
+    "/v1/audit": {
+      totalMatched: 2, byProject: [{ project: evil, jobsCount: 1, requests: 2, tokensIn: 1, tokensOut: 1, modelsUsed: [evil], trainedOnDataRequests: 1, costUsd: 0 }],
+      entries: [{ at: new Date(NOW).toISOString(), project: evil, job: evil, agent: evil, compositeModel: evil, tolerance: evil, rationale: long, status: "ok", latencyMs: 1, tokensIn: 1, tokensOut: 1, costUsd: 0 }, { at: evil, project: evil, job: evil, agent: evil, requestedModel: evil, rationale: evil, errorCode: evil, status: evil }],
+    },
+  };
+  const fields = new Map();
+  const getElementById = (name) => {
+    if (!fields.has(name)) fields.set(name, { value: "", checked: false, dataset: {}, innerHTML: "", textContent: "", focus() {}, addEventListener() {} });
+    return fields.get(name);
+  };
+  const listeners = {};
+  let failing = false;
+  const fetch = async (url) => (failing
+    ? { ok: false, status: 500, json: async () => ({ error: { message: evil } }) }
+    : { ok: true, status: 200, json: async () => answers[url.split("?")[0]] || {} });
+  const document = { getElementById, addEventListener: (type, fn) => (listeners[type] = fn), querySelector: () => null };
+  vm.runInNewContext(fs.readFileSync(new URL("../public/more.js", import.meta.url), "utf8"), { document, fetch, URLSearchParams, location: { search: "" }, setInterval() {}, setTimeout, console });
+  const outputs = ["packs-wrap", "policies-output", "rec-output", "encyclopedia-wrap", "benchmark-wrap", "agy-body", "claude-body", "codex-body", "cf-body", "audit-projects-wrap", "audit-rows"];
+  for (failing of [false, true]) {
+    for (const tool of ["packs", "policy", "advisor", "guide", "accounts", "requests"]) {
+      listeners["fr:page"]({ detail: { tool } });
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    for (const [name, field] of fields) {
+      assert.ok(!field.innerHTML.includes("<img"), name);
+      assert.ok(!field.innerHTML.includes('onerror="'), `${name}: a raw quote could end an attribute`);
+    }
+    for (const name of outputs.filter((n) => !failing || n !== "audit-projects-wrap")) assert.match(getElementById(name).innerHTML, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/, `${name}: the text is there, as text`);
+  }
 });
 
 test("no test here reached the router in use", () => assert.deepEqual(liveRouterCalls(), []));

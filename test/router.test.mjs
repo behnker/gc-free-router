@@ -5755,20 +5755,14 @@ test("141. Through the router: a far reset rests one model, the others answer, a
   assert.match(wait, /^ {2}resting: DeepSeek-V4\.1-Flash-1017 for .+ \(http-429, x-ratelimit-reset says \d{4}-\d\d-\d\d \d\d:\d\d UTC; tried again sooner\)$/);
   assert.equal(lines.filter((l) => l.startsWith("  resting: ")).length, 1);
 
-  // The page's own function, on the same data.
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const [source] = html.match(/function renderModelWaits\(p, nowMs\) \{[\s\S]*?\n {4}\}\n/);
-  const render = new Function("esc", "fmtCountdownMs", `${source} return renderModelWaits;`)((s) => String(s).replace(/</g, "&lt;"), () => "5h");
-  assert.equal(
-    render(row, Date.now()),
-    `<div class="reset-sub"><code>${OVH_DS}</code> rests 5h (${waiting[0].cooldown.why})</div>`
-  );
-  assert.match(html, /badge \+= renderModelWaits\(p, nowMs\);/);
-  const limit = { configured: true, models: [{ id: "m1" }, { id: "m2" }], headerReset: { modelId: "m<1", header: "x-ratelimit-reset", atMs: 1 } };
-  assert.equal(render(limit, 0), '<div class="reset-sub">Limit of <code>m&lt;1</code> resets in 5h (x-ratelimit-reset)</div>');
-  assert.equal(render({ ...limit, models: [{ id: "m1" }] }, 0), "");
-  assert.equal(render({ ...row, quotaExhaustedUntilReset: true }, 0), "");
+  // The Providers page gets the same: this model's own wait, and the provider goes on (drawn in cockpit-page.test.mjs).
+  const card = (await (await fetch(`http://127.0.0.1:${rig.port}/v1/cockpit`)).json()).providers.find((p) => p.id === "ovhcloud");
+  assert.equal(card.group, "in-use");
+  assert.deepEqual(card.waits.map((w) => [w.model, w.why, w.outOfService]), [[OVH_DS, "over its limit (HTTP 429)", false]]);
+  assert.ok(Math.abs(card.waits[0].sec - waiting[0].cooldown.remainingSec) <= 2);
+  assert.equal(card.models.find((m) => m.id === OVH_DS).providerSaysAt, waiting[0].cooldown.namedResetAtIso);
+  const nearCard = (await (await fetch(`http://127.0.0.1:${near.port}/v1/cockpit`)).json()).providers.find((p) => p.id === "ovhcloud");
+  assert.deepEqual(nearCard.waits, []);
 });
 
 test("142. Routing is unchanged: no requests left and a far reset still block a provider for the day", async (t) => {
@@ -5852,7 +5846,7 @@ test("133. Any other 400 is treated as before, also when it quotes a request tha
   }
 });
 
-test("134. /v1/status and the dashboard show which model is out of service, until it is asked again", async (t) => {
+test("134. /v1/status and the cockpit show which model is out of service, until it is asked again", async (t) => {
   const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: degradedUltra });
   await rig.ask(ULTRA);
   const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
@@ -5861,18 +5855,11 @@ test("134. /v1/status and the dashboard show which model is out of service, unti
   const { outOfServiceUntilMs } = nvidia.models.find((m) => m.compositeId === ULTRA);
   assert.ok(Math.abs(outOfServiceUntilMs - Date.now() - 600_000) < 10_000);
 
-  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const [countdown] = html.match(/function fmtCountdownMs\([\s\S]*?\n    }\n/);
-  const [render] = html.match(/function renderOutOfService\([\s\S]*?\n    }\n/);
-  const show = new Function("p", "nowMs", "esc", `${countdown} ${render} return renderOutOfService(p, nowMs);`);
-  assert.equal(html.split("+ renderOutOfService(p, nowMs) +").length, 2, "in the calm view");
-  assert.equal(html.split("modelCell += renderOutOfService(p, nowMs);").length, 2, "in the operator view");
-  const shown = show(nvidia, outOfServiceUntilMs - 125_000, String);
-  assert.match(shown, /OUT OF SERVICE<\/span> <code>nvidia\/nemotron-3-ultra-550b-a55b<\/code>.*asked again in 2m 05s/);
-  assert.equal(shown.split("OUT OF SERVICE").length, 2, "one model, one line");
-  assert.equal(show(nvidia, outOfServiceUntilMs, String), "");
-  assert.equal(show({ ...nvidia, configured: false }, outOfServiceUntilMs - 125_000, String), "");
+  const cockpit = await (await fetch(`http://127.0.0.1:${rig.port}/v1/cockpit`)).json();
+  const card = cockpit.providers.find((p) => p.id === "nvidia");
+  assert.deepEqual(card.waits.map((w) => [w.model, w.why, w.outOfService]), [[ULTRA_ID, "taken out of service by the provider", true]]);
+  assert.ok(Math.abs(card.waits[0].sec - 600) <= 10);
+  assert.equal(card.refusal, null, "a model out of service is not a provider that refuses");
 });
 
 test("135. An empty ring and a refused critical request keep their own reason when a model is out of service", async (t) => {

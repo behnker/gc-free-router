@@ -150,6 +150,10 @@ body {
 .fr-tile .gc-meta { margin: 0; }
 .fr-tile p { margin: 0; font-size: var(--gc-font-size-sm); color: var(--gc-text-muted); }
 .fr-tile .gc-id { overflow-wrap: anywhere; }
+.fr-waits { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--gc-space-1); font-size: var(--gc-font-size-sm); color: var(--gc-text-muted); }
+.fr-waits li { display: flex; gap: var(--gc-space-2); align-items: flex-start; min-width: 0; }
+.fr-waits li > span { min-width: 0; }
+.fr-waits .gc-icon { flex: none; margin-top: 2px; }
 .fr-empty-group { margin: 0; padding: var(--gc-space-3); border: 1px dashed var(--gc-border); border-radius: var(--gc-radius-sm); color: var(--gc-text-muted); font-size: var(--gc-font-size-sm); }
 
 /* More */

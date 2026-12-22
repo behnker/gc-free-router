@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import { estimateCloudflareNeurons, isInGeneralRing, listAllAllowlistedModels } from "./catalog.mjs";
 import { CREW, OTHER_SENDERS, crewRole, roleOfAgent } from "./crew.mjs";
+import { OUT_OF_SERVICE_REASON } from "./ledger.mjs";
 import { compareScores, jobScore } from "./model-scores.mjs";
 
 const HOUR = 3600 * 1000;
@@ -40,6 +41,7 @@ export const SKIP_GROUPS = {
 export const TRIED_GROUPS = {
   limited: { label: "Tried: over its limit", icon: "clock" },
   refused: { label: "Tried: refused by the provider", icon: "close" },
+  "out-of-service": { label: "Tried: taken out of service by the provider", icon: "error" },
   "provider-error": { label: "Tried: provider error or no connection", icon: "error" },
   "client-left": { label: "The client left before the answer", icon: "minus" },
   other: { label: "Tried: another failure", icon: "info" },
@@ -80,6 +82,8 @@ export function classifyStep(reason) {
     return { kind: "skipped", group: "other" };
   }
   if (/fallback-direct/.test(r)) return { kind: "note", group: "gateway" }; // same provider, asked directly next
+  if (/-retry-without-usage-option$/.test(r)) return { kind: "note", group: "asked-again" }; // same model, asked once more
+  if (r === OUT_OF_SERVICE_REASON) return { kind: "tried", group: "out-of-service" };
   if (/^cf-10k-neurons-exhausted|^http-429/.test(r)) return { kind: "tried", group: "limited" };
   if (/^http-(401|402|403|404)/.test(r)) return { kind: "tried", group: "refused", status: Number(r.slice(5, 8)), why: (r.match(/ kind=([a-z-]+)/) || [])[1] || null };
   if (/^client-/.test(r)) return { kind: "tried", group: "client-left" };
@@ -380,6 +384,7 @@ export function plainCooldownReason(reason) {
     const wait = s >= 7200 ? `${Math.round(s / 3600)} hours` : s >= 120 ? `${Math.round(s / 60)} minutes` : `${s} seconds`;
     return `over its limit (HTTP 429), told to wait ${wait}`;
   }
+  if (r === OUT_OF_SERVICE_REASON) return "taken out of service by the provider";
   const http = r.match(/^http-(\d{3})/);
   if (http) {
     if (http[1] === "429") return "over its limit (HTTP 429)";
@@ -429,6 +434,10 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
           refused: Boolean(live.refusal && live.refusal.needsAction),
           notFree: Boolean(live.excludedFromFreeRings),
           coolingSec: live.cooldownSec || 0,
+          coolingWhy: live.cooldown ? plainCooldownReason(live.cooldown.reason) : null,
+          // The provider named a later time than the router waits.
+          providerSaysAt: live.cooldown && Date.parse(live.cooldown.namedResetAtIso) > live.cooldown.untilMs + 1000 ? live.cooldown.namedResetAtIso : null,
+          outOfService: live.outOfServiceUntilMs > nowMs,
         };
       });
     const usable = models.filter((m) => !m.retired && !m.notFree);
@@ -436,6 +445,8 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
     const answered = (window.byProvider.find((x) => x.id === p.id) || {}).requests || 0;
     // Resting: every model that could answer is resting.
     const restSec = usable.length ? Math.min(...usable.map((m) => m.coolingSec)) : 0;
+    const firstBack = usable.find((m) => m.coolingSec === restSec);
+    const limit = p.headerReset;
     // A count of 0 for one model does not rule out the provider's others.
     const outOfQuota = Boolean(p.quotaExhaustedUntilReset) || (headroom.left === 0 && (headroom.unit === "allowance" || usable.length === 1));
 
@@ -461,12 +472,23 @@ export function providerCards({ status, window, catalogue, isRetired = () => fal
       headroom,
       outOfQuota,
       restSec,
-      restReason: restSec > 0 || outOfQuota ? plainCooldownReason(p.lastCooldownReason) : null,
+      // The reason of the model that is back first: another model's reason is not the provider's.
+      restReason: p.quotaExhaustedUntilReset ? "the free quota is used up" : restSec > 0 ? firstBack.coolingWhy || plainCooldownReason(p.lastCooldownReason) : null,
       refusal,
       topSkip: skips.length ? { ...SKIP_GROUPS[skips[0][0]], id: skips[0][0], count: skips[0][1] } : null,
       models,
       usableModels: usable.length,
-      restingModels: usable.filter((m) => m.coolingSec > 0).length,
+      // Each resting model with its own wait. A used-up daily allowance is one wait for all, and a refusal doesn't end by waiting.
+      waits: !p.configured || p.quotaExhaustedUntilReset
+        ? []
+        : usable
+            .filter((m) => m.coolingSec > 0 && !m.refused)
+            .map((m) => ({ model: m.id, sec: m.coolingSec, why: m.coolingWhy, outOfService: m.outOfService }))
+            .sort((a, b) => b.outOfService - a.outOfService || a.sec - b.sec),
+      // A limit the provider reported for one model, while that model can still be used. Under a minute it is over before it is read.
+      limitReset: p.configured && limit && limit.modelId && limit.atMs - nowMs >= 60000 && usable.some((m) => m.id === limit.modelId && !m.coolingSec)
+        ? { model: limit.modelId, atMs: limit.atMs }
+        : null,
       signupUrl: p.signupUrl || null,
       quotaRule: p.resetScheduleLabel || null,
       keyNote: p.keyNote || null,
@@ -550,12 +572,13 @@ export function roleRows({ window, longWindow, catalogue, scores, cards, choices
           fitsMostJobs: need === null || limit === null ? null : need <= limit,
         };
       })
+      .map((o) => ({ ...o, recommended: Boolean(o.compared && o.compared.better && !o.trainsOnData && o.fitsMostJobs !== false && !o.restSec) }))
       .sort((a, b) => (b.jobScore ? 1 : 0) - (a.jobScore ? 1 : 0) || a.modelId.localeCompare(b.modelId));
     // Better: scored higher than the current model on tests both took, no training on data, big enough and not resting.
     // Most shared tests first, then the bigger gain. A current model without a score is never called worse.
     const better =
       options
-        .filter((o) => o.compared && o.compared.better && !o.trainsOnData && o.fitsMostJobs !== false && !o.restSec)
+        .filter((o) => o.recommended)
         .sort((a, b) => b.compared.stages.length - a.compared.stages.length || b.compared.score - a.compared.score)[0] || null;
     return {
       id: role.id,
