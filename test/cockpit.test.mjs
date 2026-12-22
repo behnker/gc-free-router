@@ -98,6 +98,8 @@ test("cockpit: every kind of trail step the router writes gets a plain reason", 
     ["nvidia/a/b:network-fallback-direct", "nvidia", "a/b", "note", "gateway"],
     ["nvidia/a/b:http-400-out-of-service", "nvidia", "a/b", "tried", "out-of-service"],
     ["nvidia/a/b:http-400-retry-without-usage-option", "nvidia", "a/b", "note", "asked-again"],
+    ["nvidia/other-models:postponed(2-timeouts)", "nvidia", "other-models", "note", "postponed"],
+    ["openrouter/z-ai/glm-5.3:free:body-cut(UND_ERR_SOCKET)", "openrouter", "z-ai/glm-5.3:free", "tried", "provider-error"],
   ]) {
     const p = parseTrailStep(step);
     assert.deepEqual([p.providerId, p.modelId], [provider, model], step);

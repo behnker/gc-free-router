@@ -87,11 +87,12 @@ export function classifyStep(reason) {
   }
   if (/fallback-direct/.test(r)) return { kind: "note", group: "gateway" }; // same provider, asked directly next
   if (/-retry-without-usage-option$/.test(r)) return { kind: "note", group: "asked-again" }; // same model, asked once more
+  if (/^postponed\(/.test(r)) return { kind: "note", group: "postponed" }; // the provider's other models come later
   if (r === OUT_OF_SERVICE_REASON) return { kind: "tried", group: "out-of-service" };
   if (/^cf-10k-neurons-exhausted|^http-429/.test(r)) return { kind: "tried", group: "limited" };
   if (/^http-(401|402|403|404)/.test(r)) return { kind: "tried", group: "refused", status: Number(r.slice(5, 8)), why: (r.match(/ kind=([a-z-]+)/) || [])[1] || null };
   if (/^client-/.test(r)) return { kind: "tried", group: "client-left" };
-  if (/^http-5|^network|^stream|^idle|^upstream|^timeout|^empty|^incomplete|^broken/.test(r)) return { kind: "tried", group: "provider-error" };
+  if (/^http-5|^network|^stream|^idle|^upstream|^timeout|^empty|^incomplete|^broken|^body-cut/.test(r)) return { kind: "tried", group: "provider-error" };
   return { kind: "tried", group: "other" };
 }
 
