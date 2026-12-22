@@ -2,6 +2,7 @@
 import { Readable } from "node:stream";
 import { extractClientContext } from "./audit.mjs";
 import {
+  GROQ_MAX_PROMPT_TOKENS,
   PolicyError,
   PROVEN_CONTEXT_TOKENS,
   PROVIDERS,
@@ -26,7 +27,16 @@ import {
   OUT_OF_SERVICE_COOLDOWN_SEC,
   OUT_OF_SERVICE_REASON,
 } from "./ledger.mjs";
-import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
+import {
+  describePreference,
+  orderByPreference,
+  preferencesForRequest,
+  refuseNamedModel,
+  refuseOpenModelChoice,
+  ruleAgainst,
+  whyNot,
+} from "./preferences.mjs";
+import { getToleranceProfile, isModelEligibleForTolerance, normalizeTolerance } from "./recommender.mjs";
 import { applyRoleChoice } from "./role-choices.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
 import { readWholeAnswer, reportedChargeUsd, StreamMeter, usageOf } from "./stream-usage.mjs";
@@ -593,6 +603,21 @@ export async function handleChatCompletions({
   const headerPrivacy = String(reqHeaders["x-gc-privacy"] || "").toLowerCase();
   const headerRing = String(reqHeaders["x-gc-ring"] || "").toLowerCase();
 
+  // The project's model preferences with this request's headers, or null (preferences.mjs).
+  let prefs = null;
+  const skipWhy = new Map(); // preferred model -> why it could not go first
+  const failoverTrail = [];
+  const preferenceNote = (servedBy = null) =>
+    prefs && describePreference({ prefs, requestedModel: body.model || "gc-free-coding", servedBy, failoverTrail, skipWhy });
+  // What was asked for, and with preferences also why another model answered or none did.
+  const askedHeaders = (servedBy = null) => {
+    const note = preferenceNote(servedBy);
+    return {
+      "x-gc-asked-for": sanitizeHeaderAscii(note ? note.askedFor : body.model || "gc-free-coding"),
+      ...(note ? { "x-gc-why": sanitizeHeaderAscii(note.why) } : {}),
+    };
+  };
+
   let audited = false; // the request has its last line; a line about one attempt is not that
   const recordAudit = (fields, { last = true } = {}) => {
     if (last) audited = true;
@@ -606,6 +631,7 @@ export async function handleChatCompletions({
       requestedModel: body.model || "gc-free-coding",
       tolerance: effectiveTolerance,
       latencyMs: Date.now() - startedAtMs,
+      preference: preferenceNote(fields.status === "ok" ? `${fields.providerId}/${fields.modelId}` : null),
       ...fields,
     });
   };
@@ -712,16 +738,29 @@ export async function handleChatCompletions({
   // Nothing in a request that is not paid from the budget may make a provider charge (gfr-5ac).
   if (!resolved.allowPaid) refuseCostlyFieldsAudited();
 
+  try {
+    prefs = preferencesForRequest(projectPolicy.preferences, reqHeaders, {
+      isPrivate: resolved.effectivePrivacy === "private",
+      allowPaid: resolved.allowPaid,
+      isVirtual: resolved.isVirtual,
+    });
+    if (prefs && !resolved.isVirtual) refuseNamedModel(prefs, resolved.candidates[0], clientCtx.project);
+    if (prefs && resolved.allowPaid) refuseOpenModelChoice(prefs, resolved.candidates[0].model.id, body);
+  } catch (err) {
+    if (err instanceof PolicyError) recordBlocked(err);
+    throw err;
+  }
+
   const estInTokens = estimateInputTokens(body.messages);
   const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
   const wholeSize = wholeRequestSize(body);
   const cfNeuronsToReserve = (model) =>
     estimateCloudflareNeurons(model, mostCloudflareTokensIn(model, wholeSize.bytes), wholeSize.tokensOut);
   const isStream = Boolean(body.stream);
-  const failoverTrail = [];
   const everDropped = new Set(); // fields that at least one provider did not get
   let errorCostUsd = 0; // what failed attempts cost: named by a free model's error answer, or a paid one out of time
   const errorHeaders = (dropped) => ({
+    ...askedHeaders(),
     "x-gc-cost-usd": errorCostUsd.toFixed(6),
     ...(dropped.length > 0 ? { "x-gc-dropped-fields": dropped.join(", ").slice(0, 512) } : {}),
   });
@@ -772,6 +811,19 @@ export async function handleChatCompletions({
   };
 
   let candidateList = resolved.candidates;
+  let leftOutByRules = 0;
+  if (prefs && resolved.isVirtual) {
+    candidateList = candidateList.filter((c) => {
+      const rule = ruleAgainst(prefs, c);
+      if (!rule) return true;
+      const step = `${c.provider.id}/${c.model.id}:skipped(${rule})`;
+      if (!failoverTrail.includes(step)) {
+        leftOutByRules += 1;
+        failoverTrail.push(step);
+      }
+      return false;
+    });
+  }
   if (resolved.isVirtual && effectiveTolerance === "strict") {
     const strong = candidateList.filter((c) => (c.model.tierClass || "standard") !== "fast");
     const fast = candidateList.filter((c) => c.model.tierClass === "fast");
@@ -844,7 +896,7 @@ export async function handleChatCompletions({
       return "skipped(openai-tool-thought-signature-incompat)";
     }
     // Groq Free Developer Tier enforces a 12k TPM window per model; route 11k+ token prompts straight to 128k+ providers.
-    if (resolved.isVirtual && provider.id === "groq" && estInTokens > 11000) {
+    if (resolved.isVirtual && provider.id === "groq" && estInTokens > GROQ_MAX_PROMPT_TOKENS) {
       return `skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`;
     }
     if (provider.id === "cloudflare") {
@@ -939,7 +991,8 @@ export async function handleChatCompletions({
 
   const eligible = [];
   const skipped = [];
-  if (spreadAllowed) {
+  const isStrictStop = Boolean(prefs?.strict) && resolved.isVirtual; // only preferred models may answer
+  if (spreadAllowed && !isStrictStop) {
     for (const c of candidateList) {
       const skip = precheckCandidate(c);
       if (skip) {
@@ -995,7 +1048,7 @@ export async function handleChatCompletions({
   // The operator chose a model for this crew role: it goes first when it may be used for this request.
   // Requests that name a model, a model family (gc-free-dgk) or the paid ring are left as they are.
   const roleChoice =
-    roleChoices && resolved.isVirtual && ["coding", "patrol"].includes(resolved.ring)
+    roleChoices && !isStrictStop && resolved.isVirtual && ["coding", "patrol"].includes(resolved.ring)
       ? applyRoleChoice({
           store: roleChoices,
           agent: clientCtx.agent,
@@ -1005,6 +1058,7 @@ export async function handleChatCompletions({
           tolerance: effectiveTolerance,
           precheck: precheckCandidate,
           fitsContext,
+          ruleAgainst: (c) => ruleAgainst(prefs, c),
         })
       : null;
   if (roleChoice?.skip) {
@@ -1017,6 +1071,38 @@ export async function handleChatCompletions({
       chosen: `${roleChoice.candidate.provider.id}/${roleChoice.candidate.model.id}`,
       reason: `chosen for ${roleChoice.role.label}`,
     };
+  }
+
+  // The project's or the request's preferred models go before everything else; what remains keeps the order above.
+  if (prefs?.prefer.length > 0 && resolved.isVirtual) {
+    const nowMs = Date.now();
+    const { first, skips, ordered } = orderByPreference({
+      prefs,
+      candidateList,
+      wholeCatalogue: ["coding", "patrol"].includes(resolved.ring),
+      isPrivate: resolved.effectivePrivacy === "private",
+      isStrongEnough: ({ model }) => isModelEligibleForTolerance(model, effectiveTolerance),
+      fitsContext,
+      // These counts are per model, and one whose reset has passed says nothing.
+      hasAllowance: ({ provider, model }) => {
+        const s = ledger.state.providers[provider.id] || {};
+        return !(s.remainingRequestsHeader === "0" && s.remainingRequestsModel === model.id && s.resetRequestsAtMs > nowMs);
+      },
+      precheck: precheckCandidate,
+    });
+    for (const { id, candidate, skip } of skips) {
+      const slash = id.indexOf("/");
+      const cooldown = ledger.describeCooldown(id.slice(0, slash), id.slice(slash + 1), nowMs);
+      skipWhy.set(id, whyNot(skip, cooldown?.reason));
+      if (failoverTrail.includes(`${id}:${skip}`)) continue;
+      if (candidate) noteSkip(candidate, skip);
+      else failoverTrail.push(`${id}:${skip}`);
+    }
+    candidateList = ordered;
+    if (first.length > 0 || isStrictStop) {
+      const chosen = first[0] ? `${first[0].provider.id}/${first[0].model.id}` : null;
+      selection = { ...selection, mode: "preferred", chosen, reason: "preferred for this project or request" };
+    }
   }
 
   const reqId = inflightTracker
@@ -1661,7 +1747,7 @@ export async function handleChatCompletions({
           chosen: actualComposite,
           failoverFrom: selection.chosen !== actualComposite ? selection.chosen : null,
         };
-        const spreadSuffix = spreadAllowed
+        const spreadSuffix = spreadAllowed && !isStrictStop
           ? `; spread: ${actualComposite} chosen (${selection.reason}; waterfall would pick ${selection.baseline || "no model"}${
               auditSelection.failoverFrom ? `; failover from ${auditSelection.failoverFrom}` : ""
             })`
@@ -1669,6 +1755,7 @@ export async function handleChatCompletions({
         const commonOutHeaders = {
           "x-gc-provider": provider.id,
           "x-gc-model": model.id,
+          ...askedHeaders(actualComposite),
           "x-gc-selection": selection.mode,
           "x-gc-tier": isPaid ? "paid-api" : "free",
           "x-gc-tolerance": effectiveTolerance,
@@ -1901,8 +1988,8 @@ export async function handleChatCompletions({
       if (!rejected) othersMayAnswer = true;
       // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
       if (spreadAllowed && answered) {
-        // A role choice leaves no pin behind, so taking it back works at once.
-        const pinKey = bodyArrived && selection.mode !== "role-choice" ? spreadKey : null;
+        // A role choice or a preference leaves no pin behind, so taking it back works at once.
+        const pinKey = bodyArrived && !["role-choice", "preferred"].includes(selection.mode) ? spreadKey : null;
         spreadState.noteServed(provider.id, pinKey, model.id);
       }
     }
@@ -1937,14 +2024,22 @@ export async function handleChatCompletions({
   }
   const exhaustedCode = outOfServiceUntilMs
     ? "MODEL_OUT_OF_SERVICE"
-    : isCriticalRefusal
-      ? "CRITICAL_QUALITY_GATE_EXHAUSTED"
-      : "FREE_POOL_EXHAUSTED";
-  const exhaustedMessage = outOfServiceUntilMs
+    : isStrictStop
+      ? "PREFERRED_MODEL_UNAVAILABLE"
+      : isCriticalRefusal
+        ? "CRITICAL_QUALITY_GATE_EXHAUSTED"
+        : "FREE_POOL_EXHAUSTED";
+  const poolMessage = outOfServiceUntilMs
     ? `${named.provider.name} has taken '${named.provider.id}/${named.model.id}' out of service for now (HTTP 400, "DEGRADED"). The request itself is not at fault. The router asks this model again in ${formatCountdown(Math.ceil((outOfServiceUntilMs - nowMs) / 1000))}; until then use another model or a gc-free-* ring.`
-    : isCriticalRefusal
-      ? `Critical (τ=0) quality gate refused to silently downgrade to a lightweight model: no criticalEligible (frontier / ≥70B high-reasoning) model is currently available for '${requestedModel}' (rejected ${ineligibleCriticalSkips} lightweight candidate(s)).`
-      : "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).";
+    : isStrictStop
+      ? `No preferred model can answer now, and strict is on, so no other model was asked. ${preferenceNote().why}`
+      : isCriticalRefusal
+        ? `Critical (τ=0) quality gate refused to silently downgrade to a lightweight model: no criticalEligible (frontier / ≥70B high-reasoning) model is currently available for '${requestedModel}' (rejected ${ineligibleCriticalSkips} lightweight candidate(s)).`
+        : "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).";
+  const exhaustedMessage =
+    leftOutByRules > 0 && !isStrictStop
+      ? `${poolMessage} The model preferences (never use, minimum level) left out ${leftOutByRules} more.`
+      : poolMessage;
 
   recordAudit({
     status: "exhausted",

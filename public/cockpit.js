@@ -184,7 +184,7 @@
         const role = crewOf(r.role);
         const res = RESULTS[r.status] || ["danger", "Failed"];
         const model = r.modelId ? shortModel(r.modelId) : "asked for " + shortModel(r.requestedModel);
-        return '<tr><td class="fr-num">' + esc(clock(r.at)) + '</td><td><span class="fr-cell-icon">' + icon(role.icon, true) + esc(role.label) + "</span></td><td>" + esc(r.project || "not known") + '</td><td class="fr-model">' + esc(model) +
+        return '<tr><td class="fr-num">' + esc(clock(r.at)) + '</td><td><span class="fr-cell-icon">' + icon(role.icon, true) + esc(role.label) + "</span></td><td>" + esc(r.project || "not known") + '</td><td><span class="fr-model">' + esc(model) + "</span>" + (r.preference ? '<p class="fr-asked">' + esc(r.preference) + "</p>" : "") +
           '</td><td><span class="fr-cell-icon"><span class="gc-dot gc-dot--' + res[0] + '"></span>' + res[1] + "</span></td>" +
           (withReason ? "<td>" + esc(r.lastReason || "not recorded") + "</td>" : '<td class="fr-num fr-right">' + (r.waitMs == null ? "none" : wait(r.waitMs)) + "</td>") + "</tr>";
       }).join("") + "</tbody></table></div>";

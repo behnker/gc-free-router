@@ -35,7 +35,8 @@ import {
 import { formatCountdown, QuotaLedger } from "./ledger.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
-import { recommendModels } from "./recommender.mjs";
+import { MIN_TIERS, preferenceProblems, storedPreferences } from "./preferences.mjs";
+import { parsePromptTokens, recommendModels } from "./recommender.mjs";
 import { buildStatusPayload } from "./router.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 
@@ -526,6 +527,13 @@ async function runRecommend() {
   const tolerance = getFlag("--tolerance") || "moderate";
   const project = getFlag("--project") || "";
   const noTrain = rest.includes("--no-train");
+  let promptTokens = null;
+  try {
+    promptTokens = parsePromptTokens(getFlag("--prompt-tokens"));
+  } catch (err) {
+    console.error(`error: --prompt-tokens: ${err.message}`);
+    process.exit(2);
+  }
 
   const env = loadEnv(DEFAULT_ENV_FILE);
   const ledger = new QuotaLedger(DEFAULT_LEDGER_FILE);
@@ -544,6 +552,7 @@ async function runRecommend() {
     projectName: project,
     projectPolicy: projPolicy,
     statusPayload: statusSnap,
+    promptTokens,
   });
 
   if (wantJson) {
@@ -573,6 +582,10 @@ async function runRecommend() {
       `  3. Best Paid API Model:     ${p.id.padEnd(42)} score=${p.suitabilityScore}/100 | trainsOnData=NO  | ${p.costSummary}`
     );
   }
+  if (rec.tooSmall.length > 0) {
+    console.log(`\nToo small for ${rec.promptTokens.toLocaleString("en-US")} tokens, left out (most they take):`);
+    for (const m of rec.tooSmall) console.log(`  ${m.id} (${m.promptLimit.toLocaleString("en-US")})`);
+  }
   if (rec.formulaMetadata && rec.beadStampCommand) {
     console.log("\nFORMULA BEAD METADATA (provider-forge):");
     console.log(`  ${JSON.stringify(rec.formulaMetadata)}`);
@@ -580,15 +593,19 @@ async function runRecommend() {
   }
 }
 
+function preferenceLines(policy) {
+  const p = storedPreferences(policy.preferences);
+  return [
+    p.prefer.length > 0 ? `try first:     ${p.prefer.join(", ")}` : "",
+    p.avoid.length > 0 ? `never use:     ${p.avoid.join(", ")}` : "",
+    p.minTier ? `minimum level: ${p.minTier}` : "",
+    p.prefer.length > 0 ? `if none of the first can answer: ${p.strict ? "stop (strict)" : "use the best other model"}` : "",
+  ].filter(Boolean);
+}
+
 async function runProjectPolicy() {
   const action = rest[0] || "list";
   const store = new ProjectPolicyStore(DEFAULT_POLICIES_FILE);
-  const getFlag = (name) => {
-    const idx = rest.indexOf(name);
-    if (idx >= 0 && rest[idx + 1]) return rest[idx + 1];
-    const eq = rest.find((a) => a.startsWith(`${name}=`));
-    return eq ? eq.split("=")[1] : "";
-  };
 
   if (action === "list") {
     const list = store.listAll();
@@ -605,20 +622,52 @@ async function runProjectPolicy() {
       console.log(
         `  • ${p.project.padEnd(22)} mode=${p.mode.padEnd(18)} zeroTrain=${p.requireNoDataTraining} sub=${p.preferredSubscription}`
       );
+      for (const line of preferenceLines(p)) console.log(`      ${line}`);
     }
     return;
   }
 
   if (action === "set") {
     const project = rest[1];
-    const mode = getFlag("--mode") || "optimum-mix";
-    const sub = getFlag("--sub") || "agy";
-    const noTrain = rest.includes("--no-train");
-    const saved = store.setPolicy(project, {
-      mode,
-      preferredSubscription: sub,
-      requireNoDataTraining: noTrain,
-    });
+    const fail = (message) => {
+      console.error(`error: ${message} Nothing was changed.`);
+      process.exit(2);
+    };
+    if (!project || project.startsWith("--")) fail("Name the project: project-policy set <project> ...");
+    // A flag without its value, or a misspelled one, must not pass for "leave it as it is".
+    const WITH_VALUE = ["--mode", "--sub", "--prefer", "--avoid", "--min-tier"];
+    const ALONE = ["--no-train", "--allow-train", "--strict", "--fallback", "--json"];
+    const given = {};
+    for (let i = 2; i < rest.length; i += 1) {
+      const [name, ...value] = rest[i].split("=");
+      if (ALONE.includes(rest[i])) given[name] = true;
+      else if (!WITH_VALUE.includes(name)) fail(`Unknown option '${rest[i]}'.`);
+      else if (name in given) fail(`${name} was given twice. Write several models with commas between them.`);
+      else {
+        given[name] = value.length > 0 ? value.join("=") : rest[(i += 1)];
+        if (!given[name] || given[name].startsWith("--")) fail(`${name} needs a value.`);
+      }
+    }
+    if (given["--no-train"] && given["--allow-train"]) fail("Use --no-train or --allow-train, not both.");
+    if (given["--strict"] && given["--fallback"]) fail("Use --strict or --fallback, not both.");
+    if (given["--min-tier"] && ![...MIN_TIERS, "none"].includes(given["--min-tier"])) fail(`--min-tier must be one of: ${MIN_TIERS.join(", ")}, none.`);
+    const preferences = {
+      prefer: given["--prefer"],
+      avoid: given["--avoid"],
+      minTier: given["--min-tier"],
+      strict: given["--strict"] ? true : given["--fallback"] ? false : undefined,
+    };
+    let saved;
+    try {
+      saved = store.setPolicy(project, {
+        mode: given["--mode"],
+        preferredSubscription: given["--sub"],
+        requireNoDataTraining: given["--no-train"] ? true : given["--allow-train"] ? false : undefined,
+        preferences: Object.values(preferences).some((v) => v !== undefined) ? preferences : undefined,
+      });
+    } catch (err) {
+      fail(err.message);
+    }
     if (wantJson) {
       console.log(
         JSON.stringify(
@@ -632,6 +681,14 @@ async function runProjectPolicy() {
     console.log(
       `PASS: Set policy for '${saved.project}': mode=${saved.mode}, requireNoDataTraining=${saved.requireNoDataTraining}`
     );
+    for (const line of preferenceLines(saved)) console.log(`  ${line}`);
+    for (const { message } of preferenceProblems(storedPreferences(saved.preferences), {
+      isPrivate: saved.requireNoDataTraining,
+      allowPaid: saved.mode === "paid-api-only",
+      who: "project",
+    })) {
+      console.log(`NOTE: ${message} It is skipped until you change it.`);
+    }
     console.log("\nRecommended city.toml binding:");
     console.log(store.buildCityTomlSnippet(saved.project));
     return;
@@ -648,7 +705,7 @@ async function runProjectPolicy() {
     return;
   }
 
-  console.error("Usage: freerouter project-policy <list | set <project> --mode <mode> [--no-train] | remove <project>>");
+  console.error("Usage: freerouter project-policy <list | set <project> [--mode <mode>] [--no-train] [--prefer <models>] [--avoid <models>] [--min-tier <level>] [--strict] | remove <project>>");
   process.exit(2);
 }
 

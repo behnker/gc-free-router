@@ -89,8 +89,8 @@ export class RoleChoiceStore {
 
 // Puts the role's chosen model first when it may be used for this request.
 // Returns null when no choice applies, { candidate, skip } when the model is chosen but cannot be used now,
-// or { candidate, ordered } with the new order.
-export function applyRoleChoice({ store, agent, job, candidateList, effectivePrivacy, tolerance, precheck, fitsContext }) {
+// or { candidate, ordered } with the new order. `ruleAgainst` names the project's rule against a model, or null.
+export function applyRoleChoice({ store, agent, job, candidateList, effectivePrivacy, tolerance, precheck, fitsContext, ruleAgainst = () => null }) {
   const roleId = roleOfAgent(agent, job);
   const role = crewRole(roleId);
   const choice = role && store ? store.get(roleId) : null;
@@ -102,8 +102,10 @@ export function applyRoleChoice({ store, agent, job, candidateList, effectivePri
   // The ring's own entry when it is there, so that a skip is written down only once.
   const candidate =
     candidateList.find((c) => c.provider === provider && c.model === model) || { provider, model, isPaid: false };
+  const rule = ruleAgainst(candidate);
   let skip = null;
-  if (effectivePrivacy === "private" && provider.privacyTier !== "private-safe") skip = "skipped(training-provider)";
+  if (rule) skip = `skipped(${rule})`;
+  else if (effectivePrivacy === "private" && provider.privacyTier !== "private-safe") skip = "skipped(training-provider)";
   else if (!isModelEligibleForTolerance(model, tolerance)) skip = `skipped(downtier-${model.tierClass || "standard"}-below-${tolerance})`;
   else if (!fitsContext(candidate)) skip = "skipped(over-context-limit)";
   else skip = precheck(candidate);

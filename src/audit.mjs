@@ -306,6 +306,8 @@ export class AuditStore {
       // Fields of the request that did not go to the provider: names only, never a value.
       droppedFields: Array.isArray(record.droppedFields) ? record.droppedFields.slice(0, 50) : [],
       selection: record.selection || null,
+      // Asked for, served by and why, when the project or the request has model preferences.
+      preference: record.preference || null,
     };
 
     try {

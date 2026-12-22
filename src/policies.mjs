@@ -5,9 +5,11 @@
 //   - "paid-api-only"     (exclusively paid commercial API models; free sandboxes skipped/blocked)
 //   - "subscription-only" (exclusively flat-rate CLI subscriptions like agy/claude/codex; token proxy blocked)
 // Plus orthogonal `requireNoDataTraining: true|false` per project!
+// Plus `preferences`: models to try first, models never to use, a minimum level and strict (see preferences.mjs).
 import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_CONFIG_DIR } from "./env.mjs";
+import { changePreferences, hasPreferences, storedPreferences } from "./preferences.mjs";
 
 export const DEFAULT_POLICIES_FILE =
   process.env.GC_FREEROUTER_POLICIES_FILE ||
@@ -73,29 +75,44 @@ export class ProjectPolicyStore {
     };
   }
 
+  // Changes only what `patch` names; the rest of an existing policy stays as it is.
   setPolicy(projectName, patch = {}) {
-    const key = String(projectName || "").trim();
-    if (!key) {
+    const asked = String(projectName || "").trim();
+    if (!asked) {
       throw new Error("Project name is required");
     }
-    const mode = patch.mode || "optimum-mix";
+    const data = this._load();
+    // getPolicy() finds a project in any case, so a second entry in other case would hide the first one's rules.
+    const key = Object.hasOwn(data.projects, asked)
+      ? asked
+      : Object.keys(data.projects).find((k) => k.toLowerCase() === asked.toLowerCase()) || asked;
+    const existing = data.projects[key] || {};
+    const mode = patch.mode || existing.mode || "optimum-mix";
     if (!VALID_PROJECT_MODES.includes(mode)) {
       throw new Error(
         `Invalid mode '${mode}'. Expected one of: ${VALID_PROJECT_MODES.join(", ")}`
       );
     }
-    const data = this._load();
-    const existing = data.projects[key] || {};
+    const requireNoDataTraining =
+      patch.requireNoDataTraining !== undefined
+        ? Boolean(patch.requireNoDataTraining)
+        : Boolean(existing.requireNoDataTraining);
+    // Turning privacy on is never held up by an older preference: the router skips such a model, and says so.
+    const preferences =
+      patch.preferences === undefined
+        ? storedPreferences(existing.preferences)
+        : changePreferences(existing.preferences, patch.preferences, {
+            isPrivate: requireNoDataTraining,
+            allowPaid: mode === "paid-api-only",
+          });
     const entry = {
       project: key,
       mode,
-      requireNoDataTraining:
-        patch.requireNoDataTraining !== undefined
-          ? Boolean(patch.requireNoDataTraining)
-          : Boolean(existing.requireNoDataTraining),
+      requireNoDataTraining,
       preferredSubscription:
         patch.preferredSubscription || existing.preferredSubscription || "agy",
       notes: patch.notes !== undefined ? String(patch.notes) : existing.notes || "",
+      ...(hasPreferences(preferences) ? { preferences } : {}),
       updatedAt: new Date().toISOString(),
       isDefault: false,
     };

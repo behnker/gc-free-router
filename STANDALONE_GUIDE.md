@@ -213,6 +213,12 @@ FreeRouter reads routing context from either headers or a `gcctx|` API-key token
 | `x-gc-job`         | `job`       | Job or bead identifier                               |
 | `x-gc-agent`       | `agent`     | Agent/role identifier for audit logs                 |
 | `x-gc-task`        | `task`      | Task type for suitability scoring                    |
+| `x-gc-prefer`      | (none)      | Models to try first, in order, with commas between them |
+| `x-gc-avoid`       | (none)      | Models never to use, added to the project's list     |
+| `x-gc-min-tier`    | (none)      | `fast` / `standard` / `frontier`; only raises the project's level |
+| `x-gc-strict`      | (none)      | `true`: stop when no preferred model can answer; `false`: use another |
+
+Answers carry `x-gc-asked-for`, and with preferences also `x-gc-why`: what was asked for, what answered and why.
 
 `Authorization: Bearer gcctx|project=my-app|job=task-1|tolerance=critical` and
 `api_key="gcctx|project=my-app|job=task-1|tolerance=critical"` are equivalent.

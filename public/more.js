@@ -161,17 +161,62 @@
     async function loadStatus(force) {
       status = await getJson(force ? "/v1/status?refresh=1" : "/v1/status");
     }
+    const LEVELS = { standard: "No small models.", frontier: "Top models only." };
+    // The model preferences of a rule, in words.
+    function preferenceText(p) {
+      const w = p.preferences || {};
+      const names = (list) => list.map((m) => '<code class="gc-code">' + esc(m) + "</code>").join(", ");
+      const prefer = w.prefer || [];
+      const avoid = w.avoid || [];
+      return (prefer.length ? "<p>Tries first: " + names(prefer) + ". " + (w.strict ? "Stops when none of them can answer." : "Then the best other model.") + "</p>" : "") +
+        (avoid.length ? "<p>Never uses: " + names(avoid) + ".</p>" : "") + (LEVELS[w.minTier] ? "<p>" + LEVELS[w.minTier] + "</p>" : "");
+    }
+    let policies = [];
+    let shownRule = ""; // the rule the form shows, as project and time of its last change
+    const ruleKey = (p) => p.project + "|" + (p.updatedAt || "");
+    function showRule(p) {
+      const w = p.preferences || {};
+      byId("pol-project").value = p.project;
+      byId("pol-mode").value = p.mode;
+      byId("pol-sub").value = p.preferredSubscription || "agy";
+      byId("pol-notrain").checked = Boolean(p.requireNoDataTraining);
+      byId("pol-prefer").value = (w.prefer || []).join("\n");
+      byId("pol-avoid").value = (w.avoid || []).join("\n");
+      byId("pol-mintier").value = LEVELS[w.minTier] ? w.minTier : "";
+      byId("pol-strict").checked = Boolean(w.strict);
+      shownRule = ruleKey(p);
+    }
+    const modelLines = (id) => byId(id).value.split(/[\n,]+/).map((m) => m.trim()).filter(Boolean);
+    function addModel(listId) {
+      const model = byId("pol-model").value;
+      if (!model) { byId("pol-result").textContent = "Choose a model first."; byId("pol-model").focus(); return; }
+      const lines = modelLines(listId);
+      if (!lines.includes(model)) lines.push(model);
+      byId(listId).value = lines.join("\n");
+      byId("pol-result").textContent = model + " is in the list. Save the rule to use it.";
+    }
+    async function loadModelPicker() {
+      if (byId("pol-model").dataset.filled) return;
+      try {
+        const models = ((await getJson("/v1/models")).data || []).filter((m) => m.meta && !m.meta.virtual);
+        if (!models.length) return;
+        byId("pol-model").innerHTML = '<option value="">Choose a model</option>' + models.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.id) + (m.meta.privacyTier === "private-safe" ? "" : " (may train on data)") + "</option>").join("");
+        byId("pol-model").dataset.filled = "1";
+      } catch (e) { /* the lists can still be typed */ }
+    }
+
     async function loadPolicies() {
+      loadModelPicker();
       try {
         await loadStatus(false);
-        const policies = status.projectPolicies || [];
+        policies = status.projectPolicies || [];
         byId("policies-output").innerHTML = policies.length
           ? policies.map((p) => {
               const mode = MODES[p.mode] || MODES["optimum-mix"];
               return card(esc(p.project),
                 "<p>" + esc(mode[1]) + (p.mode === "subscription-only" ? " (" + esc(p.preferredSubscription || "agy") + ")" : "") + ". " +
-                (p.requireNoDataTraining ? "Providers that may train on data are never used." : "Providers that may train on data are used only when no other free model can answer.") + "</p>",
-                '<button class="gc-btn gc-btn--sm gc-btn--ghost" type="button" data-remove-policy="' + esc(p.project) + '" aria-label="Remove the rule for ' + esc(p.project) + '">' + icon("trash") + "Remove</button>");
+                (p.requireNoDataTraining ? "Providers that may train on data are never used." : "Providers that may train on data are used only when no other free model can answer.") + "</p>" + preferenceText(p),
+                '<button class="gc-btn gc-btn--sm gc-btn--ghost" type="button" data-edit-policy="' + esc(p.project) + '" aria-label="Change the rule for ' + esc(p.project) + '">' + icon("wrench") + 'Change</button><button class="gc-btn gc-btn--sm gc-btn--ghost" type="button" data-remove-policy="' + esc(p.project) + '" aria-label="Remove the rule for ' + esc(p.project) + '">' + icon("trash") + "Remove</button>");
             }).join("")
           : '<div class="gc-empty"><p class="gc-empty__title">No rule yet</p><p class="gc-empty__text">Every project uses free models first, then paid ones within the budget.</p></div>';
       } catch (e) { failed("policies-output", e); }
@@ -179,22 +224,33 @@
     async function changePolicy(work, done) {
       const out = byId("pol-result");
       try {
-        await work();
-        out.textContent = done;
+        out.textContent = (await work()) || done;
         await loadPolicies();
       } catch (e) { out.textContent = "That did not work: " + e.message; }
     }
     function saveProjectPolicy() {
       const project = byId("pol-project").value.trim();
       if (!project) { byId("pol-result").textContent = "Enter a project name first."; byId("pol-project").focus(); return; }
-      changePolicy(() => getJson("/v1/policies", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ project, mode: byId("pol-mode").value, preferredSubscription: byId("pol-sub").value, requireNoDataTraining: byId("pol-notrain").checked }),
-      }), "Rule for " + project + " saved.");
+      changePolicy(async () => {
+        // The form replaces the whole rule, so a rule that it doesn't show yet is shown first, not overwritten.
+        const now = ((await getJson("/v1/policies")).policies || []).find((p) => p.project.toLowerCase() === project.toLowerCase());
+        if (now && ruleKey(now) !== shownRule) {
+          showRule(now);
+          return "Nothing was saved: " + now.project + " already has a rule. The form shows it now. Change it and save again.";
+        }
+        const saved = await getJson("/v1/policies", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            project, mode: byId("pol-mode").value, preferredSubscription: byId("pol-sub").value, requireNoDataTraining: byId("pol-notrain").checked,
+            preferences: { prefer: modelLines("pol-prefer"), avoid: modelLines("pol-avoid"), minTier: byId("pol-mintier").value || null, strict: byId("pol-strict").checked },
+          }),
+        });
+        if (saved.policy) shownRule = ruleKey(saved.policy);
+      }, "Rule for " + project + " saved.");
     }
     function deleteProjectPolicy(project) {
-      changePolicy(() => getJson("/v1/policies?project=" + encodeURIComponent(project), { method: "DELETE" }), "Rule for " + project + " removed.");
+      changePolicy(async () => { await getJson("/v1/policies?project=" + encodeURIComponent(project), { method: "DELETE" }); }, "Rule for " + project + " removed.");
     }
 
     // ------------------------------------------------------------- job advisor
@@ -333,8 +389,9 @@
     // The router's full sentence is long: its start is shown, the rest opens on demand.
     function why(e) {
       const text = String(e.rationale || e.errorCode || e.status);
-      if (text.length <= 90) return esc(text);
-      return '<details class="fr-details"><summary>' + esc(text.slice(0, 80).replace(/\s+\S*$/, "")) + "…</summary>" + esc(text) + "</details>";
+      const asked = e.preference && e.preference.why ? "<p>" + esc(e.preference.why) + "</p>" : "";
+      if (text.length <= 90) return asked + esc(text);
+      return asked + '<details class="fr-details"><summary>' + esc(text.slice(0, 80).replace(/\s+\S*$/, "")) + "…</summary>" + esc(text) + "</details>";
     }
 
     async function loadAuditLog() {
@@ -387,6 +444,11 @@
       else if ((el = at("[data-preset]"))) loadDream("presetId=" + encodeURIComponent(el.dataset.preset));
       else if ((el = at("[data-calibrate]"))) calibrateTool(el.dataset.calibrate);
       else if ((el = at("[data-remove-policy]"))) deleteProjectPolicy(el.dataset.removePolicy);
+      else if ((el = at("[data-edit-policy]"))) {
+        const rule = policies.find((p) => p.project === el.dataset.editPolicy);
+        if (rule) { showRule(rule); byId("pol-result").textContent = "The form shows the rule for " + rule.project + "."; byId("pol-project").focus(); }
+      }
+      else if ((el = at("[data-add-model]"))) addModel(el.dataset.addModel);
       else if ((el = at(".aud-project-link"))) { byId("aud-filter-project").value = el.dataset.project || ""; loadAuditLog(); }
       else if (at("#pol-save-btn")) saveProjectPolicy();
       else if (at("#aud-clear-btn")) clearAuditFilters();

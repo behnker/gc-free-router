@@ -201,6 +201,8 @@ body {
 .fr-why-cell { min-width: 260px; }
 .fr-main .gc-table .fr-model { min-width: 0; overflow-wrap: normal; white-space: nowrap; }
 .fr-main .gc-table .fr-num { white-space: nowrap; }
+/* Asked for X, served by Y, because ... */
+.fr-asked { margin: 0; min-width: 220px; font-size: var(--gc-font-size-sm); color: var(--gc-text-muted); overflow-wrap: anywhere; }
 /* Seven columns: names wrap, so that the last one, Change, stays in view. */
 .fr-main .fr-jobs .fr-model { white-space: normal; overflow-wrap: anywhere; }
 .fr-main .fr-jobs td:nth-child(2), .fr-main .fr-jobs td:nth-child(6) { min-width: 150px; }

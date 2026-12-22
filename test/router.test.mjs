@@ -3677,13 +3677,14 @@ test("79. Recommender: a model that was not measured has no scores and says so",
       models: p.models.map((m) => ({ id: m.id, cooldownSec: `${p.id}/${m.id}` === CF_LLAMA ? 0 : 60 })),
     })),
   };
-  const rec = recommendModels({ role: "witness", tolerance: "lenient", statusPayload: only });
+  const promptTokens = 5000; // the model's context is too small for a watcher's usual request
+  const rec = recommendModels({ role: "witness", tolerance: "lenient", statusPayload: only, promptTokens });
   assert.equal(rec.recommendedChoice.id, CF_LLAMA);
   assert.equal(rec.recommendedChoice.scores, null);
   assert.equal(rec.recommendedChoice.suitabilityScore, null);
   assert.match(rec.recommendedChoice.rationale, /not measured/);
   assert.match(rec.rationale, /not measured/);
-  const ranked = recommendModels({ role: "witness" }).rankings.freeTop5;
+  const ranked = recommendModels({ role: "witness", promptTokens }).rankings.freeTop5;
   assert.ok(!ranked.some((c) => c.id === CF_LLAMA), "an unmeasured model never outranks a measured one");
 });
 

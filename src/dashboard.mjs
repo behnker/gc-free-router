@@ -26,6 +26,7 @@ const input = (id, value = "", placeholder = "") =>
   `<input class="gc-input" id="${id}" value="${value}"${placeholder ? ` placeholder="${placeholder}"` : ""} autocomplete="off" />`;
 const select = (id, options) =>
   `<select class="gc-select" id="${id}">${options.map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select>`;
+const modelLines = (id, help) => `<textarea class="gc-textarea" id="${id}" rows="3" spellcheck="false" aria-describedby="${id}-help"></textarea><span class="gc-help" id="${id}-help">${help}</span>`;
 const loading = (id) => `<div class="fr-out" id="${id}"><p class="fr-muted">Loading.</p></div>`;
 
 // What the request's x-gc-tolerance value means, in plain words.
@@ -88,12 +89,21 @@ function toolSections() {
         <pre class="fr-code" id="dream-post-preview"></pre>`)),
     tool("outside", "Use outside Gas City", "Any OpenAI-compatible editor, command-line tool or SDK can use Free Router. Gas City is not needed.",
       SNIPPETS.map(([id, title, code]) => pane(6, "external-link", title, `<pre class="fr-code" id="${id}">${code.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre><div class="gc-btn-row"><button class="gc-btn gc-btn--sm" type="button" data-copy-el="${id}">${icon("copy", true)}Copy</button></div>`)).join("")),
-    tool("policy", "Project policy", "Tie a project to free models, a subscription or paid APIs, and say whether providers may train on its data.",
+    tool("policy", "Project policy", "Tie a project to free models, a subscription or paid APIs, say whether providers may train on its data, and choose the models it tries first or never uses.",
       pane(5, "plus", "Add or change a rule", `
         ${field("Project", input("pol-project", "", "Gas_City_Tutor"))}
         ${field("May use", select("pol-mode", [["optimum-mix", "Free first, then paid within the budget"], ["free-only", "Free models only"], ["subscription-only", "A subscription only"], ["paid-api-only", "Paid APIs only"]]))}
         ${field("Preferred subscription", select("pol-sub", [["agy", "agy (Gemini)"], ["claude", "Claude"], ["codex", "Codex (ChatGPT)"]]))}
         <label class="fr-check"><input class="gc-checkbox" type="checkbox" id="pol-notrain" />Never use a provider that may train on the data</label>
+        ${field("Try these models first", modelLines("pol-prefer", "One per line, in the order to try. A model that is out of allowance, resting or too small for a request is passed over."))}
+        ${field("Never use these models", modelLines("pol-avoid", "One per line."))}
+        ${field("Add a model to a list", select("pol-model", [["", "Choose a model"]]))}
+        <div class="gc-btn-row">
+          <button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" data-add-model="pol-prefer">Try it first</button>
+          <button class="gc-btn gc-btn--ghost gc-btn--sm" type="button" data-add-model="pol-avoid">Never use it</button>
+        </div>
+        ${field("Smallest model allowed", select("pol-mintier", [["", "Any model"], ["standard", "No small models (standard and up)"], ["frontier", "Top models only (frontier)"]]))}
+        <label class="fr-check"><input class="gc-checkbox" type="checkbox" id="pol-strict" />Stop when none of the first models can answer, instead of using another</label>
         <div class="gc-btn-row"><button class="gc-btn gc-btn--primary" type="button" id="pol-save-btn">Save rule</button></div>
         <p class="fr-small" id="pol-result" role="status"></p>`) +
       pane(7, "shield", "Rules now", loading("policies-output"))),
