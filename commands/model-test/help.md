@@ -2,6 +2,7 @@ Model test set: runner, capability check, the text stages Self-guide, Research, 
 
 Usage:
   gc freerouter model-test run --models <compositeId[,compositeId...]> [--stages probes,selfguide,research,analyse,decide,press,design,build,test,video,showcase,promo] [--out DIR] [--resume RUN_ID] [--max-requests-per-model 30] [--json]
+  gc freerouter model-test recheck --run RUN_ID [--models <compositeId[,compositeId...]>] [--stages LIST] [--out DIR] [--json]
   gc freerouter model-test report --run RUN_ID [--judge-scores FILE] [--out DIR]
   gc freerouter model-test fetch-sources --run RUN_ID [--out DIR]
 
@@ -21,6 +22,8 @@ Exit code of run: 0 when the run went through, also with failed stages; 1 when t
 
 A score is given only for a finished answer from exactly the model and provider that were asked for. An answer that breaks off, is cut off at the token limit, comes from a cache or from another model is shown as failed, with the reason, and never as 0 points.
 
+recheck checks the saved answers of a run again with today's checks and fixtures. It sends nothing. Use it when the plan of a resumed run names scores of an older fixture revision. The promo is checked first, on the material it was made from. When a check cannot be made, the old score stays. Run report afterwards to write the new scores into the report.
+
 report writes results.json, summary.md, judge-packet.md and judge-key.json into the run folder. The packet shows the answers under random codes with the model names removed. Do not give judge-key.json to the judge. Whether question 1 of the self-guide was answered with a prompt or with a finished guide is left to the judge: until the judge's scores are read in, those 10 points count neither for nor against a model.
 
 Stages:
@@ -31,7 +34,7 @@ Stages:
   showcase  The build stage on the model's own Self-guide and measured figures (needs a finished selfguide). Checked like build, not scored.
   promo     The video stage on the model's own showcase content and press release (needs finished showcase and press). Checked like video, not scored.
 
-Tools: build and showcase need headless Chrome (~/.cache/hyperframes/chrome, or GC_MODEL_TEST_CHROME) and Rust's cargo with the wasm32-unknown-unknown target (~/.cargo/bin, or GC_MODEL_TEST_CARGO), and npm to install the prepared project once; video and promo need headless Chrome and ffmpeg/ffprobe (/usr/bin, or GC_MODEL_TEST_FFMPEG and GC_MODEL_TEST_FFPROBE). A stage whose tools are missing fails before anything is sent. When a tool breaks while an answer is checked, the answer is kept and checked again on --resume without a new request.
+Tools: build and showcase need headless Chrome (~/.cache/hyperframes/chrome, or GC_MODEL_TEST_CHROME) and Rust's cargo with the wasm32-unknown-unknown target (~/.cargo/bin, or GC_MODEL_TEST_CARGO), and npm to install the prepared project once; video and promo need headless Chrome and ffmpeg/ffprobe (/usr/bin, or GC_MODEL_TEST_FFMPEG and GC_MODEL_TEST_FFPROBE). A stage whose tools are missing fails before anything is sent. When a tool breaks while an answer is checked, the answer is kept and checked again on --resume without a new request. A video page that was too slow in two checks is compared with a known-good page in the next one: if this host renders that one in time, the slow page is scored.
 
 report also writes one model card per model into cards/<model>/index.html: the measured scores, capabilities, speed and requests beside the model's own Self-guide and Research brief, kept apart, with its showcase screenshot and promo video. The cards use the Gas City Design System (public/gcds) and open from disk with nothing remote.
 

@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { BrowserFailure, TimeLimit, launchBrowser } from "./chrome.mjs";
 import { contrastRatio, over, parseCssColour } from "./colour.mjs";
 import { fileFormatText, filesInAnswer } from "./files.mjs";
@@ -60,6 +61,8 @@ const SEEK = (t, limitMs) => `(async () => {
   if (typeof window.seek === "function") {
     let timer;
     const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("window.seek was still waiting after ${limitMs / 1000} s")), ${Number(limitMs)}); });
+    // when Chrome stops this script inside the seek, the timer is left behind: its error is then nobody's
+    late.catch(() => {});
     try { await Promise.race([window.seek(t), late]); } finally { clearTimeout(timer); }
   }
   if (document.fonts) await document.fonts.ready;
@@ -630,4 +633,23 @@ export function slimVideoChecks(checks) {
 export function videoToolProblem(checks) {
   if (checks.render?.browserFailure) return `headless Chrome: ${checks.render.browserFailure}`;
   return checks.render?.tooSlow ? `the host was too busy: ${checks.render.tooSlow}` : null;
+}
+
+// Drawing is not counted as the page's own work, so a page that is too heavy to draw looks
+// like a busy host each time. After this many such checks the known-good sample decides.
+export const SLOW_CHECKS_BEFORE_CONTROL = 2;
+const KNOWN_GOOD = fileURLToPath(new URL("../../model-tests/known-good/video/", import.meta.url));
+
+// Whether this host, as it is now, renders the known-good sample in time. If it does, a
+// page that stayed too slow is itself the reason.
+export async function hostRendersKnownGood(fixture, { workDir, ...opts }) {
+  const answer = fixture.files.map((f) => `=== FILE: ${f} ===\n${fs.readFileSync(path.join(KNOWN_GOOD, f), "utf8").trimEnd()}\n=== END FILE ===`).join("\n\n");
+  const dir = path.join(workDir, "known-good");
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const { render } = await checkVideo(answer, fixture, { ...opts, workDir: dir });
+    return Boolean(render.mp4) && !render.browserFailure && !render.tooSlow && !render.loadError && render.mids.every((m) => !m.error);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }

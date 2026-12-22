@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BrowserFailure } from "../src/model-test/chrome.mjs";
-import { CHAINED, measuredFacts, promoBrief, showcaseBrief } from "../src/model-test/chain.mjs";
+import { CHAINED, measuredFacts, promoBrief, sentPromoBrief, showcaseBrief } from "../src/model-test/chain.mjs";
 import { CARD_CSP, GCDS_DIR, markdownToHtml, renderCard, researchHtml, writeModelCards } from "../src/model-test/card.mjs";
 import { buildBuildPrompt, buildToolProblem, checkBuild, checkPage, htmlRules, importAllowed, rustBanned, scoreBuild } from "../src/model-test/build.mjs";
 import { contrastRatio, parseCssColour, parseHex } from "../src/model-test/colour.mjs";
@@ -22,7 +22,7 @@ import { decodePng, solidPng } from "../src/model-test/png.mjs";
 import { validate } from "../src/model-test/schema.mjs";
 import { numbersOutside } from "../src/model-test/scoring.mjs";
 import { STAGE_LIMITS, loadFixture } from "../src/model-test/stages.mjs";
-import { CHAINED_STAGES, PART2_STAGES, STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
+import { CHAINED_STAGES, PART2_STAGES, STAGES, RECHECK_ORDER, formatPlan, planRun, recheckAnswers, runAllStages } from "../src/model-test/stages-runner.mjs";
 import { buildTestPrompt, checkTestStage, runOneTest, scoreTestStage } from "../src/model-test/testing.mjs";
 import { findCargo, findChrome, findFfmpeg, missingTools } from "../src/model-test/tools.mjs";
 import { stageResultPath } from "../src/model-test/runner.mjs";
@@ -39,6 +39,8 @@ const closedPort = () => new Promise((resolve) => {
 });
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SAMPLES = path.join(ROOT, "test", "model-test-samples");
+// the runner renders this one itself, to tell a heavy page from a busy host
+const GOOD_VIDEO = path.join(ROOT, "model-tests", "known-good", "video");
 const fx = (name) => loadFixture(`${name}-v1`);
 // every temporary folder of this file is removed when its tests are done
 const madeFolders = [];
@@ -359,7 +361,7 @@ test("build: the HTML rules", () => {
 // ---------- Release video ----------
 
 const VIDEO_FILES = fx("video").files;
-const videoAnswer = (change = {}) => VIDEO_FILES.map((f) => block(f, change[f] ?? fs.readFileSync(path.join(SAMPLES, "video", f), "utf8"))).join("\n\n");
+const videoAnswer = (change = {}) => VIDEO_FILES.map((f) => block(f, change[f] ?? fs.readFileSync(path.join(GOOD_VIDEO, f), "utf8"))).join("\n\n");
 // A render that saw a good video: every text at its scene, large and readable.
 const goodRender = (over = {}) => async (dir, scenes, fixture) => ({
   loadError: null, frames: Math.round(scenes.reduce((a, s) => a + s.duration, 0) * fixture.frame.fps), distinct: 200, mp4: path.join(dir, "v.mp4"),
@@ -391,7 +393,7 @@ test("video: a video that does not render, is too short, or shows small, faint o
   const still = await video(videoAnswer(), goodRender({ distinct: 1 }));
   assert.equal(pointsOf(still.r, "animated"), 0);
 
-  const sb = JSON.parse(fs.readFileSync(path.join(SAMPLES, "video", "storyboard.json"), "utf8"));
+  const sb = JSON.parse(fs.readFileSync(path.join(GOOD_VIDEO, "storyboard.json"), "utf8"));
   const short = structuredClone(sb);
   for (const s of short.scenes) s.duration_seconds = 2;
   assert.equal(pointsOf((await video(videoAnswer({ "storyboard.json": JSON.stringify(short) }))).r, "duration_in_range"), 0);
@@ -413,7 +415,7 @@ test("video: without a storyboard or a page nothing is rendered and nothing more
   const count = async () => { called += 1; return {}; };
   const noBoard = await video(videoAnswer({ "storyboard.json": "Here is my storyboard: none." }), count);
   assert.equal(noBoard.r.score, 0);
-  const noPage = await video(VIDEO_FILES.slice(0, 1).map((f) => block(f, fs.readFileSync(path.join(SAMPLES, "video", f), "utf8"))).join("\n"), count);
+  const noPage = await video(VIDEO_FILES.slice(0, 1).map((f) => block(f, fs.readFileSync(path.join(GOOD_VIDEO, f), "utf8"))).join("\n"), count);
   assert.equal(noPage.checks.render.skipped, "no video.html");
   assert.ok(noPage.r.score <= 20);
   assert.equal(called, 0);
@@ -667,6 +669,135 @@ test("runner: a busy host costs no points: a render or a test run that was cut o
   });
 });
 
+test("runner: a page too slow in every check is scored once the known-good sample is rendered in time on the same host", async () => {
+  await withRouter(async (seen) => {
+    const dir = tmp("heavy-page");
+    const renders = [];
+    let hostBusy = true;
+    const render = async (folderOf, ...a) => {
+      const control = folderOf.includes("known-good");
+      renders.push(control ? "known-good" : "answer");
+      const fine = await goodRender()(folderOf, ...a);
+      return control && !hostBusy ? fine : { ...fine, mp4: null, loadError: "while rendering frame 3: too slow", tooSlow: "frame 3 took more than the 5 s a frame may take, 3 times" };
+    };
+    const once = () => go(dir, ["video"], mockOpts({ render }));
+    for (const n of [1, 2]) {
+      await once();
+      assert.deepEqual([resultOf(dir, "video").status, resultOf(dir, "video").slow_checks], ["not finished", n]);
+    }
+    assert.deepEqual(renders, ["answer", "answer"], "the sample is not rendered before that");
+    // missing tools in between do not start the count again
+    await go(dir, ["video"], mockOpts({ found: {} }));
+    assert.equal(resultOf(dir, "video").slow_checks, 2);
+    await once();
+    assert.deepEqual([resultOf(dir, "video").status, resultOf(dir, "video").slow_checks], ["not finished", 3], "the host is slow for the sample too");
+    hostBusy = false;
+    await once();
+    const r = resultOf(dir, "video");
+    assert.equal(r.status, "ok", r.reason);
+    assert.ok(r.score < 100);
+    assert.equal(r.items.find((i) => i.item === "renders").points, 0);
+    assert.match(r.checks.slow_page, /too slow in 4 checks, while the known-good sample was rendered in time/);
+    assert.deepEqual(renders.slice(2), ["answer", "known-good", "answer", "known-good"]);
+    assert.equal(seen.length, 1);
+  });
+});
+
+test("recheck: saved answers get today's score without a request; the promo first, on the material it was made from", async () => {
+  const dir = tmp("again");
+  const all = ["selfguide", "press", ...PART2_STAGES, ...CHAINED_STAGES];
+  const change = (stage, fn) => {
+    const file = stageResultPath(dir, M, stage);
+    const r = JSON.parse(fs.readFileSync(file, "utf8"));
+    fn(r);
+    fs.writeFileSync(file, JSON.stringify(r));
+  };
+  await withRouter(async (seen) => {
+    await go(dir, all, mockOpts());
+    assert.equal(seen.length, 9);
+  });
+  const sent = sentPromoBrief(dir, M, resultOf(dir, "promo").answer_text);
+  assert.equal(sent, promoBrief(dir, M, LABEL));
+  assert.match(sent, /Release video stage of the test set: 100 of 100 points/);
+  assert.equal(sentPromoBrief(dir, M, "another answer"), null);
+  // scores of an older revision: a resumed run leaves them and says so
+  for (const stage of ["video", "promo", "design"]) change(stage, (r) => { r.fixture_revision = 1; r.score = 55; });
+  const plan = planRun({ dir, models: [M], stages: all });
+  assert.deepEqual([plan[0].planned_requests, plan[0].older_revision], [0, ["design", "video", "promo"]]);
+  assert.match(formatPlan({ runId: "r7", dir, plan }), /older revision of the fixture: design, video, promo; "model-test recheck --run r7"/);
+
+  // no router at all from here on
+  const asked = resultOf(dir, "video");
+  const rendered = [];
+  const render = async (d, ...a) => { rendered.push(path.basename(path.dirname(d))); return goodRender()(d, ...a); };
+  const again = (over = {}, stages = STAGES) => recheckAnswers({ dir, model: M, catalogLabel: LABEL, stages, opts: mockOpts({ render, ...over }) });
+  const requestsBefore = fs.readdirSync(path.join(dir, "requests"));
+  const rows = await again();
+  assert.deepEqual(rows.map((r) => r.stage), ["promo", "selfguide", "press", "design", "build", "test", "video", "showcase"]);
+  assert.equal(RECHECK_ORDER[0], "promo");
+  assert.deepEqual(rendered, ["promo", "video"]);
+  assert.deepEqual(rows.filter((r) => r.before === 55).map((r) => [r.stage, r.now, r.asked_revision, r.revision]), [["promo", 100, 1, 4], ["design", 100, 1, 2], ["video", 100, 1, 4]]);
+  assert.ok(rows.every((r) => r.now !== null && !r.kept), JSON.stringify(rows));
+  const v = resultOf(dir, "video");
+  assert.deepEqual([v.status, v.score, v.checked_again, v.asked_revision, v.fixture_revision], ["ok", 100, true, 1, 4]);
+  // the figures and the time of the answer stay
+  for (const key of ["requests", "retries", "tokens", "tokens_in", "recorded_at", "answer_text"]) assert.deepEqual(v[key], asked[key], key);
+  assert.deepEqual(fs.readdirSync(path.join(dir, "requests")), requestsBefore);
+  assert.deepEqual(planRun({ dir, models: [M], stages: all })[0].older_revision, []);
+
+  // a score that has changed since does not change what the promo is judged on: it shows the
+  // 913 it was given, which is in the record of its request and in no result any more
+  const record = fs.readdirSync(path.join(dir, "requests")).map((f) => path.join(dir, "requests", f)).find((f) => JSON.parse(fs.readFileSync(f, "utf8")).stage === "promo");
+  const text = fs.readFileSync(record, "utf8");
+  assert.ok(text.includes("Release video stage of the test set: 100 of 100"));
+  fs.writeFileSync(record, text.replace("Release video stage of the test set: 100 of 100", "Release video stage of the test set: 913 of 100"));
+  assert.doesNotMatch(promoBrief(dir, M, LABEL), /913/);
+  const showsSent = async (d, scenes, f) => {
+    const r = await goodRender()(d, scenes, f);
+    r.mids[0].items[0].text += " Measured: 913 of 100";
+    return r;
+  };
+  await again({ render: showsSent }, ["promo"]);
+  assert.equal(itemOf(resultOf(dir, "promo"), "facts_only").points, itemOf(resultOf(dir, "promo"), "facts_only").max);
+});
+
+test("recheck: a score stays, with its files, when the new check cannot be made; a waiting answer goes on waiting", async () => {
+  const dir = tmp("again-broken");
+  await withRouter(async () => { await go(dir, ["build", "video"], mockOpts()); });
+  const mp4 = path.join(dir, "runs", folder(M), "video", "video.mp4");
+  fs.writeFileSync(mp4, "the old video");
+  const old = fs.readFileSync(stageResultPath(dir, M, "video"), "utf8");
+  const slow = async (d, scenes, f, { outFile }) => { fs.writeFileSync(outFile, "half a video"); return { ...(await goodRender()(d, scenes, f)), tooSlow: "frame 3 took too long", loadError: "too slow" }; };
+  const again = (over) => recheckAnswers({ dir, model: M, catalogLabel: LABEL, stages: ["video"], opts: mockOpts(over) });
+  for (const [over, reason] of [[{ render: slow }, /the host was too busy/], [{ render: async () => { throw new BrowserFailure("gone"); } }, /headless Chrome: gone/], [{ found: {} }, /tools missing/], [{ render: async () => { throw new TypeError("x"); } }, /could not be checked: x/]]) {
+    const [row] = await again(over);
+    assert.deepEqual([row.kept, row.before, row.now], [true, 100, null], String(reason));
+    assert.match(row.reason, reason);
+    assert.equal(fs.readFileSync(stageResultPath(dir, M, "video"), "utf8"), old);
+    assert.equal(fs.readFileSync(mp4, "utf8"), "the old video");
+    assert.ok(!fs.existsSync(path.join(dir, "runs", folder(M), "video.before")));
+  }
+  // a check that was broken off left the old files aside: they are put back first
+  const work = path.dirname(mp4);
+  fs.renameSync(work, `${work}.before`);
+  fs.mkdirSync(work);
+  await again({ found: {} });
+  assert.equal(fs.readFileSync(mp4, "utf8"), "the old video");
+
+  // an answer that waits for its checks
+  const waiting = { ...JSON.parse(old), status: "not finished", reason: "the host was too busy", recheck: true, slow_checks: 1 };
+  delete waiting.score;
+  fs.writeFileSync(stageResultPath(dir, M, "video"), JSON.stringify(waiting));
+  assert.equal((await again({ found: {} }))[0].kept, true);
+  assert.deepEqual((await again({ render: slow })).map((r) => [r.kept, r.before, r.now]), [[undefined, null, null]]);
+  assert.deepEqual([resultOf(dir, "video").recheck, resultOf(dir, "video").slow_checks], [true, 2]);
+  assert.deepEqual((await again({})).map((r) => [r.before, r.now]), [[null, 100]]);
+  assert.equal(resultOf(dir, "video").recheck, undefined);
+  // a stage without an answer is left out
+  fs.writeFileSync(stageResultPath(dir, M, "video"), JSON.stringify({ stage: "video", status: "model unavailable", reason: "503" }));
+  assert.deepEqual(await again({}), []);
+});
+
 test("runner: the plan counts one request for each new stage", () => {
   const dir = tmp("plan");
   const plan = planRun({ dir, models: [M], stages: STAGES, maxRequests: 30 });
@@ -772,8 +903,9 @@ test("model card style: GCDS files in order, semantic tokens only, the design sy
   const links = [...card.matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((x) => x[1]);
   assert.deepEqual(links, ["../gcds/fonts.css", "../gcds/tokens.css", "../gcds/base.css", "../gcds/components.css", "../card.css"]);
   const manifest = JSON.parse(fs.readFileSync(path.join(GCDS_DIR, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.2.0");
-  assert.equal(fs.readFileSync(path.join(GCDS_DIR, "VERSION"), "utf8").trim(), "1.2.0");
+  // whichever version is vendored, its files belong together
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(fs.readFileSync(path.join(GCDS_DIR, "VERSION"), "utf8").trim(), manifest.version);
   for (const [file, sha] of Object.entries(manifest.files)) assert.equal(crypto.createHash("sha256").update(fs.readFileSync(path.join(GCDS_DIR, file))).digest("hex"), sha, file);
 });
 
@@ -797,7 +929,7 @@ test("real Chrome: a page that does not load is seen as such", { skip: !chrome &
 });
 
 test("real Chrome and ffmpeg: a video that does not render is seen as such", { skip: (!chrome || !ff) && "no headless Chrome or ffmpeg here" }, async () => {
-  const page = fs.readFileSync(path.join(SAMPLES, "video", "video.html"), "utf8").replace("window.seek = function (t) {", "window.seek = function (t) { if (t > 0) throw new Error(\"seek breaks\");");
+  const page = fs.readFileSync(path.join(GOOD_VIDEO, "video.html"), "utf8").replace("window.seek = function (t) {", "window.seek = function (t) { if (t > 0) throw new Error(\"seek breaks\");");
   const { checks, r } = await video(videoAnswer({ "video.html": page }), renderVideo);
   assert.match(checks.render.loadError, /seek breaks/);
   assert.equal(pointsOf(r, "renders"), 0);

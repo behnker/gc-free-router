@@ -1,9 +1,9 @@
-// CLI entry: gc freerouter model-test run|report|fetch-sources
+// CLI entry: gc freerouter model-test run|recheck|report|fetch-sources
 import fs from "node:fs";
 import path from "node:path";
 import { listAllAllowlistedModels } from "../catalog.mjs";
 import { defaultOutDir, ensureDir, isInsideRepo, isValidRunId, loadRunMeta, newRunId, RouterNotReachable, saveRunMeta, stageResultPath, readJson, resolveRouter, writeJsonAtomic } from "./runner.mjs";
-import { STAGES, formatPlan, planRun, runAllStages } from "./stages-runner.mjs";
+import { STAGES, formatPlan, planRun, recheckAnswers, runAllStages } from "./stages-runner.mjs";
 import { fetchSources, readSources } from "./sources.mjs";
 import { loadFixture } from "./stages.mjs";
 import { writeModelCards } from "./card.mjs";
@@ -11,6 +11,7 @@ import { buildResultsJson, mergeJudgeScores, writeJudgePacket, writeSummary } fr
 
 const USAGE = `Usage:
   gc freerouter model-test run --models <compositeId[,compositeId...]> [--stages ${STAGES.join(",")}] [--out DIR] [--resume RUN_ID] [--max-requests-per-model 30] [--json]
+  gc freerouter model-test recheck --run RUN_ID [--models <compositeId[,compositeId...]>] [--stages LIST] [--out DIR] [--json]
   gc freerouter model-test report --run RUN_ID [--judge-scores FILE] [--out DIR]
   gc freerouter model-test fetch-sources --run RUN_ID [--out DIR]`;
 
@@ -43,6 +44,13 @@ function freeModel(compositeId) {
   return found;
 }
 
+function stageList(flags) {
+  const stages = flags.stages ? listOf(flags.stages) : STAGES;
+  if (!stages.length) throw new UsageError("--stages names no stage");
+  for (const s of stages) if (!STAGES.includes(s)) throw new UsageError(`unknown stage ${s}`);
+  return stages;
+}
+
 function runFolder(flags, runId) {
   if (!isValidRunId(runId)) throw new UsageError("run id may only contain letters, digits, - and _");
   const outBase = path.resolve(flags.out || defaultOutDir());
@@ -60,9 +68,7 @@ async function cmdRun(argv) {
   const flags = parseArgs(argv, { models: "value", model: "value", stages: "value", out: "value", resume: "value", "max-requests-per-model": "value", json: "switch" });
   const models = listOf(flags.models || flags.model || "");
   if (!models.length) throw new UsageError("--models is required");
-  const stages = flags.stages ? listOf(flags.stages) : STAGES;
-  if (!stages.length) throw new UsageError("--stages names no stage");
-  for (const s of stages) if (!STAGES.includes(s)) throw new UsageError(`unknown stage ${s}`);
+  const stages = stageList(flags);
   const capText = flags["max-requests-per-model"] ?? "30";
   if (!/^\d+$/.test(capText) || Number(capText) < 1) throw new UsageError("--max-requests-per-model must be a whole number above 0");
   const maxRequests = Number(capText);
@@ -128,6 +134,32 @@ function existingRun(flags) {
   return dir;
 }
 
+// Checks the saved answers of a run again. Nothing is sent to the router.
+async function cmdRecheck(argv) {
+  const flags = parseArgs(argv, { run: "value", models: "value", stages: "value", out: "value", json: "switch" });
+  const stages = stageList(flags);
+  const dir = existingRun(flags);
+  const known = buildResultsJson(dir).models;
+  const wanted = flags.models ? listOf(flags.models) : known.map((m) => m.model);
+  for (const m of wanted) if (!known.some((k) => k.model === m)) throw new UsageError(`model not in this run: ${m}`);
+  const results = [];
+  for (const { model, label } of known.filter((k) => wanted.includes(k.model))) {
+    const rows = await recheckAnswers({ dir, model, stages, catalogLabel: label });
+    results.push({ model, stages: rows });
+    if (flags.json) continue;
+    console.log(`\n== ${model}`);
+    if (!rows.length) console.log("  no saved answer in these stages");
+    for (const r of rows) {
+      const was = r.before === null ? "had no score" : `was ${r.before}`;
+      const asked = r.asked_revision === r.revision ? "" : `; asked with revision ${r.asked_revision ?? "unknown"} of the fixture, checked with ${r.revision}`;
+      if (r.now !== null) console.log(`  ${r.stage}: ${r.now}/100 (${was}${asked})`);
+      else console.log(`  ${r.stage}: not checked, ${r.reason}; ${r.before === null ? "still without a score" : `the score of ${r.before} stays`}`);
+    }
+  }
+  if (flags.json) console.log(JSON.stringify({ runId: flags.run, outDir: dir, results }, null, 2));
+  else console.log(`\nNothing was sent. To write the new scores into the report: gc freerouter model-test report --run ${flags.run}`);
+}
+
 function cmdReport(argv) {
   const flags = parseArgs(argv, { run: "value", "judge-scores": "value", out: "value" });
   const dir = existingRun(flags);
@@ -162,7 +194,7 @@ async function main() {
     console.log(USAGE);
     return;
   }
-  const commands = { run: cmdRun, report: cmdReport, "fetch-sources": cmdFetchSources };
+  const commands = { run: cmdRun, recheck: cmdRecheck, report: cmdReport, "fetch-sources": cmdFetchSources };
   if (!commands[cmd]) throw new UsageError(`unknown command: ${cmd}`);
   await commands[cmd](rest);
 }
