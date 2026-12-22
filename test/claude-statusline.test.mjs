@@ -106,7 +106,9 @@ test("5. The script ends by itself when its input stays open, and when it cannot
   let out = "";
   child.stdout.on("data", (c) => (out += c));
   child.stdin.write(JSON.stringify(payload()));
-  assert.equal(await new Promise((resolve) => child.on("close", resolve)), 0);
+  const giveUp = setTimeout(() => child.kill("SIGKILL"), 15_000);
+  assert.equal(await new Promise((resolve) => child.on("close", resolve)), 0, "it ended by itself");
+  clearTimeout(giveUp);
   assert.equal(out, "5h 12% • week 43%\n");
 
   const blocked = tempDir();

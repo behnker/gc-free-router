@@ -1108,7 +1108,7 @@ test("15. GET / serves the cockpit: version, GCDS tokens, theme, the four pages 
     const html = await resp.text();
 
     // v2.1.0 / v2.2.0 header & Google Fonts
-    assert.match(html, /gc-free-router v2\.3\.2/);
+    assert.match(html, /gc-free-router v2\.3\.3/);
 
     const cssParts = [];
     for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","cockpit.css"]) {
