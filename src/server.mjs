@@ -82,7 +82,7 @@ function clearRefusalsTarget(body) {
   return { providerId, modelId };
 }
 
-// For a fault that the client sees only as a cut connection. The error's message and the query stay out of the log:
+// For a fault of the router itself: a plain 500 or a cut connection. The error's message and the query stay out of the log:
 // they can hold a key or a piece of the prompt (JSON.parse and fetch quote what they were given).
 function logFault(req, err) {
   const stack = String(err?.stack || "").replace(typeof err?.message === "string" ? err.message : "", "");
@@ -722,6 +722,7 @@ export function createRouterServer(options = {}) {
         );
         return;
       }
+      logFault(req, err);
       res.writeHead(500, { "content-type": "application/json" });
       res.end(
         JSON.stringify({

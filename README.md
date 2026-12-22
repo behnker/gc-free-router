@@ -90,7 +90,7 @@ Open `http://127.0.0.1:4010/` in any browser for the **Gas City Steampunk-Glassm
    - Each user populates *their own* local `~/.config/kilo/.env` (`chmod 600`) via `gc freerouter add-key <provider>` (which auto-discovers their own Cloudflare Account ID and provisions `gas-city-gw` on their own Cloudflare account).
 2. **Never Expose `127.0.0.1:4010` Publicly:**
    - Each user runs `gc freerouter serve --daemon` on their own loopback (`127.0.0.1:4010`) using their own local keys.
-   - Other web sites open in your browser cannot use the router: they cannot send chat requests (which would use up your free quota), read the status, audit log or policies, or change anything. They can only link to its page. Programs (Kilo, SDKs, agents, `curl`) are not affected. An OpenAI client that runs inside a web page does not work with the router.
+   - Other web sites open in your browser cannot use the router: they cannot send chat requests (which would use up your free quota), read the status, audit log or policies, or change anything. They can only link to its page. Programs (Kilo, SDKs, agents, `curl`) are not affected. An OpenAI client that runs inside a web page, or a desktop app that calls the router from its window (Electron), does not work with the router.
    - Changes need the router's own page, or a program on this machine that sends `X-GC-Local-Admin: 1`.
 3. **Mechanical Secret-Leak Protection:**
    - Install the bundled pre-commit guard (`cp scripts/pre-commit-secret-guard.sh .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`), and `npm test` (`gc freerouter test`) scans all tracked files on every run to guarantee zero leaked keys.
