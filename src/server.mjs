@@ -728,6 +728,9 @@ export function createRouterServer(options = {}) {
     handleRequest(req, res).catch(() => res.destroy());
   });
 
+  // Not before the port is ours: a second start beside a running router must not touch its ledger.
+  server.once("listening", () => ledger.bookLeftoverNeurons());
+
   return {
     server,
     ledger,

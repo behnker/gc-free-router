@@ -109,16 +109,13 @@ const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
 const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
 
 // The most a request can use at Cloudflare. The 9,500 stop holds only if this much is reserved before the call,
-// so it counts everything that is sent (not just the messages) and the whole output limit, once per choice (gfr-8mq).
+// so it counts the whole body (every field is sent, also one unknown here) and the whole output limit, once per
+// choice (gfr-8mq, gfr-30a).
 function cloudflareTokenBudget(body) {
-  const { tools, functions, response_format } = body;
-  const extras = JSON.stringify({ tools, functions, response_format });
-  const extraTokens = extras === "{}" ? 0 : Math.ceil(Buffer.byteLength(extras) / 4);
-  const messageBytes = Array.isArray(body.messages) ? Buffer.byteLength(JSON.stringify(body.messages)) : 256;
   const limits = OUTPUT_LIMIT_FIELDS.map((f) => body[f]).filter(isOutputLimit).map(Number);
   const choices = isOutputLimit(body.n) ? Math.max(1, Number(body.n)) : 1;
   return {
-    tokensIn: Math.max(16, Math.ceil(messageBytes / 4)) + extraTokens,
+    tokensIn: Math.max(16, Math.ceil(Buffer.byteLength(JSON.stringify(body)) / 4)),
     tokensOut: (limits.length > 0 ? Math.max(...limits) : CF_DEFAULT_MAX_TOKENS) * choices,
   };
 }
@@ -132,6 +129,18 @@ function withCloudflareOutputLimit(payload) {
   }
   if (!OUTPUT_LIMIT_FIELDS.some((f) => f in out)) out.max_tokens = CF_DEFAULT_MAX_TOKENS;
   return out;
+}
+
+// These answers say that the time ran out, not that the request was turned down: the model may have worked on it.
+const TIMED_OUT_STATUSES = new Set([408, 504, 524]);
+
+// True when no connection was made, so that the provider cannot have seen the request. Every other failure of
+// fetch(), our own time limit included, leaves open what the provider did.
+function neverConnected(fetchError) {
+  const cause = fetchError?.cause;
+  return [cause, ...(cause?.errors || [])].some(
+    (e) => e?.syscall === "connect" || e?.syscall === "getaddrinfo" || e?.code === "UND_ERR_CONNECT_TIMEOUT"
+  );
 }
 
 function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
@@ -857,6 +866,9 @@ export async function handleChatCompletions({
     }
 
     let cfReservation = 0;
+    // True while Cloudflare may have the request and nothing says what it used. However the attempt ends, the
+    // reservation is then booked in full (gfr-30a).
+    let cfUseUnknown = false;
     if (provider.id === "cloudflare" && !isPaid) {
       const estCfNeurons = cfNeuronsToReserve(model);
       const res = ledger.reserveCloudflareNeurons(estCfNeurons, env, nowMs);
@@ -896,8 +908,13 @@ export async function handleChatCompletions({
       if (!byClient) ledger.markCooldown(provider.id, model.id, 30, reason);
       failoverTrail.push(`${provider.id}/${model.id}:${reason}`);
       const { tokensIn, tokensOut, neurons, costUsd } = streamUse(meter);
-      const neuronsDelta = cacheHit ? 0 : neurons;
-      ledger.recordPartialUse({ neurons: neuronsDelta, costUsd });
+      let neuronsDelta = cfUseUnknown ? cfReservation : 0;
+      if (cfUseUnknown && (meter?.usage || tokensOut > 0)) {
+        // Part of the answer came: that part is booked instead of the reservation.
+        cfUseUnknown = false;
+        neuronsDelta = neurons;
+      }
+      ledger.recordPartialUse({ neurons: cfUseUnknown ? 0 : neuronsDelta, costUsd });
       recordAudit({
         status: byClient ? "cancelled" : "error",
         errorCode,
@@ -1031,6 +1048,7 @@ export async function handleChatCompletions({
         const controller = new AbortController();
         upstreamAbort = controller;
         if (clientGone) controller.abort();
+        cfUseUnknown = cfReservation > 0 && !clientGone;
         const headerTimeoutMs = isStream ? Math.min(timeoutMs, 35000) : timeoutMs;
         const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
         let upstreamResp;
@@ -1043,6 +1061,7 @@ export async function handleChatCompletions({
           });
         } catch (netErr) {
           clearTimeout(timer);
+          if (neverConnected(netErr)) cfUseUnknown = false;
           if (clientGone) {
             endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", useGateway });
             return;
@@ -1051,6 +1070,19 @@ export async function handleChatCompletions({
             // Gateway unreachable; retry direct immediately
             ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
             failoverTrail.push(`${provider.id}/cf-gateway:network-fallback-direct`);
+            if (cfUseUnknown) {
+              // The gateway may have passed the request on, so the direct try is a second one with its own reservation.
+              cfUseUnknown = false;
+              ledger.bookCloudflareReservation(cfReservation);
+              const second = ledger.reserveCloudflareNeurons(cfReservation, env);
+              cfReservation = second.reserved;
+              if (!second.allowed) {
+                failoverTrail.push(
+                  `${provider.id}/${model.id}:skipped(neuron-watermark-${second.used}/${second.watermark})`
+                );
+                break;
+              }
+            }
             continue;
           }
           ledger.markCooldown(
@@ -1059,10 +1091,13 @@ export async function handleChatCompletions({
             30,
             `network:${netErr.name || "error"}`
           );
-          failoverTrail.push(`${provider.id}/${model.id}:network-error`);
+          failoverTrail.push(
+            `${provider.id}/${model.id}:network-error${cfUseUnknown ? `(unfinished-${cfReservation}-neurons-booked)` : ""}`
+          );
           break;
         }
         clearTimeout(timer);
+        if (!upstreamResp.ok && !TIMED_OUT_STATUSES.has(upstreamResp.status)) cfUseUnknown = false;
 
         ledger.updateRateLimitHeaders(provider.id, upstreamResp.headers);
 
@@ -1199,6 +1234,7 @@ export async function handleChatCompletions({
         const cacheStatus =
           (upstreamResp.headers.get("cf-aig-cache-status") || "").toUpperCase();
         cacheHit = cacheStatus === "HIT";
+        if (cacheHit) cfUseUnknown = false;
 
         const preliminaryRationale = buildRoutingRationale({
           effectiveTolerance,
@@ -1305,6 +1341,7 @@ export async function handleChatCompletions({
             actualCostUsd: streamCostUsd,
             failoverTrail,
           }) + spreadSuffix;
+          cfUseUnknown = false;
           ledger.recordSuccess({
             providerId: provider.id,
             modelId: model.id,
@@ -1390,6 +1427,7 @@ export async function handleChatCompletions({
           provider.id === "cloudflare"
             ? estimateCloudflareNeurons(model, tokensIn, tokensOut)
             : 0;
+        cfUseUnknown = false;
         ledger.recordSuccess({
           providerId: provider.id,
           modelId: model.id,
@@ -1430,7 +1468,8 @@ export async function handleChatCompletions({
       }
     } finally {
       // Runs once per attempt, in the same tick as recordSuccess(), which books the real neurons.
-      ledger.releaseCloudflareNeurons(cfReservation);
+      if (cfUseUnknown) ledger.bookCloudflareReservation(cfReservation);
+      else ledger.releaseCloudflareNeurons(cfReservation);
       ledger.releaseInflight(provider.id);
       // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
       if (spreadAllowed && answered) {
