@@ -262,12 +262,13 @@ top of the same standalone proxy.
   `curl -s http://127.0.0.1:4010/v1/audit` show live provider health and recent
   request logs.
 - **HTTP 403 `forbidden_host`:** open the page, status and audit as `127.0.0.1`,
-  `localhost` or an IP address. Other host names (for example
+  `localhost` or an IP address. `0.0.0.0` and other host names (for example
   `host.docker.internal`) work only for `/v1/models` and `/v1/chat/completions`.
 - **HTTP 403 `forbidden_admin_origin`:** a script that changes something (policies,
   model sync, calibration) must run on this machine and send
   `X-GC-Local-Admin: 1`. If the router's own page shows this, reload the page.
-- **HTTP 403 `forbidden_origin`:** the request came from a web page of another site.
-  An OpenAI client that runs inside a web page cannot use the router; use one that
-  runs as a program (Kilo, an SDK in Node or Python, `curl`). To see the status,
-  audit log or accounts, open the router's own page.
+- **HTTP 403 `forbidden_origin`:** the request came from a web page of another site,
+  or from the window of a desktop app (Electron). An OpenAI client that runs inside a
+  web page or an app window cannot use the router; use one that runs as a program
+  (Kilo, an SDK in Node or Python, `curl`). To see the status, audit log or accounts,
+  open the router's own page.

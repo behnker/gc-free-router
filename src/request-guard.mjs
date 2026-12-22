@@ -18,10 +18,13 @@ export function isLoopbackCaller(req) {
 
 // DNS rebinding: a site points its own name at 127.0.0.1, and the browser then takes the router for that site.
 // It needs a name, so localhost and plain IP addresses are safe and every other name is refused.
+// 0.0.0.0, [::] and [::ffff:127.0.0.1] reach this machine too, but there browsers send no Sec-Fetch-Site (gfr-6eg).
 function isSafeHost(host) {
   const name = String(host || "").toLowerCase().replace(/:\d+$/, "");
-  if (name === "localhost" || net.isIPv4(name)) return true;
-  return name.startsWith("[") && name.endsWith("]") && net.isIPv6(name.slice(1, -1));
+  if (name === "localhost") return true;
+  if (net.isIPv4(name)) return name !== "0.0.0.0";
+  if (!name.startsWith("[") || !name.endsWith("]") || !net.isIPv6(name.slice(1, -1))) return false;
+  return name !== "[::]" && !name.startsWith("[::ffff:");
 }
 
 function isOwnPageOrProgram(req) {
@@ -50,12 +53,16 @@ export function refuseRequest(req, pathname, { ownCheck = false } = {}) {
   if (!isClientRoute && !isSafeHost(req.headers.host)) {
     return {
       code: "forbidden_host",
-      message: "Open the router as http://127.0.0.1:<port> or http://localhost:<port>. Other host names are refused, because a web site can point its own name at this machine.",
+      message: "Open the router as http://127.0.0.1:<port> or http://localhost:<port>. Other host names, 0.0.0.0 and [::] are refused, because a web site can use them to reach this machine.",
     };
   }
   const reads = req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS";
   if (reads || isClientRoute) {
-    const opensPage = PAGE_ROUTES.has(pathname) && req.headers["sec-fetch-mode"] === "navigate";
+    // Without text/html in Accept, /v1 answers with the status, which can start a costly read.
+    const opensPage =
+      PAGE_ROUTES.has(pathname) &&
+      req.headers["sec-fetch-mode"] === "navigate" &&
+      String(req.headers.accept || "").includes("text/html");
     if (opensPage || !isFromOtherSite(req)) return null;
     return {
       code: "forbidden_origin",

@@ -1,4 +1,4 @@
-// test/request-guard.test.mjs — A bad address never stops the router, and other web sites cannot use, read or change it (gfr-1cc, gfr-9c6)
+// test/request-guard.test.mjs — A bad address never stops the router, and other web sites cannot use, read or change it (gfr-1cc, gfr-9c6, gfr-6eg)
 import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -122,15 +122,16 @@ test("1. A malformed address gets 400 and the router process goes on", async (t)
   assert.equal((await send(port, "/v1/models")).status, 200);
 });
 
-test("2. An error while an error is being answered closes that connection only", async (t) => {
+test("2. An error while an error is being answered closes that connection only, and both are logged", async (t) => {
   // JSON.stringify cannot write a BigInt, so answering this error fails too.
   const accountsCache = { getSnapshot: () => Promise.reject(Object.assign(new Error("x"), { message: 1n })) };
   const { port } = await startRouter(t, { accountsCache });
   const errors = captureErrors(t);
   await assert.rejects(send(port, "/v1/status?project=secret"), { code: "ECONNRESET" });
   assert.equal((await send(port, "/v1/models")).status, 200);
-  assert.equal(errors.length, 1);
-  assert.match(errors[0], /^\[gc-free-router\] GET \/v1\/status failed: TypeError\n\s+at .*\n/);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /^\[gc-free-router\] GET \/v1\/status failed: Error\n\s+at .*request-guard\.test\.mjs/);
+  assert.match(errors[1], /^\[gc-free-router\] GET \/v1\/status failed: TypeError\n\s+at .*\n/);
 });
 
 test("3. No address answers another web site, and no answer lets one read it", async (t) => {
@@ -148,6 +149,12 @@ test("3. No address answers another web site, and no answer lets one read it", a
   const own = await send(port, "/v1/models");
   assert.equal(own.status, 200);
   assert.equal(own.headers["access-control-allow-origin"], undefined);
+  // A program's OPTIONS is no preflight: it gets an empty answer that allows nothing.
+  for (const target of [...PRIVATE_READS, ...CHAT]) {
+    const r = await send(port, target, { method: "OPTIONS" });
+    assert.equal(r.status, 204, target);
+    assert.deepEqual(Object.keys(r.headers).filter((name) => name.startsWith("access-control-")), [], target);
+  }
 });
 
 test("4. Another web site cannot change a project policy; the router's own page and a local program can", async (t) => {
@@ -216,6 +223,15 @@ test("6. A site that points its own name at this machine reads nothing", async (
       assert.equal(r.status, 403, `${host}${target}`);
       assert.equal(JSON.parse(r.text).error.code, "forbidden_host");
     }
+  }
+  // Browsers send no Sec-Fetch-Site to these addresses of this machine, so the guard could not see who asks.
+  for (const host of [`0.0.0.0:${port}`, "0.0.0.0", `[::]:${port}`, `[::ffff:7f00:1]:${port}`, "[::ffff:127.0.0.1]", "[::FFFF:7f00:1]"]) {
+    for (const target of ["/", "/v1", "/v1/accounts?refresh=1", "/v1/status?refresh=1"]) {
+      const r = await send(port, target, { headers: { host } });
+      assert.equal(r.status, 403, `${host}${target}`);
+      assert.equal(JSON.parse(r.text).error.code, "forbidden_host");
+    }
+    assert.equal((await send(port, "/v1/models", { headers: { host } })).status, 200, `a program may use ${host}`);
   }
   // An IP address cannot be rebound: the router stays readable where it was started with --host.
   for (const host of [`127.0.0.1:${port}`, "127.0.0.1", `LOCALHOST:${port}`, `[::1]:${port}`, "192.168.1.20:4010"]) {
@@ -324,6 +340,19 @@ test("10. A chat request from another web site is refused before a provider is c
       assert.equal(r.headers["access-control-allow-origin"], undefined, name);
     }
   }
+  // The refusal does not wait for the body: here none ever comes.
+  for (const target of CHAT) {
+    const status = await new Promise((resolve, reject) => {
+      const headers = { origin: "https://evil.example", "content-type": "text/plain", "content-length": "100" };
+      const req = http.request({ host: "127.0.0.1", port, path: target, method: "POST", headers, agent: false, signal: AbortSignal.timeout(5000) }, (res) => {
+        resolve(res.statusCode);
+        req.destroy();
+      });
+      req.on("error", reject);
+      req.flushHeaders();
+    });
+    assert.equal(status, 403, target);
+  }
   assert.deepEqual(seen, []);
   assert.equal(auditStore.query({ limit: 5 }).entries.length, 0);
 });
@@ -366,6 +395,11 @@ test("12. Another web site cannot start a costly read, but it can link to the ro
       assert.match(page.headers["content-type"], /^text\/html/);
       assert.equal((await send(port, target, { headers: { "sec-fetch-site": site, "sec-fetch-mode": "no-cors" } })).status, 403);
     }
+    // Without text/html in Accept, /v1 answers with the status instead of the page.
+    for (const accept of [undefined, "*/*", "application/json"]) {
+      const headers = { "sec-fetch-site": site, "sec-fetch-mode": "navigate", ...(accept && { accept }) };
+      assert.equal((await send(port, "/v1?refresh=1", { headers })).status, 403, `${site} ${accept}`);
+    }
   }
   assert.deepEqual(looks, []);
 
@@ -405,7 +439,35 @@ test("14. A project or job name in any script gets the provider's answer", async
   assert.deepEqual([record.project, record.job], ["shop-€", "仕事-7"], "the audit log keeps the whole name");
 });
 
-test("15. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
+test("15. A plain 500 is logged, without the message, the query or the prompt", async (t) => {
+  const { port } = await startRouter(t);
+  const errors = captureErrors(t);
+  // JSON.parse quotes this body in its message.
+  const r = await send(port, "/v1/policies?key=sk-or-secret", { method: "POST", headers: LOCAL, body: "sk-or-secret the prompt" });
+  assert.equal(r.status, 500);
+  assert.match(r.text, /sk-or-secr/, "the message does quote the body");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /^\[gc-free-router\] POST \/v1\/policies failed: SyntaxError\n\s+at .*\n/);
+  assert.doesNotMatch(errors[0], /sk-or|the prompt|key=/);
+  // A refusal or a wrong address is no fault of the router.
+  assert.equal((await send(port, "/v1/policies", { headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal((await send(port, "/v1/not-there")).status, 404);
+  assert.equal(errors.length, 1);
+});
+
+test("16. gc freerouter serve finds a router that was started with --host 0.0.0.0", async (t) => {
+  const { port } = await startRouter(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-guard-serve-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, HOME: dir, GC_FREEROUTER_CONFIG_DIR: dir };
+  const child = spawn("bash", ["commands/serve/run.sh", "--status", "--host", "0.0.0.0", "--port", String(port)], { env });
+  let out = "";
+  for (const s of [child.stdout, child.stderr]) s.on("data", (c) => (out += c));
+  assert.equal(await new Promise((resolve) => child.on("close", resolve)), 0, out);
+  assert.equal(out, `ONLINE: http://127.0.0.1:${port}/v1\n`, "the address shown is one that opens");
+});
+
+test("17. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
   assert.deepEqual(outsideCalls, []);
   assert.deepEqual(liveRouterCalls(), []);
 });

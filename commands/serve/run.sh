@@ -36,6 +36,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# 0.0.0.0 means "every interface"; the router's page does not open at that address.
+SHOWN_HOST="${HOST/#0.0.0.0/127.0.0.1}"
+
 mkdir -p "$CFG_DIR"
 chmod 700 "$CFG_DIR"
 
@@ -43,8 +46,9 @@ has_systemd_user() {
   command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1
 }
 
+# The router refuses 0.0.0.0 and host names as Host, but it can be started with --host set to one.
 is_listening() {
-  curl -fsS --max-time 1 "http://${HOST}:${PORT}/health" >/dev/null 2>&1
+  curl -fsS --max-time 1 -H "Host: 127.0.0.1:${PORT}" "http://${HOST}:${PORT}/health" >/dev/null 2>&1
 }
 
 if [ "$MODE" = "stop" ]; then
@@ -66,7 +70,7 @@ fi
 
 if [ "$MODE" = "status" ]; then
   if is_listening; then
-    echo "ONLINE: http://${HOST}:${PORT}/v1"
+    echo "ONLINE: http://${SHOWN_HOST}:${PORT}/v1"
     exit 0
   else
     echo "STOPPED"
@@ -76,7 +80,7 @@ fi
 
 if [ "$MODE" = "daemon" ]; then
   if is_listening; then
-    echo "gc-free-router daemon is already online at http://${HOST}:${PORT}/v1"
+    echo "gc-free-router daemon is already online at http://${SHOWN_HOST}:${PORT}/v1"
     exit 0
   fi
 
@@ -108,7 +112,7 @@ EOF
 
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if is_listening; then
-      echo "Started persistent gc-free-router daemon at http://${HOST}:${PORT}/ (API: http://${HOST}:${PORT}/v1)"
+      echo "Started persistent gc-free-router daemon at http://${SHOWN_HOST}:${PORT}/ (API: http://${SHOWN_HOST}:${PORT}/v1)"
       exit 0
     fi
     sleep 0.15
