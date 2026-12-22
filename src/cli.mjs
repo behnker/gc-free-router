@@ -7,6 +7,8 @@ import {
   PROVIDERS,
   VIRTUAL_MODELS,
   listAllAllowlistedModels,
+  providerApiKey,
+  unusedKeyNote,
 } from "./catalog.mjs";
 import { ACTIVITY_PACKS } from "./collections.mjs";
 import { DEFAULT_DISCOVERY_FILE, ModelDiscoveryStore } from "./discovery.mjs";
@@ -220,6 +222,7 @@ async function runStatus() {
     console.log(
       `${nameCol} ${modCol} ${trainCol} ${stateCol} ${resetCol} ${reqCol}`
     );
+    if (p.keyNote) console.log(`  ${p.keyNote}`);
   }
   console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
   printProblemsToSolve(output.problemsToSolve);
@@ -324,8 +327,7 @@ async function runDoctor() {
 
   const env = loadEnv(DEFAULT_ENV_FILE);
   const configuredProviders = Object.values(PROVIDERS).filter((p) => {
-    const k = (env[p.envKey] || "").trim();
-    return k.length > 0 || p.keylessAllowed;
+    return providerApiKey(p, env).length > 0 || p.keylessAllowed;
   });
   checks.push({
     name: "configured-free-providers",
@@ -334,6 +336,10 @@ async function runDoctor() {
       .map((p) => p.id)
       .join(", ")})`,
   });
+  for (const p of configuredProviders) {
+    const note = unusedKeyNote(p, env);
+    if (note) checks.push({ name: `unused-key:${p.id}`, ok: true, detail: note });
+  }
 
   const daemon = await fetchDaemonStatus(daemonPort);
   const problems = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)
@@ -364,7 +370,7 @@ async function runDoctor() {
 
   if (wantProbe) {
     for (const p of configuredProviders) {
-      const key = (env[p.envKey] || "").trim();
+      const key = providerApiKey(p, env);
       const base = p.buildDirectBaseUrl(env).replace(/\/+$/, "");
       try {
         const ctrl = new AbortController();
@@ -696,7 +702,7 @@ async function runAddModel() {
     const env = loadEnv(DEFAULT_ENV_FILE);
     const baseUrl = provider.buildDirectBaseUrl(env);
     const headers = {};
-    const key = (env[provider.envKey] || "").trim();
+    const key = providerApiKey(provider, env);
     if (key) headers.Authorization = `Bearer ${key}`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);

@@ -3,7 +3,7 @@
 // and newly launched free/paid models are surfaced for catalog promotion.
 import fs from "node:fs";
 import path from "node:path";
-import { PROVIDERS, isProviderConfigured } from "./catalog.mjs";
+import { PROVIDERS, isProviderConfigured, providerApiKey } from "./catalog.mjs";
 import { DEFAULT_CONFIG_DIR } from "./env.mjs";
 
 export const DEFAULT_DISCOVERY_FILE =
@@ -76,7 +76,7 @@ export class ModelDiscoveryStore {
       }
 
       const base = provider.buildDirectBaseUrl(env).replace(/\/+$/, "");
-      const key = (env[provider.envKey] || "").trim();
+      const key = providerApiKey(provider, env);
       const url =
         provider.id === "cloudflare"
           ? `https://api.cloudflare.com/client/v4/accounts/${(env.CLOUDFLARE_ACCOUNT_ID || "").trim()}/ai/models/search?task=Text%20Generation&per_page=100`

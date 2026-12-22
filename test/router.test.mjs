@@ -1,6 +1,6 @@
 // test/router.test.mjs — Automated test suite for gc-free-router
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -3915,6 +3915,7 @@ test("109. D3: the cause and the instruction fit the provider that answered", as
   assert.match((await describe(cf(3023, "x"))).hint, /new token does not help/);
   assert.match((await describe(cf(7003, "x", 404))).hint, /CLOUDFLARE_ACCOUNT_ID/);
   assert.match((await describe(cf(10000, "x"))).hint, /add-key cloudflare'/);
+  assert.doesNotMatch((await describe(flat("ovhcloud", "Forbidden"))).hint, /add-key/); // it is never sent a key
 });
 
 test("110. D3: when the AI Gateway refuses another provider's request, the Cloudflare token is named", async (t) => {
@@ -4148,6 +4149,189 @@ test("119. D11: a long trail header drops the messages before it drops steps", a
   assert.ok(header.length <= 512);
   assert.match(header, /^p\/m1:http-403\(code=5035 kind=paid-plan-required\) -> .* -> last\/one:http-500$/);
   assert.equal(trailForHeader(Array(99).fill("a/b:http-500")).length, 512);
+});
+
+// ---- OVHcloud is free only without a key (gfr-j2y) ----
+
+const OVH_KEY_NOTE = "key present, not used: OVHcloud bills requests made with a key";
+
+// A mock of one provider that notes the method, path and Authorization header of every request.
+async function authMock(t) {
+  const seen = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    seen.push({ path: req.url, auth: req.headers.authorization ?? null });
+    if (req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "DeepSeek-V4.1-Flash-1017" }] }));
+    } else if (JSON.parse(Buffer.concat(chunks).toString("utf8")).stream) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n');
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }));
+    }
+  });
+  const port = await startServer(server);
+  t.after(() => {
+    server.closeAllConnections();
+    return stopServer(server);
+  });
+  return { seen, url: `http://127.0.0.1:${port}/v1` };
+}
+
+// Runs a script of this repository with nothing from the caller's environment.
+const runScript = (file, args, env, input = "") =>
+  new Promise((resolve) => {
+    const child = execFile(file, args, { env, cwd: process.cwd(), timeout: 20000 }, (err, stdout, stderr) =>
+      resolve({ code: err ? err.code : 0, out: stdout + stderr })
+    );
+    child.stdin.on("error", () => {}); // the script may end without reading
+    child.stdin.end(input);
+  });
+
+test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; status, doctor and page say so", async (t) => {
+  const ovh = await authMock(t);
+  const nvidia = await authMock(t);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-97-"));
+  const envFile = path.join(tmpDir, ".env");
+  fs.writeFileSync(envFile, 'OVHCLOUD_API_KEY="fake-ovh-key"\n', { mode: 0o600 });
+  const { OVHCLOUD_API_KEY: _fromFile, ...otherKeys } = BLANK_PROVIDER_KEYS;
+  const savedKey = process.env.OVHCLOUD_API_KEY;
+  delete process.env.OVHCLOUD_API_KEY; // the key comes from the temporary env file only
+  const { server } = createRouterServer({
+    envFilePath: envFile,
+    ledgerFilePath: path.join(tmpDir, "ledger.json"),
+    accountsCache: null,
+    envOverrides: {
+      ...otherKeys,
+      NVIDIA_API_KEY: "fake-nvidia-key",
+      GC_MOCK_NVIDIA_BASE_URL: nvidia.url,
+      GC_MOCK_OVHCLOUD_BASE_URL: ovh.url,
+    },
+  });
+  const port = await startServer(server);
+  t.after(async () => {
+    if (savedKey !== undefined) process.env.OVHCLOUD_API_KEY = savedKey;
+    server.closeAllConnections();
+    await stopServer(server);
+  });
+
+  const ask = async (model, stream = false) => {
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer client-token" },
+      body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }] }),
+    });
+    await resp.text();
+    return resp;
+  };
+  for (const m of PROVIDERS.ovhcloud.models) {
+    for (const stream of [false, true]) {
+      const resp = await ask(`ovhcloud/${m.id}`, stream);
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("x-gc-provider"), "ovhcloud");
+    }
+  }
+  // Every other provider keeps its key.
+  assert.equal((await ask(NV_ULTRA)).status, 200);
+  assert.deepEqual(nvidia.seen.map((r) => r.auth), ["Bearer fake-nvidia-key"]);
+
+  const status = await (await fetch(`http://127.0.0.1:${port}/v1/status`)).json();
+  const row = (id) => status.providers.find((p) => p.id === id);
+  assert.equal(row("ovhcloud").authMode, "keyless");
+  assert.equal(row("ovhcloud").configured, true);
+  assert.equal(row("ovhcloud").keyNote, OVH_KEY_NOTE);
+  assert.equal(row("nvidia").keyNote, null);
+  assert.ok(!JSON.stringify(status).includes("fake-ovh-key"));
+
+  // The free rings, with and without spreading, and the model list.
+  for (const spread of ["1", "0"]) {
+    for (const model of ["gc-free-coding", "gc-free-patrol", "gc-free-private", "gc-critical"]) {
+      const rig = await spreadRig(t, { env: { OVHCLOUD_API_KEY: "fake-ovh-key", GC_ROUTER_SPREAD: spread, GC_MOCK_OVHCLOUD_BASE_URL: ovh.url } });
+      assert.match((await rig.ask(model)).served, /^ovhcloud\//);
+    }
+  }
+  await fetch(`http://127.0.0.1:${port}/v1/models/sync`, { method: "POST" });
+
+  // The command line: doctor, its live check, add-model's look-up and status.
+  const cliEnv = {
+    PATH: process.env.PATH,
+    HOME: tmpDir,
+    GC_FREEROUTER_CONFIG_DIR: tmpDir,
+    GC_FREEROUTER_ENV_FILE: envFile,
+    GC_MOCK_OVHCLOUD_BASE_URL: ovh.url,
+  };
+  const cli = (...args) => runScript(process.execPath, ["src/cli.mjs", ...args], cliEnv);
+  const doctor = await cli("doctor", "--probe", "--port", String(port));
+  assert.equal(doctor.code, 0, doctor.out);
+  assert.ok(doctor.out.includes(OVH_KEY_NOTE), doctor.out);
+  assert.equal((await cli("add-model", "ovhcloud", "DeepSeek-V4.1-Flash-1017")).code, 0);
+
+  const daemon = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ...status, accounts: { subscriptions: [] } }));
+  });
+  const daemonPort = await startServer(daemon);
+  t.after(() => {
+    daemon.closeAllConnections();
+    return stopServer(daemon);
+  });
+  const shown = await cli("status", "--port", String(daemonPort));
+  assert.ok(shown.out.includes(OVH_KEY_NOTE), shown.out);
+
+  const chats = ovh.seen.filter((r) => r.path === "/v1/chat/completions").length;
+  assert.equal(chats, PROVIDERS.ovhcloud.models.length * 2 + 8);
+  assert.equal(ovh.seen.length - chats, 3, "model sync, doctor --probe and add-model each read the model list");
+  assert.deepEqual([...new Set(ovh.seen.map((r) => r.auth))], [null]);
+
+  // The page prints the note, and nothing when there is no key.
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const [, expr] = renderDashboardHtml().match(/\n\s*(\(p\.keyNote .*\)) \+\n/);
+  const note = new Function("p", "esc", `return ${expr}`);
+  assert.equal(note({ keyNote: OVH_KEY_NOTE }, String), `<div class="reset-sub">${OVH_KEY_NOTE}</div>`);
+  assert.equal(note({ keyNote: null }, String), "");
+});
+
+test("98. add-key ovhcloud explains why and saves nothing", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-98-"));
+  const bin = path.join(tmpDir, "bin");
+  const curlLog = path.join(tmpDir, "curl.log");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "curl"), `#!/bin/sh\necho called >> "${curlLog}"\nprintf 200\n`, { mode: 0o755 });
+  const addKey = (provider, cfgDir) =>
+    runScript("bash", ["commands/add-key/run.sh", provider], {
+      PATH: `${bin}:${process.env.PATH}`,
+      HOME: tmpDir,
+      GC_FREEROUTER_CONFIG_DIR: cfgDir,
+    }, "fake-key-value\n");
+
+  const fresh = path.join(tmpDir, "fresh");
+  const used = path.join(tmpDir, "used");
+  fs.mkdirSync(used);
+  const before = 'GROQ_API_KEY="fake-groq"\nOVHCLOUD_API_KEY="fake-old"\n';
+  fs.writeFileSync(path.join(used, ".env"), before);
+  for (const name of ["ovhcloud", "ovh", "OVHcloud"]) {
+    for (const dir of [fresh, used]) {
+      const r = await addKey(name, dir);
+      assert.equal(r.code, 1);
+      assert.match(r.out, /No key saved/);
+      assert.match(r.out, /billed per token/);
+      assert.ok(!r.out.includes("fake-"));
+    }
+  }
+  assert.equal(fs.existsSync(fresh), false);
+  assert.deepEqual(fs.readdirSync(used), [".env"]);
+  assert.equal(fs.readFileSync(path.join(used, ".env"), "utf8"), before);
+  assert.equal(fs.existsSync(curlLog), false, "the key must not be sent anywhere");
+
+  // The same call does save a key for a provider that needs one.
+  assert.equal((await addKey("groq", fresh)).code, 0);
+  assert.equal(fs.readFileSync(path.join(fresh, ".env"), "utf8"), 'GROQ_API_KEY="fake-key-value"\n');
+
+  const help = fs.readFileSync("commands/add-key/help.md", "utf8");
+  assert.match(help, /ovhcloud .*free only without a key and bills requests made with one/);
 });
 
 test("99. No test tried to reach anything but 127.0.0.1", () => {

@@ -60,7 +60,7 @@ gc freerouter clear-refusals cloudflare
 | 7 | **OpenCode Console** | `OPENCODE_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `$0` catalog models |
 | 8 | **TokenRouter** | `TOKENROUTER_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `-free` `$0` models |
 | 9 | **BlockRun** | `BLOCKRUN_API_KEY` | `oss-only` | `coding`, `patrol` | Paid `x402` routes disabled |
-| 10 | **OVHcloud AI Endpoints** | `OVHCLOUD_API_KEY` *(optional)* | `private-safe` | `coding`, `patrol` | Works keyless (`""`) as universal fallback |
+| 10 | **OVHcloud AI Endpoints** | none *(a key is never used)* | `private-safe` | `coding`, `patrol` | Always called without a key: OVHcloud bills requests made with one |
 
 ---
 

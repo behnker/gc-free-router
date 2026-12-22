@@ -337,6 +337,7 @@ function hintFor(kind, providerId, viaGateway, gatewayRefused) {
       if (gatewayRefused) {
         return `the AI Gateway refuses the Cloudflare API token, not the ${providerId} key: make a token with AI Gateway access and save it with 'gc freerouter add-key cloudflare'`;
       }
+      if (providerId === "ovhcloud") return "OVHcloud is always called without a key: read the message, no key is needed or used";
       return providerId === "cloudflare"
         ? `the Cloudflare API token lacks Workers AI permission${
             viaGateway ? " or AI Gateway permission" : ""
