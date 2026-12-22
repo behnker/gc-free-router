@@ -88,7 +88,9 @@ async function runProbes(ctx) {
       else if ([400, 404, 415, 422].includes(answer.httpError)) capability[key] = { supported: false, evidence: answer.reason };
       else capability[key] = { supported: null, status: FAILED.notFinished, evidence: answer.reason };
     } catch (err) {
-      if (!(err instanceof StageFailure) || err instanceof RouterNotReachable) throw err;
+      // the answers so far are kept, so that a resumed run does not pay for them again
+      if (err instanceof RouterNotReachable) return { status: err.status, reason: err.reason, capability: { ...before, ...capability }, stop: err };
+      if (!(err instanceof StageFailure)) throw err;
       capability[key] = { supported: null, status: err.status, evidence: err.reason };
       // these would happen again with the next probe
       if ([FAILED.cap, FAILED.unavailable, FAILED.cached].includes(err.status)) stopped = err;
