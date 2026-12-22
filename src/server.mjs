@@ -27,7 +27,10 @@ import {
 import { DEFAULT_ENV_FILE, DEFAULT_LEDGER_FILE, loadEnv } from "./env.mjs";
 import { QuotaLedger } from "./ledger.mjs";
 import { SpreadState } from "./spread.mjs";
+import { buildCockpitPayload, readAuditWindow } from "./insights.mjs";
 import { getModelGuidePayload } from "./model-guide.mjs";
+import { ModelScoreStore } from "./model-scores.mjs";
+import { DEFAULT_ROLE_CHOICES_FILE, RoleChoiceStore } from "./role-choices.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
@@ -88,6 +91,9 @@ export function createRouterServer(options = {}) {
   const discoveryFilePath =
     options.discoveryFilePath ||
     (customDir ? `${customDir}/discovery.json` : DEFAULT_DISCOVERY_FILE);
+  const roleChoicesFilePath =
+    options.roleChoicesFilePath ||
+    (customDir ? `${customDir}/role-models.json` : DEFAULT_ROLE_CHOICES_FILE);
   const envOverrides = options.envOverrides || {};
   const timeoutMs = options.timeoutMs || 45000;
 
@@ -99,6 +105,11 @@ export function createRouterServer(options = {}) {
     options.policyStore || new ProjectPolicyStore(policiesFilePath);
   const discoveryStore =
     options.discoveryStore || new ModelDiscoveryStore(discoveryFilePath);
+  const roleChoices = options.roleChoices || new RoleChoiceStore(roleChoicesFilePath);
+  // Beside a custom ledger (tests) the model tests are looked for there too, not in the operator's home.
+  const modelScores =
+    options.modelScores ||
+    new ModelScoreStore(options.modelTestsDir || (customDir ? path.join(customDir, "model-tests") : undefined));
   const accountsCache =
     options.accountsCache !== undefined
       ? options.accountsCache
@@ -145,7 +156,7 @@ export function createRouterServer(options = {}) {
     const pathname = urlContext.pathname;
     const env = loadEnv(envFilePath, envOverrides);
 
-    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/");
+    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/") || pathname === "/v1/role-models";
     if (!isLocalAdminRoute) {
       res.setHeader("access-control-allow-origin", "*");
       res.setHeader(
@@ -279,6 +290,52 @@ export function createRouterServer(options = {}) {
           const removed = policyStore.removePolicy(proj);
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, removed }, null, 2));
+          return;
+        }
+      }
+
+      if (req.method === "GET" && pathname === "/v1/cockpit") {
+        const nowMs = Date.now();
+        const payload = buildCockpitPayload({
+          status: buildStatusPayload(env, ledger, nowMs, null, {
+            discoveryStore,
+            discoveryLastSyncedAt: discoveryStore.state.lastSyncedAt,
+          }),
+          ledgerProviders: ledger.state.providers,
+          audit: readAuditWindow(auditStore, nowMs),
+          choices: roleChoices.list(),
+          scores: modelScores.read(),
+          isRetired: (providerId, modelId) => discoveryStore.isRetiredUpstream(providerId, modelId),
+          inflight: inflightTracker.list(nowMs),
+          nowMs,
+        });
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify(payload));
+        return;
+      }
+
+      // Changes how requests are routed, so only this machine may write it and no other web page can.
+      if (pathname === "/v1/role-models") {
+        if (req.method === "GET") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ roles: roleChoices.list() }, null, 2));
+          return;
+        }
+        if (req.method === "POST" || req.method === "DELETE") {
+          const remote = req.socket?.remoteAddress || "";
+          const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+          const origin = req.headers.origin;
+          if (!isLoopback || (origin && origin !== `http://${req.headers.host}`)) {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { code: "same_origin_only", message: "Role models can only be changed from this machine's own cockpit or CLI." } }));
+            return;
+          }
+          const change =
+            req.method === "POST"
+              ? await readJsonBody(req).then((body) => roleChoices.set(body.role, body.model))
+              : roleChoices.clear(url.searchParams.get("role") || "");
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...change }, null, 2));
           return;
         }
       }
@@ -651,6 +708,7 @@ export function createRouterServer(options = {}) {
           timeoutMs,
           streamIdleMs: options.streamIdleMs,
           spreadState,
+          roleChoices,
         });
         return;
       }
@@ -716,6 +774,7 @@ export function createRouterServer(options = {}) {
     inflightTracker,
     auditStore,
     policyStore,
+    roleChoices,
     discoveryStore,
     localAiSupervisor,
     heavySlotCoordinator,

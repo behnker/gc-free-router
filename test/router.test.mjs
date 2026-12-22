@@ -1077,7 +1077,7 @@ test("14. /v1/recommend?role=mayor&tolerance=critical returns tolerance, plain-E
   }
 });
 
-test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme toggle, formula metadata UI, and clickable jargon tooltips", async () => {
+test("15. GET / serves the cockpit: version, GCDS tokens, theme, the four pages and the tools behind More", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v21-ui-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
@@ -1097,7 +1097,7 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     assert.match(html, /gc-free-router v2\.3\.2/);
 
     const cssParts = [];
-    for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","cockpit.css"]) {
+    for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","gcds-standins.css","cockpit.css"]) {
       const r = await fetch(`http://127.0.0.1:${port}/cockpit/${f}`);
       assert.equal(r.status, 200, `served /cockpit/${f} must be fetchable`);
       cssParts.push(await r.text());
@@ -1121,22 +1121,21 @@ test("15. GET / renders v2.1.0 Gas City Steampunk-Glassmorphic tokens, theme tog
     const jsResp = await fetch(`http://127.0.0.1:${port}/cockpit/cockpit.js`);
     assert.equal(jsResp.status, 200);
     const js = await jsResp.text();
-    const combined = html + js;
+    const moreResp = await fetch(`http://127.0.0.1:${port}/cockpit/more.js`);
+    assert.equal(moreResp.status, 200);
+    const more = await moreResp.text();
 
-    // Clickable plain-English jargon tooltip terms + Quality Gate + Plain-English Rationale
-    for (const term of [
-      "Zero-Train",
-      "Neurons",
-      "Critical τ=0",
-      "5h Window",
-      "Waterfall",
-      "Project Policy",
-      "Quality Gate",
-      "Plain-English Rationale",
-      "gc.run_target",
-    ]) {
-      assert.ok(combined.includes(term), `Cockpit assets must include '${term}'`);
+    for (const page of ["overview", "traffic", "models", "providers", "more"]) {
+      assert.ok(html.includes(`href="#${page}" data-page="${page}"`), `the rail links to ${page}`);
     }
+    // Every tool the More page offers has its section, and every section is offered.
+    const offered = [...js.matchAll(/^    \["([a-z-]+)", "[a-z-]+", "[A-Z]/gm)].map((m) => m[1]).sort();
+    const sections = [...html.matchAll(/data-tool="([a-z-]+)"/g)].map((m) => m[1]).sort();
+    assert.deepEqual(offered, sections);
+    assert.deepEqual(sections, ["accounts", "advisor", "dream-team", "guide", "outside", "packs", "policy", "requests"]);
+    // No tooltips to decode: the words themselves are plain.
+    assert.ok(!/jargon/i.test(html + js + more), "no jargon tooltips");
+    assert.ok(!/Neurons|Zero-Train|τ/.test(html + js + more), "no unexplained router words on the page");
   } finally {
     await stopServer(server);
   }
@@ -1346,7 +1345,7 @@ test("21. Per-tool subscription quota telemetry strictly separates Anthropic Cla
   fs.rmSync(tmpCal, { force: true });
 });
 
-test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons, gate explanation, provider grouping", async () => {
+test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-accept-"));
   const { createRouterServer: createServer } = await import("../src/server.mjs");
   const { server } = createServer({
@@ -1364,40 +1363,10 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
 
     const { readFileSync: rf } = await import("node:fs");
     const { resolve: rl } = await import("node:path");
-    const cockpitJs = rf(rl(import.meta.dirname, "../public/cockpit.js"), "utf8");
-    const cockpitCss = rf(rl(import.meta.dirname, "../public/cockpit.css"), "utf8");
+    const cockpitJs = rf(rl(import.meta.dirname, "../public/more.js"), "utf8");
     assert.match(cockpitJs, /Unknown since reset/);
 
     const rendered = cockpitJs;
-
-    // Issue 4: dictionary keys exist and triggers match; no CC-TS
-    const dictMatch = rendered.match(/const JARGON_DICTIONARY = (\{[\s\S]*?\n    \})/);
-    assert.ok(dictMatch, "JARGON_DICTIONARY must be present");
-    const JARGON_DICTIONARY = new Function("return " + dictMatch[1])();
-    for (const key of ["Critical τ=0", "Strict", "Moderate", "Lenient"]) {
-      assert.ok(JARGON_DICTIONARY[key], `dictionary missing ${key}`);
-    }
-    for (const [key, info] of Object.entries(JARGON_DICTIONARY)) {
-      assert.ok(!String(info.body).includes("CC-TS"), `dictionary body for ${key} must not mention CC-TS`);
-    }
-    for (const m of html.matchAll(/data-jargon="([^"\']+)"/g)) {
-      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
-    }
-    for (const m of cockpitJs.matchAll(/data-jargon="([^"\']+)"/g)) {
-      assert.ok(JARGON_DICTIONARY[m[1]], `trigger key '${m[1]}' missing from dictionary`);
-    }
-    // R2: badge output for every gate must carry a data-jargon key that exists in the dictionary
-    const badgeStart2 = rendered.indexOf("function renderToleranceBadge");
-    const badgeEnd2 = rendered.indexOf("function fmtCountdownMs");
-    const badgeSeg2 = rendered.slice(badgeStart2, badgeEnd2).trim();
-    const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    const renderToleranceBadge = new Function("esc", "return " + badgeSeg2)(esc);
-    for (const [gate, expected] of [["critical","Critical τ=0"],["strict","Strict"],["moderate","Moderate"],["lenient","Lenient"]]) {
-      const html = renderToleranceBadge(gate);
-      assert.ok(html.includes("data-jargon=\"" + expected + "\""), `badge for ${gate} must carry data-jargon="${expected}"`);
-      assert.ok(JARGON_DICTIONARY[expected], `dictionary missing badge key ${expected}`);
-    }
-    assert.match(cockpitCss, /\.jargon-popover\s*\{[\s\S]*?position:\s*fixed/);
 
     // Issue 5: no inline JSON-in-handler; copy path is data-snippet
     assert.ok(!/onclick="[^"]*' \+ JSON\.stringify\(/.test(rendered), "inline JSON must not be spliced into onclick");
@@ -1417,28 +1386,6 @@ test("22. Acceptance: honest Claude/ChatGPT figures, bar direction, copy buttons
 
     // Issue 2: bars must not fill with remainingPct
     assert.ok(!rendered.includes("style=\"width:' + Math.min(100, pct)"), "bars must not fill with remainingPct");
-
-    // Issue 4: renderToleranceBadge produces a clickable button
-    const badgeStart = rendered.indexOf("function renderToleranceBadge");
-    const badgeEnd = rendered.indexOf("function fmtCountdownMs");
-    const badgeSeg = rendered.slice(badgeStart, badgeEnd);
-    assert.ok(badgeSeg.length > 0, "renderToleranceBadge must exist");
-    assert.match(badgeSeg, /jargon-term/);
-
-    // Issue 3: groupProviders ordering
-    const groupMatch = rendered.match(/function groupProviders\(list\)[\s\S]*?\n      \}/);
-    assert.ok(groupMatch, "groupProviders must exist");
-    const groupProviders = new Function("return " + groupMatch[0])();
-    const list = [
-      { id: "a", name: "A", configured: true, usageState: "active", requestsToday: 5 },
-      { id: "b", name: "B", configured: true, usageState: "active", requestsToday: 20 },
-      { id: "c", name: "C", configured: true, usageState: "idle", requestsToday: 0 },
-      { id: "d", name: "D", configured: false, usageState: "pending", requestsToday: 0 },
-    ];
-    const groups = groupProviders(list);
-    assert.deepEqual(groups.active.map((p) => p.id), ["b", "a"]);
-    assert.deepEqual(groups.idle.map((p) => p.id), ["c"]);
-    assert.deepEqual(groups.pending.map((p) => p.id), ["d"]);
   } finally {
     await stopServer(server);
   }
@@ -1544,17 +1491,14 @@ test("26. formatSubscriptionBucket prints unknown since reset for null figures",
   assert.equal(formatSubscriptionBucket({ usedPct: 72, remainingPct: 28, resetInHuman: "7d 0h" }), "72% used • 28% left (resets in 7d 0h)");
 });
 
-test("27. Chips group providers in view order with waiting state (B2)", async () => {
+test("27. Providers are grouped by state, and the request log filters without inline handlers", async () => {
   const { renderDashboardHtml } = await import("../src/dashboard.mjs");
-  const html = renderDashboardHtml();
-  const js = await import("node:fs").then((fs) => fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8"));
-  const combined = html + "\n" + js;
-  assert.ok(combined.includes("In use"), "chip groups render the In use group");
-  assert.ok(combined.includes("Ready but not used"), "chip groups render the Ready group");
-  assert.ok(combined.includes("Pending – add a key"), "chip groups render the Pending group");
-  assert.ok(combined.includes("WAITING ("), "chips show waiting in plain words");
-  assert.ok(combined.includes("aud-project-link"), "audit project link uses a data attribute, not an inline handler");
-  assert.ok(!html.includes("aud-filter-project\\').value="), "no inline splice of project names into handlers");
+  const read = (f) => fs.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8");
+  for (const label of ["In use", "Ready but unused", "Refusing requests", "Cooling down or out of quota", "Needs a key", "Off: no usable model"]) {
+    assert.ok(read("cockpit.js").includes(`"${label}"`), `group ${label}`);
+  }
+  assert.ok(read("more.js").includes("aud-project-link"), "the project filter uses a data attribute");
+  assert.ok(!/\son[a-z]+=/i.test(renderDashboardHtml() + read("cockpit.js") + read("more.js")), "no inline event handlers");
 });
 
 test("25b. public/gcds matches its manifest.json (no local edits)", async () => {
@@ -1577,21 +1521,22 @@ test("25. Served page has no inline scripts or styles and no remote URLs", async
   assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(html), "no remote URLs in emitted page");
   assert.ok(!/\sstyle=/i.test(html), "no inline style= attributes (blocked by style-src 'self')");
   const fsMod = await import("node:fs");
-  const cockpitJs = fsMod.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
+  const cockpitJs = ["cockpit.js", "more.js"].map((f) => fsMod.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8")).join("\n");
   assert.ok(!/\sstyle=/i.test(cockpitJs), "markup built by cockpit.js has no inline style= attributes");
   assert.ok(!/className\s*=\s*"badge\b|class="(badge|btn|bar|bar-fill|glass-panel)[\s"]/.test(cockpitJs), "cockpit.js uses GCDS gc- classes, not the old cockpit classes");
-  for (const file of ["cockpit.css", "cockpit.js"]) {
+  for (const file of ["cockpit.css", "gcds-standins.css", "cockpit.js", "more.js"]) {
     const text = fsMod.readFileSync(new URL(`../public/${file}`, import.meta.url), "utf8");
     assert.ok(!/https?:\/\/(?!127\.0\.0\.1|localhost)/i.test(text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "").replace(/xmlns(:\w+)?="http:\/\/www\.w3\.org\/[^"]*"/g, "")), `no remote URLs in ${file}`);
   }
   const tokens = fsMod.readFileSync(new URL("../public/gcds/tokens.css", import.meta.url), "utf8");
-  const cockpitCssText = fsMod.readFileSync(new URL("../public/cockpit.css", import.meta.url), "utf8");
+  const cockpitCssText = ["cockpit.css", "gcds-standins.css"].map((f) => fsMod.readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8")).join("\n");
   for (const [, name] of (cockpitCssText + cockpitJs + html).matchAll(/var\((--gc-[a-z0-9-]+)/g)) {
     assert.ok(tokens.includes(name + ":"), `${name} is not a GCDS token`);
   }
   const scriptSrc = [...html.matchAll(/<script[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
   assert.ok(scriptSrc.includes("/cockpit/theme-init.js"), "theme-init.js is referenced");
   assert.ok(scriptSrc.includes("/cockpit/cockpit.js"), "cockpit.js is referenced");
+  assert.ok(scriptSrc.includes("/cockpit/more.js"), "more.js is referenced");
   for (const src of scriptSrc) {
     const file = new URL(`../public${src.replace(/^\/cockpit/, "")}`, import.meta.url);
     const js = await import("node:fs").then((fs) => fs.readFileSync(file, "utf8"));
@@ -3482,7 +3427,7 @@ test("94. Zero requests remaining blocks a provider only until its reset time", 
 
 test("95. The dashboard shows an unmeasured model as not measured", async () => {
   const fs = await import("node:fs");
-  const js = fs.readFileSync(new URL("../public/cockpit.js", import.meta.url), "utf8");
+  const js = fs.readFileSync(new URL("../public/more.js", import.meta.url), "utf8");
   const [, expr] = js.match(/gc-tag--info">' \+ (\(f\.suitabilityScore.*\)) \+ '<\/span>/);
   const show = new Function("f", "esc", `return ${expr}`);
   assert.equal(show({ suitabilityScore: null }, String), "not measured");

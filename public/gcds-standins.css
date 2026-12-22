@@ -1,0 +1,40 @@
+/* Stand-ins for two GCDS 1.2.0 parts (gds-qrt), until that version is vendored here.
+   To swap:
+   1. run gcds-sync, then delete this file, its <link> in src/dashboard.mjs and its line in the tests;
+   2. in public/cockpit.js, function plate():     fr-plate     -> gc-plate
+      in public/cockpit.js, function character(): fr-character -> gc-character, with the real glyph names in src/crew.mjs;
+   3. in src/dashboard.mjs, function pane():      fr-plate     -> gc-plate;
+   4. in public/cockpit.css, rename the few .fr-plate and .fr-character selectors the same way. */
+
+/* .gc-plate: brass hairline, a screw in each corner. */
+.fr-plate {
+  position: relative;
+  padding: var(--gc-space-4) var(--gc-space-5) var(--gc-space-5);
+  border: 1px solid var(--gc-accent-border);
+  border-radius: var(--gc-radius-md);
+  background-color: var(--gc-surface-1);
+  background-image:
+    radial-gradient(circle, var(--gc-accent) 0 1.5px, var(--gc-accent-border) 2px 3.5px, transparent 4px),
+    radial-gradient(circle, var(--gc-accent) 0 1.5px, var(--gc-accent-border) 2px 3.5px, transparent 4px),
+    radial-gradient(circle, var(--gc-accent) 0 1.5px, var(--gc-accent-border) 2px 3.5px, transparent 4px),
+    radial-gradient(circle, var(--gc-accent) 0 1.5px, var(--gc-accent-border) 2px 3.5px, transparent 4px);
+  background-size: 10px 10px;
+  background-repeat: no-repeat;
+  background-position: left 6px top 6px, right 6px top 6px, left 6px bottom 6px, right 6px bottom 6px;
+  box-shadow: var(--gc-shadow-soft);
+}
+
+/* .gc-character: a character glyph on a brass disc. --pending marks a crew member whose own glyph comes with 1.2.0. */
+.fr-character {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--gc-accent-border);
+  border-radius: var(--gc-radius-pill);
+  background: var(--gc-surface-raised);
+  color: var(--gc-accent);
+}
+.fr-character .gc-icon { width: 22px; height: 22px; }
+.fr-character--pending { border-style: dashed; color: var(--gc-text-muted); }
