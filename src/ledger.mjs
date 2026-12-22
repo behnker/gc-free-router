@@ -188,6 +188,7 @@ export class QuotaLedger {
       providers,
       modelCooldowns: {},
       refusals: {},
+      chargedModels: {},
       recentEvents: [],
     };
   }
@@ -211,6 +212,7 @@ export class QuotaLedger {
         };
       }
       base.refusals = keepRecentRefusals(parsed && parsed.refusals, nowMs);
+      base.chargedModels = parsed?.chargedModels || {};
       return base;
     } catch {
       return this._emptyState(nowMs);
@@ -221,9 +223,11 @@ export class QuotaLedger {
     const today = utcDateString(nowMs);
     if (this.state.utcDate !== today) {
       const refusals = keepRecentRefusals(this.state.refusals, nowMs);
+      const { chargedModels } = this.state;
       const stillInFlight = this.reservedNeurons;
       this.state = this._emptyState(nowMs);
       this.state.refusals = refusals;
+      this.state.chargedModels = chargedModels || {};
       this.state.cloudflareNeuronsReserved = stillInFlight;
       this.save();
     }
@@ -399,6 +403,7 @@ export class QuotaLedger {
   // Forgets refusals so that the rings try these models again at once: one provider's, one model's, or, only when
   // asked for with all: true, every one.
   // Cloudflare's include those of other providers that its AI Gateway refused: they depend on the same token.
+  // A model that was stopped because it cost money comes back only when it is named: add-key clears a whole provider.
   clearRefusals({ all = false, providerId = null, modelId = null } = {}) {
     const cleared = [];
     if (!providerId && all !== true) return cleared;
@@ -410,6 +415,11 @@ export class QuotaLedger {
       // The rest that came with the refusal ends too; one for a rate limit or a server error stays.
       if (/^http-40[1-4]\b/.test(this.state.modelCooldowns[key]?.reason || "")) delete this.state.modelCooldowns[key];
       cleared.push(key);
+    }
+    const named = `${providerId}/${modelId}`;
+    if (modelId && this.isStoppedForCharge(providerId, modelId)) {
+      delete this.state.chargedModels[named];
+      if (!cleared.includes(named)) cleared.push(named);
     }
     if (!providerId || providerId === "cloudflare") this.gatewayUnavailableUntilMs = 0;
     if (cleared.length > 0) this.save();
@@ -434,6 +444,34 @@ export class QuotaLedger {
     if (!r || !r.excludeFromFreeRings) return false;
     const lastMs = Date.parse(r.lastAt || "");
     return Number.isFinite(lastMs) && nowMs - lastMs < REFUSAL_MEMORY_MS;
+  }
+
+  // A model that was asked for as free, and whose answer named a cost. It is not used again, by a ring or by name,
+  // until a person clears it (clearRefusals with its name): neither a new day nor a restart ends this.
+  // The money itself is booked with the answer.
+  recordUnexpectedCharge(providerId, modelId, { costUsd, answeredBy = null }, nowMs = Date.now()) {
+    this.ensureCurrentUtcDay(nowMs);
+    const key = `${providerId}/${modelId}`;
+    const prev = this.state.chargedModels[key];
+    const at = new Date(nowMs).toISOString();
+    this.state.chargedModels[key] = {
+      providerId,
+      modelId,
+      costUsd: Number(((prev?.costUsd || 0) + costUsd).toFixed(9)),
+      count: (prev?.count || 0) + 1,
+      answeredBy: String(answeredBy || "").replace(/[^\w./:@-]/g, "").slice(0, 100) || null,
+      firstAt: prev?.firstAt || at,
+      lastAt: at,
+    };
+    this.save();
+  }
+
+  isStoppedForCharge(providerId, modelId) {
+    return Boolean(this.state.chargedModels?.[`${providerId}/${modelId}`]);
+  }
+
+  listUnexpectedCharges() {
+    return Object.entries(this.state.chargedModels || {}).map(([compositeId, c]) => ({ compositeId, ...c }));
   }
 
   getInflight() {

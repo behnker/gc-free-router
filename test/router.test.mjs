@@ -2623,6 +2623,14 @@ const PROVIDER_KEYS = {
   nvidia: "NVIDIA_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
 };
+const ALL_PROVIDER_KEYS = {
+  ...PROVIDER_KEYS,
+  zai: "ZAI_API_KEY",
+  kilo: "KILO_API_KEY",
+  opencode: "OPENCODE_API_KEY",
+  tokenrouter: "TOKENROUTER_API_KEY",
+  blockrun: "BLOCKRUN_API_KEY",
+};
 const CF_LLAMA = "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast"; // 24k window; 20,000 in + 700 out: 677 neurons
 const NV_ULTRA = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
 const TRAINERS = /^(google|openrouter)\//;
@@ -2703,10 +2711,10 @@ async function spreadRig(
   });
   const mockPort = await startServer(mock);
   const envOverrides = { ...BLANK_PROVIDER_KEYS, CF_GATEWAY_ENABLED: "0", CF_NEURON_WATERMARK: "9500" };
-  for (const id of [...Object.keys(PROVIDER_KEYS), "ovhcloud"]) {
+  for (const id of [...Object.keys(ALL_PROVIDER_KEYS), "ovhcloud"]) {
     envOverrides[`GC_MOCK_${id.toUpperCase()}_BASE_URL`] = `http://127.0.0.1:${mockPort}/${id}`;
   }
-  for (const id of keys) envOverrides[PROVIDER_KEYS[id]] = "test-key";
+  for (const id of keys) envOverrides[ALL_PROVIDER_KEYS[id]] = "test-key";
   if (gateway) {
     envOverrides.CF_GATEWAY_ENABLED = "1";
     envOverrides.GC_MOCK_CF_GATEWAY_BASE_URL = `http://127.0.0.1:${mockPort}/gateway`;
@@ -4274,9 +4282,9 @@ test("87. A rejection as too long moves on to the next model without cooldown or
     assert.deepEqual(rig.ledger.state.modelCooldowns, {});
     assert.equal(rig.ledger.state.providers.nvidia.errorsToday, 0);
   }
-  // A rejected request that did fit is treated as on main: 45 seconds of cooldown.
-  await rig.ask("gc-free-private-patrol");
-  assert.ok(rig.ledger.state.providers.nvidia.errorsToday > 0);
+  // A rejected request that did fit may be at fault itself: the client gets the 400, and nobody rests (gfr-5ac).
+  assert.equal((await rig.ask("gc-free-private-patrol")).status, 400);
+  assert.deepEqual(rig.ledger.state.modelCooldowns, {});
 });
 
 test("88. Models over their limit come after those that fit, and expected output counts towards the size", async (t) => {
@@ -5886,6 +5894,352 @@ test("135. An empty ring and a refused critical request keep their own reason wh
   const byName = `nvidia/${light.id}`;
   assert.equal((await rig.ask(byName)).error.code, "MODEL_OUT_OF_SERVICE");
   assert.equal((await rig.ask(byName, { headers: { "x-gc-tolerance": "critical" } })).error.code, "CRITICAL_QUALITY_GATE_EXHAUSTED");
+});
+
+// ---- Fields that can cost money, one bad request for a whole ring, and a stream's opening part (gfr-5ac) ----
+
+const OR_FREE = "openrouter/z-ai/glm-5.3:free";
+const RING_KEYS = Object.keys(ALL_PROVIDER_KEYS);
+// One free model of each provider, asked for by name.
+const ONE_OF_EACH = Object.values(PROVIDERS).map((p) => `${p.id}/${p.models[0].id}`);
+// Like rig.ask, with the whole answer.
+async function askRaw(rig, model, body = {}, headers = {}) {
+  const resp = await fetch(`http://127.0.0.1:${rig.port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }], ...body }),
+  });
+  const text = await resp.text();
+  return { status: resp.status, headers: resp.headers, text, error: resp.ok ? null : JSON.parse(text).error };
+}
+const statusOf = async (rig) => (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
+const resting = (rig) => Object.keys(rig.ledger.state.modelCooldowns);
+const sse = (part) => `data: ${JSON.stringify(part)}\n\n`;
+
+test("144. F1: a field that asks for a paid model or a charged service gets a 400 that names it, and no provider sees it", async (t) => {
+  const rig = await spreadRig(t, { keys: RING_KEYS });
+  const search = { type: "web_search", web_search: { enable: true } };
+  const cases = [
+    [{ models: ["openai/gpt-5"] }, "models"],
+    [{ plugins: [{ id: "web" }] }, "plugins"],
+    [{ web_search_options: { search_context_size: "high" } }, "web_search_options"],
+    [{ preset: "my-paid-preset" }, "preset"],
+    [{ tools: [search] }, "tools[0].type"],
+    [{ tools: [{ type: "function", function: { name: "f" } }, { type: "openrouter:web_search" }] }, "tools[1].type"],
+    [{ tools: [{ type: "retrieval", function: { name: "f" } }] }, "tools[0].type"],
+    [{ extra_body: { models: ["openai/gpt-5"] } }, "extra_body.models"],
+    [{ extra_body: { extra_body: { plugins: [{ id: "web" }] } } }, "extra_body.extra_body.plugins"],
+    [{ extra_body: { google: { tools: [{ google_search: {} }] } } }, "extra_body.google.tools[0].type"],
+    [{ providerOptions: { openrouter: { models: ["openai/gpt-5"] } } }, "providerOptions.openrouter.models"],
+  ];
+  for (const model of [OR_FREE, "zai/glm-4.7-flash", "gc-free-coding"]) {
+    for (const [body, field] of cases) {
+      for (const stream of [false, true]) {
+        const r = await askRaw(rig, model, { ...body, stream });
+        assert.deepEqual([r.status, r.error?.code, r.error?.param], [400, "FIELD_CAN_COST_MONEY", field], `${model} ${field}`);
+        assert.ok(r.error.message.includes(`'${field}'`), r.error.message);
+      }
+    }
+  }
+  for (const model of [`${OR_FREE}:online`, "openrouter/z-ai/glm-5.3:online", "kilo/kilo/auto:free:online", "gc-free-coding:online"]) {
+    const r = await askRaw(rig, model);
+    assert.deepEqual([r.status, r.error.code, r.error.param], [400, "FIELD_CAN_COST_MONEY", "model"], model);
+  }
+  assert.deepEqual(rig.hits, []);
+  assert.deepEqual(resting(rig), []);
+  assert.equal(rig.audit().at(-1).errorCode, "FIELD_CAN_COST_MONEY");
+
+  // A custom model file cannot bring the suffix in either.
+  for (const id of ["openai/gpt-5:online:free", "openai/gpt-5:free:online"]) assert.equal(addableModelId("openrouter", id), null, id);
+  assert.equal(addableModelId("openrouter", "openai/gpt-oss-20b:free"), "openai/gpt-oss-20b:free");
+});
+
+test("145. F1: every provider gets only known fields; the others are left out and named; normal use arrives whole", async (t) => {
+  let seen = null;
+  const rig = await spreadRig(t, { keys: RING_KEYS, behave: (_p, _m, body) => void (seen = body) });
+  const parameters = { type: "object", properties: { models: { type: "array" }, plugins: { type: "string" } } };
+  const normal = {
+    tools: [{ type: "function", function: { name: "web_search", description: "mine", parameters, strict: true } }],
+    tool_choice: { type: "function", function: { name: "web_search" } },
+    parallel_tool_calls: false,
+    response_format: { type: "json_schema", json_schema: { name: "s", schema: { type: "object" } } },
+    reasoning_effort: "high",
+    reasoning: { effort: "high", exclude: true },
+    chat_template_kwargs: { enable_thinking: true },
+    stream: true,
+    stream_options: { include_usage: true },
+    max_tokens: 50,
+    temperature: 0.2,
+    top_p: 0.9,
+    seed: 7,
+    stop: ["END"],
+    n: 1,
+    presence_penalty: 0.1,
+    frequency_penalty: 0.1,
+    logit_bias: { 5: 1 },
+    user: "u",
+    messages: [
+      { role: "system", content: "s" },
+      { role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
+      { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "web_search", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c", content: "r" },
+    ],
+  };
+  const other = {
+    models: [], plugins: [{ id: "web", enabled: false }], route: "fallback", transforms: ["middle-out"], service_tier: "priority",
+    prompt: "p", store: true, a_field_of_tomorrow: 1, "Models": ["openai/gpt-5"], search_settings: { country: "x" }, max_price: 9,
+  };
+  assert.equal(ONE_OF_EACH.length, 11);
+  for (const model of ONE_OF_EACH) {
+    const own = model.slice(model.indexOf("/") + 1);
+    const plain = await askRaw(rig, model, normal);
+    assert.deepEqual([plain.status, plain.headers.get("x-gc-dropped-fields")], [200, null], model);
+    assert.deepEqual(seen, { ...normal, model: own }, model);
+
+    const r = await askRaw(rig, model, { ...normal, ...other });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(seen, { ...normal, model: own }, model);
+    assert.deepEqual(r.headers.get("x-gc-dropped-fields").split(", ").sort(), Object.keys(other).sort(), model);
+  }
+
+  // Parts of an object: what only narrows the choice at OpenRouter stays, what chooses an endpoint does not.
+  const provider = { data_collection: "deny", zdr: true, order: ["OpenAI"], only: ["OpenAI"], allow_fallbacks: true };
+  const narrowed = await askRaw(rig, OR_FREE, { provider, usage: { include: true } });
+  assert.deepEqual([seen.provider, seen.usage], [{ data_collection: "deny", zdr: true }, { include: true }]);
+  assert.equal(narrowed.headers.get("x-gc-dropped-fields"), "provider");
+  await askRaw(rig, NV_ULTRA, { provider });
+  assert.equal(seen.provider, undefined);
+  const google = ONE_OF_EACH.find((m) => m.startsWith("google/"));
+  const thinking = { google: { thinking_config: { thinking_budget: 100 } } };
+  for (const extra_body of [thinking, { extra_body: thinking }, { google: { ...thinking.google, cached_content: "cachedContents/1" } }]) {
+    await askRaw(rig, google, { extra_body });
+    assert.deepEqual(seen.extra_body, thinking);
+  }
+  await askRaw(rig, google, { extra_body: { google: { cached_content: "cachedContents/1" } } });
+  assert.equal(seen.extra_body, undefined);
+  // A key that a client adds to a tool does not travel with it.
+  await askRaw(rig, "zai/glm-4.7-flash", { tools: [{ ...normal.tools[0], web_search: { enable: true } }] });
+  assert.deepEqual(seen.tools, normal.tools);
+});
+
+test("146. F1: a file is never sent to OpenRouter or Kilo, which may charge for reading it; other providers still get it", async (t) => {
+  const file = { type: "file", file: { filename: "a.pdf", file_data: "data:application/pdf;base64,AA==" } };
+  const disguised = { type: "image_url", image_url: { url: "data:application/pdf;base64,AA==" } };
+  const linked = { type: "image_url", image_url: { url: "https://example.com/a.PDF?x=1" } };
+  for (const part of [file, disguised, linked, { file: file.file }]) {
+    const messages = [{ role: "user", content: [{ type: "text", text: "read" }, part] }];
+    const rig = await spreadRig(t, { keys: ["openrouter", "kilo", "google"], ovh: false });
+    for (const model of [OR_FREE, "kilo/kilo/auto:free"]) {
+      const r = await askRaw(rig, model, { messages });
+      assert.deepEqual([r.status, r.error.code, r.error.param], [400, "FIELD_CAN_COST_MONEY", "messages[0].content[1]"]);
+    }
+    assert.deepEqual(rig.hits, []);
+    const ring = await askRaw(rig, "gc-free-coding", { messages });
+    assert.deepEqual([ring.status, ring.headers.get("x-gc-provider")], [200, "google"]);
+    for (const m of PROVIDERS.google.models) rig.ledger.markCooldown("google", m.id, 60, "test");
+    const none = await askRaw(rig, "gc-free-coding", { messages });
+    assert.equal(none.status, 503);
+    assert.ok(none.error.failoverTrail.includes(`${OR_FREE}:skipped(file-may-cost-money)`), none.error.failoverTrail.join());
+    assert.equal(rig.hits.length, 1);
+  }
+});
+
+test("147. F1: a call from the paid budget keeps its fields; the free rings stay closed for them while a budget is set", async (t) => {
+  let seen = null;
+  const rig = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5" }, behave: (_p, _m, body) => void (seen = body) });
+  const asked = { models: ["openai/gpt-4.1-mini"], plugins: [{ id: "web" }], provider: { order: ["x"] } };
+  for (const model of ["gc-paid-budget", "openrouter/openai/gpt-4.1-mini"]) {
+    assert.equal((await askRaw(rig, model, asked)).status, 200);
+    for (const [k, v] of Object.entries(asked)) assert.deepEqual(seen[k], v, `${model} ${k}`);
+  }
+  assert.deepEqual(rig.ledger.listUnexpectedCharges(), [], "a paid answer is no surprise");
+  for (const model of ["gc-free-coding", OR_FREE]) assert.equal((await askRaw(rig, model, asked)).status, 400, model);
+});
+
+test("148. F1: a free answer that names a cost is booked, and the model is stopped until a person clears it by name", async (t) => {
+  const usage = { prompt_tokens: 5, completion_tokens: 5, cost: 0.02 };
+  const delta = sse({ model: "openai/gpt-5", choices: [{ delta: { content: "hi" } }] });
+  const answers = {
+    json: [false, { text: JSON.stringify({ model: "openai/gpt-5", choices: [{ message: { content: "hi" } }], usage }) }],
+    stream: [true, { events: [delta, sse({ choices: [], usage }), "data: [DONE]\n\n"] }],
+    // The cost comes in a part of its own, without more tokens.
+    late: [true, { events: [delta, sse({ choices: [], usage: { ...usage, cost: 0 } }), sse({ choices: [], usage }), "data: [DONE]\n\n"] }],
+    cut: [true, { events: [delta, sse({ choices: [], usage })], ending: "cut" }],
+  };
+  for (const [name, [stream, answer]] of Object.entries(answers)) {
+    const rig = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: () => answer });
+    const r = await askRaw(rig, OR_FREE, { stream }).catch(() => null);
+    assert.equal(r?.status ?? "broken", name === "cut" ? "broken" : 200, name);
+    await until(() => rig.ledger.inflight.size === 0);
+    if (name === "json") assert.equal(r.headers.get("x-gc-cost-usd"), "0.020000");
+    assert.equal(rig.ledger.state.paidCostUsdToday, 0.02, name);
+    assert.equal(rig.audit().at(-1).costUsd, 0.02, name);
+    assert.match(rig.audit().at(-1).rationale, /WARNING: the provider named a cost of \$0\.02/, name);
+
+    // Stopped, by name and in a ring, also after the rest of a broken answer.
+    rig.clearCooldowns();
+    rig.behave = () => ({});
+    const again = await askRaw(rig, OR_FREE);
+    assert.deepEqual([again.status, again.error.code], [403, "FREE_MODEL_CHARGED_MONEY"], name);
+    assert.ok(again.error.message.includes(`clear-refusals ${OR_FREE}'`), again.error.message);
+    const ring = await askRaw(rig, "gc-free-coding");
+    assert.equal(ring.status, 200);
+    assert.notEqual(ring.headers.get("x-gc-model"), "z-ai/glm-5.3:free");
+    assert.equal(rig.hits.filter((h) => h === OR_FREE).length, 1, name);
+
+    const status = await statusOf(rig);
+    assert.equal(status.policy.zeroCostGuaranteed, false);
+    const [charge, ...more] = status.unexpectedCharges;
+    assert.deepEqual([charge.compositeId, charge.costUsd, charge.count, charge.answeredBy, more.length], [OR_FREE, 0.02, 1, "openai/gpt-5", 0], name);
+    const shown = status.providers.find((p) => p.id === "openrouter").models.filter((m) => m.stoppedForCharge);
+    assert.deepEqual(shown.map((m) => m.compositeId), [OR_FREE]);
+  }
+});
+
+test("149. F1: the stop outlives the day and a restart; only the model's name clears it; status and doctor warn", async (t) => {
+  const usage = { prompt_tokens: 5, completion_tokens: 5, cost: 0.02 };
+  const rig = await spreadRig(t, { keys: ["openrouter"], ovh: false, behave: () => ({ usage }) });
+  await askRaw(rig, OR_FREE);
+  const stopped = (ledger) => ledger.isStoppedForCharge("openrouter", "z-ai/glm-5.3:free");
+  rig.ledger.ensureCurrentUtcDay(Date.now() + 86_400_000);
+  assert.ok(stopped(rig.ledger), "the next day");
+  assert.equal(rig.ledger.state.paidCostUsdToday, 0);
+  assert.ok(stopped(new QuotaLedger(rig.ledgerFile)), "a file of another day");
+  rig.ledger.ensureCurrentUtcDay();
+  assert.ok(stopped(new QuotaLedger(rig.ledgerFile)), "a restart on the same day");
+
+  const dir = path.dirname(rig.ledgerFile);
+  const run = (args, port = rig.port) => runCommand(process.execPath, ["src/cli.mjs", ...args], { dir, port });
+  const [status, doctor] = await Promise.all([run(["status"]), run(["doctor"])]);
+  const line = new RegExp(`${OR_FREE.replace(/[.]/g, "\\.")}: \\$0\\.02 in 1 answer, last .*stopped.*clear-refusals ${OR_FREE.replace(/[.]/g, "\\.")}'`);
+  assert.match(status.out, /MONEY WAS CHARGED/);
+  assert.match(status.out, line);
+  assert.match(doctor.out, /\[FAIL\] unexpected-charges: /);
+  assert.match(doctor.out, line);
+  assert.notEqual(doctor.code, 0);
+
+  for (const target of ["openrouter", "--all"]) {
+    const { out } = await run(["clear-refusals", target]);
+    assert.match(out, new RegExp(`Still stopped.*: ${OR_FREE.replace(/[.]/g, "\\.")}`));
+    assert.ok(stopped(rig.ledger), target);
+  }
+  const { code, out } = await run(["clear-refusals", OR_FREE]);
+  assert.equal(code, 0, out);
+  assert.match(out, /Cleared 1 refusal/);
+  assert.ok(!stopped(rig.ledger));
+  rig.behave = () => ({});
+  assert.equal((await askRaw(rig, OR_FREE)).status, 200);
+  assert.equal((await statusOf(rig)).policy.zeroCostGuaranteed, true);
+  assert.match((await run(["doctor"])).out, /\[PASS\] unexpected-charges: /);
+});
+
+test("150. F1: no false alarm: cost 0, a gateway's cached answer, another gateway's own cost; OpenRouter's own-key cost counts", async (t) => {
+  const own = { prompt_tokens: 5, completion_tokens: 5, cost: 0, is_byok: true, cost_details: { upstream_inference_cost: 0.03 } };
+  const rig = await spreadRig(t, { keys: ["openrouter", "kilo", "groq"], ovh: false, gateway: true });
+  const groq = ONE_OF_EACH.find((m) => m.startsWith("groq/"));
+  for (const stream of [false, true]) {
+    const answer = (usage, headers) => () => (stream ? { headers, events: [sse({ choices: [{ delta: { content: "a" } }], usage })] } : { usage, headers });
+    rig.behave = answer({ prompt_tokens: 5, completion_tokens: 5, cost: 0, cost_details: { upstream_inference_cost: null } });
+    await askRaw(rig, OR_FREE, { stream });
+    rig.behave = answer({ prompt_tokens: 5, completion_tokens: 5, cost: 0.5 }, { "cf-aig-cache-status": "HIT" });
+    await askRaw(rig, groq, { stream });
+    rig.behave = answer(own);
+    await askRaw(rig, "kilo/kilo/auto:free", { stream });
+    assert.deepEqual(rig.ledger.listUnexpectedCharges(), [], `stream: ${stream}`);
+    assert.equal(rig.ledger.state.paidCostUsdToday, stream ? 0.03 : 0);
+    await askRaw(rig, OR_FREE, { stream });
+    assert.deepEqual(rig.ledger.listUnexpectedCharges().map((c) => [c.compositeId, c.costUsd]), [[OR_FREE, 0.03]]);
+    rig.ledger.clearRefusals({ providerId: "openrouter", modelId: "z-ai/glm-5.3:free" });
+  }
+});
+
+test("151. F2: a bad request is turned down after a few providers with their 400, and no model rests", async (t) => {
+  const text = '{"error":{"message":"messages[0].role is invalid","code":"bad"}}';
+  for (const env of [{}, { GC_ROUTER_SPREAD: "0" }]) {
+    for (const status of [400, 422]) {
+      const rig = await spreadRig(t, { keys: RING_KEYS, env, behave: () => ({ status, text }) });
+      for (const model of ["gc-free-coding", "gc-free-patrol", "gc-free-private", "gc-free-dgk", "gc-critical"]) {
+        for (const stream of [false, true]) {
+          rig.hits.length = 0;
+          const r = await askRaw(rig, model, { stream });
+          assert.deepEqual([r.status, r.text], [status, text], model);
+          const asked = new Set(rig.hits.map((h) => h.split("/")[0]));
+          assert.ok(asked.size >= 2 && asked.size <= 3, `${model}: ${rig.hits.join()}`);
+          assert.ok(rig.hits.length <= 8, `${model}: ${rig.hits.join()}`); // a refused usage option is asked for twice
+          assert.deepEqual(resting(rig), [], model);
+          assert.equal(rig.ledger.inflight.size, 0);
+          assert.deepEqual([rig.audit().at(-1).status, rig.audit().at(-1).errorCode], ["error", "REQUEST_REJECTED"]);
+        }
+      }
+      // The next good request finds the ring as it was.
+      rig.behave = () => ({});
+      rig.hits.length = 0;
+      assert.equal((await askRaw(rig, "gc-free-coding")).status, 200);
+      assert.equal(rig.hits.length, 1);
+    }
+  }
+  // Text that is no JSON is wrapped, so that a client can read it.
+  const plain = await spreadRig(t, { keys: RING_KEYS, behave: () => ({ status: 400, text: "Bad Request" }) });
+  assert.equal((await askRaw(plain, "gc-free-coding")).error.message, "Bad Request");
+});
+
+test("152. F2: a model that turns down what another one answers still rests, and a limit of one model stops no request", async (t) => {
+  const bad = '{"error":{"message":"unknown value"}}';
+  const rig = await spreadRig(t, { keys: ["google", "groq", "nvidia"], env: { GC_ROUTER_SPREAD: "0" }, behave: (p) => (p === "google" ? { status: 400, text: bad } : {}) });
+  assert.equal((await askRaw(rig, "gc-free-coding")).headers.get("x-gc-provider"), "groq");
+  assert.deepEqual(resting(rig), ["google/gemini-3.5-flash"]);
+  assert.match(rig.ledger.state.modelCooldowns["google/gemini-3.5-flash"].reason, /^http-400-compat-failover$/);
+
+  // Four providers cannot take it, each for a reason of its own; the fifth answers.
+  const tools = [{ type: "function", function: { name: "f" } }];
+  for (const [text, body] of [
+    ['{"error":{"message":"This model does not support tools"}}', { tools }],
+    ['{"error":{"message":"This model\'s maximum context length is 8192 tokens"}}', {}],
+    ['{"error":{"message":"messages.0.content must be a string"}}', { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }] }],
+  ]) {
+    const some = await spreadRig(t, { keys: RING_KEYS, env: { GC_ROUTER_SPREAD: "0" }, behave: (p) => (p === "zai" ? {} : { status: 400, text }) });
+    const r = await askRaw(some, "gc-free-coding", body);
+    assert.deepEqual([r.status, r.headers.get("x-gc-provider")], [200, "zai"], text);
+    // When nobody can take it, that ends too, and nobody rests.
+    some.clearCooldowns();
+    some.hits.length = 0;
+    some.behave = () => ({ status: 400, text });
+    assert.equal((await askRaw(some, "gc-free-coding", body)).status, 400);
+    assert.equal(new Set(some.hits.map((h) => h.split("/")[0])).size, 5);
+    assert.deepEqual(resting(some), []);
+  }
+
+  // All that there is to ask turned it down, or two providers did while a third was busy: the 400, also with few models.
+  for (const [keys, model] of [[[], "gc-free-coding"], [["zai", "groq"], "gc-free-patrol"]]) {
+    const few = await spreadRig(t, { keys, behave: (p) => ({ status: p === "groq" ? 429 : 400, text: bad }) });
+    assert.equal((await askRaw(few, model)).status, 400, model);
+    assert.ok(resting(few).every((m) => m.startsWith("groq/")), resting(few).join());
+  }
+
+  // One provider against it while the others are busy: not proven, so 503; but it does not rest either.
+  const busy = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text: bad }) });
+  const before = resting(busy);
+  assert.equal((await askRaw(busy, "gc-free-patrol")).status, 503);
+  assert.deepEqual(resting(busy), before);
+  assert.equal(new Set(busy.hits).size, busy.hits.length, "a model that is in the ring twice is asked once");
+});
+
+test("153. D1: a Cloudflare stream that ends after its opening part is booked at the whole reservation", async (t) => {
+  const role = sse({ choices: [{ delta: { role: "assistant", content: "" } }] });
+  for (const ending of ["cut", "stall", "leave"]) {
+    for (const [events, whole] of [[[role], true], [[role, sse({ choices: [{ delta: { content: "some words" } }] })], false]]) {
+      const rig = await spreadRig(t, { keys: ["cloudflare"], streamIdleMs: ending === "stall" ? 150 : undefined, behave: () => ({ events, ending: ending === "cut" ? "cut" : "stall" }) });
+      if (ending === "leave") await askAndLeave(rig, CF_LLAMA, { stream: true });
+      else await askBroken(rig, CF_LLAMA);
+      await until(() => rig.ledger.inflight.size === 0);
+      const used = rig.ledger.state.cloudflareNeuronsUsed;
+      const reservation = estimateCloudflareNeurons(CF_LLAMA_MODEL, 16, 700);
+      if (whole) assert.ok(used >= reservation, `${ending}: ${used} of ${reservation}`);
+      else assert.ok(used > 0 && used < reservation / 10, `${ending}: ${used} of ${reservation}`);
+      assert.equal(rig.ledger.reservedNeurons, 0);
+      assert.equal(rig.audit().at(-1).neuronsDelta, used);
+    }
+  }
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {

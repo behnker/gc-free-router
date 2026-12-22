@@ -27,7 +27,15 @@ import {
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
-import { StreamMeter } from "./stream-usage.mjs";
+import { reportedChargeUsd, StreamMeter } from "./stream-usage.mjs";
+import {
+  CostlyFieldError,
+  costlyPart,
+  costlyPartError,
+  freeRequestFields,
+  hasOnlineSuffix,
+  refuseCostlyFields,
+} from "./request-fields.mjs";
 import {
   MAX_BODY_WAIT_MS,
   REFUSAL_READ_BUDGET_MS,
@@ -36,6 +44,7 @@ import {
   formatRefusalStep,
   readErrorBody,
   requestQuoteTest,
+  saysModelLimit,
   saysOutOfService,
   trailForHeader,
 } from "./refusal.mjs";
@@ -113,7 +122,7 @@ const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
 const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
 
 // The most a request can use at Cloudflare. The 9,500 stop holds only if this much is reserved before the call,
-// so it counts the whole body (every field is sent, also one unknown here) and the whole output limit, once per
+// so it counts the whole body (also a field that is left out: too much is safe) and the whole output limit, once per
 // choice (gfr-8mq, gfr-30a).
 function cloudflareTokenBudget(body) {
   const limits = OUTPUT_LIMIT_FIELDS.map((f) => body[f]).filter(isOutputLimit).map(Number);
@@ -145,6 +154,15 @@ function neverConnected(fetchError) {
   return [cause, ...(cause?.errors || [])].some(
     (e) => e?.syscall === "connect" || e?.syscall === "getaddrinfo" || e?.code === "UND_ERR_CONNECT_TIMEOUT"
   );
+}
+
+// When enough providers turned the same request down, the request is at fault: asking on would only empty the ring
+// for everybody (gfr-5ac). `rejections` are HTTP 400, 413 and 422 answers; a complaint about what one model can do
+// says little about the request, so it takes more of those.
+function isRequestAtFault(rejections) {
+  const clear = rejections.filter((r) => !r.modelLimit);
+  const providers = (list) => new Set(list.map((r) => r.providerId)).size;
+  return providers(clear) >= 3 || (providers(clear) === 2 && clear.length >= 4) || providers(rejections) >= 5;
 }
 
 function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
@@ -345,6 +363,8 @@ export function buildStatusPayload(
   if (refusals.length > 0) syncCustomModelsIntoCatalog(); // the operator's own models are current models too
   const problems = refusals.filter(isStillUsed);
 
+  const unexpectedCharges = ledger.listUnexpectedCharges();
+
   const providers = Object.values(PROVIDERS).map((p) => {
     const cfg = isProviderConfigured(p, env);
     const pState = ledger.state.providers[p.id] || {};
@@ -361,6 +381,7 @@ export function buildStatusPayload(
         cooldown,
         refusal: ledger.getRefusal(p.id, m.id),
         excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
+        stoppedForCharge: ledger.isStoppedForCharge(p.id, m.id),
         outOfServiceUntilMs: ledger.getOutOfServiceUntilMs(p.id, m.id, nowMs) || null,
       };
     });
@@ -436,7 +457,7 @@ export function buildStatusPayload(
   return {
     status: "ok",
     policy: {
-      zeroCostGuaranteed: dailyPaidCap === 0,
+      zeroCostGuaranteed: dailyPaidCap === 0 && unexpectedCharges.length === 0,
       freeRingsZeroCostLocked: true,
       paidModelsBlocked: dailyPaidCap === 0,
       utcDate: ledger.state.utcDate,
@@ -477,6 +498,7 @@ export function buildStatusPayload(
     auditSummary: extras.auditSummary || null,
     discoveryLastSyncedAt: extras.discoveryLastSyncedAt || null,
     providers,
+    unexpectedCharges, // models that were asked for as free and named a cost: stopped until a person clears them
     problemsToSolve: problems.map((r) => ({
       compositeId: r.compositeId,
       providerId: r.providerId,
@@ -604,7 +626,27 @@ export async function handleChatCompletions({
       ? "private"
       : "oss";
 
-  let resolved;
+  const recordBlocked = (err) =>
+    recordAudit({
+      status: "blocked",
+      errorCode: err.code,
+      tier: requestedModel === "gc-paid-budget" ? "paid-api" : "free",
+      trainsOnData: false,
+      rationale: `Blocked by policy (${err.code}): ${err.message}`,
+    });
+  const refuseCostlyFieldsAudited = () => {
+    try {
+      refuseCostlyFields(body);
+      const named = resolved && !resolved.isVirtual ? resolved.candidates[0].provider : null;
+      const part = named && costlyPart(named.id, body.messages);
+      if (part) throw costlyPartError(part, named.name);
+    } catch (err) {
+      if (err instanceof CostlyFieldError) recordBlocked(err);
+      throw err;
+    }
+  };
+
+  let resolved = null;
   try {
     resolved = resolveCandidates(requestedModel, {
       privacy: effectivePrivacy,
@@ -613,17 +655,12 @@ export async function handleChatCompletions({
       tolerance: effectiveTolerance,
     });
   } catch (err) {
-    if (err instanceof PolicyError) {
-      recordAudit({
-        status: "blocked",
-        errorCode: err.code,
-        tier: requestedModel === "gc-paid-budget" ? "paid-api" : "free",
-        trainsOnData: false,
-        rationale: `Blocked by policy (${err.code}): ${err.message}`,
-      });
-    }
+    if (err instanceof PolicyError && hasOnlineSuffix(requestedModel)) refuseCostlyFieldsAudited();
+    if (err instanceof PolicyError) recordBlocked(err);
     throw err;
   }
+  // Nothing in a request that is not paid from the budget may make a provider charge (gfr-5ac).
+  if (!resolved.allowPaid) refuseCostlyFieldsAudited();
 
   const estInTokens = estimateInputTokens(body.messages);
   const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
@@ -687,6 +724,10 @@ export async function handleChatCompletions({
         (m.role === "tool" || (Array.isArray(m.tool_calls) && m.tool_calls.length > 0))
     );
 
+  const hasMedia =
+    Array.isArray(body.messages) &&
+    body.messages.some((m) => Array.isArray(m?.content) && m.content.some((part) => part && part.type !== "text"));
+
   // Returns null when the candidate may be tried now, otherwise the reason it is skipped.
   const precheckCandidate = ({ provider, model, isPaid }) => {
     // Enforce Critical (τ=0) no-downgrade quality gate before any lightweight network call
@@ -706,6 +747,13 @@ export async function handleChatCompletions({
       discoveryStore.isRetiredUpstream(provider.id, model.id)
     ) {
       return "skipped(retired-upstream)";
+    }
+    // A free model whose answer named a cost is not used again, also not by name, until a person clears it.
+    if (!isPaid && ledger.isStoppedForCharge(provider.id, model.id)) {
+      return "skipped(charged-money)";
+    }
+    if (!isPaid && costlyPart(provider.id, body.messages)) {
+      return "skipped(file-may-cost-money)";
     }
     // A model that needs a paid plan has left the free rings; asking for it by name still tries it.
     if (
@@ -741,9 +789,51 @@ export async function handleChatCompletions({
   const fitsContext = ({ model }) =>
     estInTokens + estOutTokens <= (model.contextWindow || 128000);
 
+  const rejections = []; // HTTP 400, 413 and 422 answers of a ring's models to this request
+  let othersMayAnswer = false; // a model of the ring was busy or failed for a reason of its own
+
+  // A model that turned down a request which another one answered rests. If nobody answered it, nobody rests: then the
+  // request may be at fault, and the others who use the ring must not pay for it (gfr-5ac).
+  const restRejecting = () => {
+    for (const r of rejections.splice(0)) {
+      ledger.markCooldown(r.providerId, r.modelId, 45, `http-${r.status}-compat-failover`);
+    }
+  };
+  // Passes on what the first provider said that turned the request down.
+  const answerRejected = () => {
+    const r = rejections.find((x) => !x.modelLimit) || rejections[0];
+    let text = r.text;
+    try {
+      JSON.parse(text);
+    } catch {
+      text = JSON.stringify({ error: { message: text.slice(0, 2000) || `HTTP ${r.status}`, type: "invalid_request_error" } });
+    }
+    const models = `${rejections.length} model${rejections.length === 1 ? "" : "s"}`;
+    recordAudit({
+      status: "error",
+      errorCode: "REQUEST_REJECTED",
+      providerId: r.providerId,
+      modelId: r.modelId,
+      tier: resolved.allowPaid ? "paid-api" : "free",
+      attempts: networkAttempts,
+      failoverTrail,
+      rationale: `The request was turned down by ${models} of the ring, so it was not sent to more. No model rests for it.`,
+    });
+    res.writeHead(r.status, {
+      "content-type": "application/json",
+      "x-gc-provider": r.providerId,
+      "x-gc-model": r.modelId,
+      "x-gc-attempts": String(networkAttempts),
+      "x-gc-failover-trail": trailForHeader(failoverTrail),
+      "x-gc-cost-usd": "0.000000",
+    });
+    res.end(text);
+  };
+
   // Each candidate's skip is written down once, even though the loop checks it a second time.
   const notedSkips = new Set();
   const noteSkip = (c, skip) => {
+    if (/^skipped\((?:cooldown|neuron)/.test(skip)) othersMayAnswer = true;
     if (notedSkips.has(c)) return;
     notedSkips.add(c);
     if (skip === "skipped(ineligible-critical-tau0)") ineligibleCriticalSkips += 1;
@@ -833,7 +923,7 @@ export async function handleChatCompletions({
       })
     : null;
 
-  const rejectedAsTooLong = new Set();
+  const turnedDown = new Set();
   try {
   for (const candidate of candidateList) {
     const { provider, model, isPaid } = candidate;
@@ -847,7 +937,7 @@ export async function handleChatCompletions({
       });
       return;
     }
-    if (rejectedAsTooLong.has(model)) continue; // the patrol ring lists one model twice
+    if (turnedDown.has(model)) continue; // the patrol ring lists one model twice
     const nowMs = Date.now();
     const skip = precheckCandidate(candidate);
     if (skip) {
@@ -886,6 +976,7 @@ export async function handleChatCompletions({
     }
 
     if (!ledger.acquireInflight(provider.id, provider.maxConcurrency)) {
+      othersMayAnswer = true;
       failoverTrail.push(
         `${provider.id}/${model.id}:skipped(concurrency-cap-${provider.maxConcurrency})`
       );
@@ -901,6 +992,7 @@ export async function handleChatCompletions({
       const res = ledger.reserveCloudflareNeurons(estCfNeurons, env, nowMs);
       if (!res.allowed) {
         ledger.releaseInflight(provider.id);
+        othersMayAnswer = true;
         failoverTrail.push(
           `${provider.id}/${model.id}:skipped(neuron-watermark-reserved-${res.used}/${res.watermark})`
         );
@@ -925,8 +1017,17 @@ export async function handleChatCompletions({
         tokensIn,
         tokensOut,
         neurons: isCf ? estimateCloudflareNeurons(model, tokensIn, tokensOut) : 0,
-        costUsd: isPaid ? reported?.costUsd ?? estimatePaidCostUsd(model, tokensIn, tokensOut) : 0,
+        costUsd: isPaid ? reported?.costUsd ?? estimatePaidCostUsd(model, tokensIn, tokensOut) : freeCharge(meter?.chargedUsd),
       };
+    };
+    const chargeOptions = { byok: provider.id === "openrouter" };
+    // What a free answer cost after all. One from the gateway's cache repeats the figures of an older answer.
+    const freeCharge = (chargedUsd) => (isPaid || cacheHit ? 0 : chargedUsd || 0);
+    // Stops the model, and says so in the rationale. The caller books the cost with the answer.
+    const stopIfCharged = (costUsd, answeredBy) => {
+      if (isPaid || !(costUsd > 0)) return "";
+      ledger.recordUnexpectedCharge(provider.id, model.id, { costUsd, answeredBy });
+      return `; WARNING: the provider named a cost of $${costUsd} for this free model, which is now stopped`;
     };
 
     // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
@@ -935,9 +1036,11 @@ export async function handleChatCompletions({
       if (!byClient) ledger.markCooldown(provider.id, model.id, 30, reason);
       failoverTrail.push(`${provider.id}/${model.id}:${reason}`);
       const { tokensIn, tokensOut, neurons, costUsd } = streamUse(meter);
+      const chargeNote = stopIfCharged(costUsd, meter?.model);
       let neuronsDelta = cfUseUnknown ? cfReservation : 0;
-      if (cfUseUnknown && (meter?.usage || tokensOut > 0)) {
-        // Part of the answer came: that part is booked instead of the reservation.
+      if (cfUseUnknown && (meter?.usage || meter?.textTokens > 0)) {
+        // Part of the answer came: that part is booked instead of the reservation. An opening part without text
+        // (only the role) says nothing about the use, so it does not count as one (gfr-5ac).
         cfUseUnknown = false;
         neuronsDelta = neurons;
       }
@@ -957,13 +1060,16 @@ export async function handleChatCompletions({
         neuronsDelta,
         costUsd,
         failoverTrail,
-        rationale: byClient
-          ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.`
-          : `${actualComposite} broke off its streamed answer (${reason}); the client connection was closed.`,
+        rationale:
+          (byClient
+            ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.`
+            : `${actualComposite} broke off its streamed answer (${reason}); the client connection was closed.`) + chargeNote,
         selection: { ...selection, chosen: actualComposite },
       });
       res.destroy();
     };
+    let rejected = false; // this model turned the request down
+    const { fields, dropped } = isPaid ? { fields: body, dropped: [] } : freeRequestFields(provider.id, body);
     try {
       const tryGatewayFirst = shouldAttemptCfGateway(provider, env, ledger, nowMs);
       const modesToTry = tryGatewayFirst ? [true, false] : [false];
@@ -1036,7 +1142,7 @@ export async function handleChatCompletions({
           : body.messages;
 
         const payloadObj = {
-          ...body,
+          ...fields,
           messages: sanitizedMessages,
           model: model.id,
         };
@@ -1240,21 +1346,28 @@ export async function handleChatCompletions({
           ) {
             // A request above the catalogue limit was a try: no cooldown, no failure for the provider.
             if (spreadAllowed && !fitsContext(candidate)) {
-              rejectedAsTooLong.add(model);
+              turnedDown.add(model);
               failoverTrail.push(
                 `${provider.id}/${model.id}:http-${upstreamResp.status}-over-context-limit`
               );
               break;
             }
-            ledger.markCooldown(
-              provider.id,
-              model.id,
-              45,
-              `http-${upstreamResp.status}-compat-failover`
-            );
+            rejected = true;
+            turnedDown.add(model);
+            rejections.push({
+              providerId: provider.id,
+              modelId: model.id,
+              status: upstreamResp.status,
+              text: errText,
+              modelLimit: saysModelLimit(upstreamResp.status, errText, hasMedia),
+            });
             failoverTrail.push(
               `${provider.id}/${model.id}:http-${upstreamResp.status}-compat-failover`
             );
+            if (!clientGone && isRequestAtFault(rejections)) {
+              answerRejected();
+              return;
+            }
             break;
           }
           res.writeHead(upstreamResp.status, {
@@ -1287,6 +1400,7 @@ export async function handleChatCompletions({
         });
 
         answered = true;
+        restRejecting();
         if (usageOptionRefused) ledger.noStreamUsageOption.add(actualComposite);
         const auditSelection = {
           ...selection,
@@ -1314,6 +1428,9 @@ export async function handleChatCompletions({
           "x-gc-cache-hit": cacheHit ? "true" : "false",
           "x-gc-cost-usd": "0.000000",
         };
+        if (dropped.length > 0) {
+          commonOutHeaders["x-gc-dropped-fields"] = dropped.join(", ").slice(0, 512);
+        }
         if (failoverTrail.length > 0) {
           commonOutHeaders["x-gc-failover-trail"] = trailForHeader(failoverTrail);
         }
@@ -1326,7 +1443,7 @@ export async function handleChatCompletions({
             connection: "keep-alive",
             ...commonOutHeaders,
           });
-          const meter = new StreamMeter({ dropUsagePart: addsUsage });
+          const meter = new StreamMeter({ dropUsagePart: addsUsage, ...chargeOptions });
           const pass = (bytes) => bytes.length > 0 && res.write(bytes);
           let stalled = false;
           const idleTimer = setTimeout(() => {
@@ -1376,7 +1493,7 @@ export async function handleChatCompletions({
             cacheHit,
             actualCostUsd: streamCostUsd,
             failoverTrail,
-          }) + spreadSuffix;
+          }) + spreadSuffix + stopIfCharged(streamCostUsd, meter.model);
           cfUseUnknown = false;
           ledger.recordSuccess({
             providerId: provider.id,
@@ -1425,8 +1542,12 @@ export async function handleChatCompletions({
         let tokensIn = provider.id === "cloudflare" ? cfBudget.tokensIn : estInTokens;
         let tokensOut = provider.id === "cloudflare" ? cfBudget.tokensOut : estOutTokens;
         let reportedCostUsd = null;
+        let chargedUsd = 0;
+        let answeredBy = null;
         try {
           const parsed = JSON.parse(rawText);
+          answeredBy = parsed?.model;
+          chargedUsd = freeCharge(reportedChargeUsd(parsed?.usage, chargeOptions));
           if (parsed && parsed.usage) {
             tokensIn = Number(parsed.usage.prompt_tokens) || tokensIn;
             tokensOut = Number(parsed.usage.completion_tokens) || tokensOut;
@@ -1442,7 +1563,7 @@ export async function handleChatCompletions({
           ? reportedCostUsd !== null
             ? reportedCostUsd
             : estimatePaidCostUsd(model, tokensIn, tokensOut)
-          : 0;
+          : chargedUsd;
         const finalRationale = buildRoutingRationale({
           effectiveTolerance,
           toleranceProfile,
@@ -1455,7 +1576,7 @@ export async function handleChatCompletions({
           cacheHit,
           actualCostUsd,
           failoverTrail,
-        }) + spreadSuffix;
+        }) + spreadSuffix + stopIfCharged(actualCostUsd, answeredBy);
         commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
@@ -1507,10 +1628,20 @@ export async function handleChatCompletions({
       if (cfUseUnknown) ledger.bookCloudflareReservation(cfReservation);
       else ledger.releaseCloudflareNeurons(cfReservation);
       ledger.releaseInflight(provider.id);
+      if (!rejected) othersMayAnswer = true;
       // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
       if (spreadAllowed && answered) {
         spreadState.noteServed(provider.id, bodyArrived ? spreadKey : null, model.id);
       }
+    }
+  }
+
+  // Every model that could be asked turned the request down, or two providers did.
+  if (rejections.length > 0 && !clientGone) {
+    const providersAgainst = new Set(rejections.filter((r) => !r.modelLimit).map((r) => r.providerId)).size;
+    if (!othersMayAnswer || providersAgainst >= 2) {
+      answerRejected();
+      return;
     }
   }
 
@@ -1521,6 +1652,16 @@ export async function handleChatCompletions({
   const outOfServiceUntilMs = named ? ledger.getOutOfServiceUntilMs(named.provider.id, named.model.id, nowMs) : 0;
 
   const isCriticalRefusal = effectiveTolerance === "critical";
+  if (named && !named.isPaid && ledger.isStoppedForCharge(named.provider.id, named.model.id)) {
+    const id = `${named.provider.id}/${named.model.id}`;
+    const err = new PolicyError(
+      `'${id}' is a free model, but an answer of it named a cost, so it is stopped. See 'gc freerouter status'. After you have found the cause, 'gc freerouter clear-refusals ${id}' makes the router use it again.`,
+      "FREE_MODEL_CHARGED_MONEY",
+      403
+    );
+    recordBlocked(err);
+    throw err;
+  }
   const exhaustedCode = outOfServiceUntilMs
     ? "MODEL_OUT_OF_SERVICE"
     : isCriticalRefusal

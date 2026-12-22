@@ -35,14 +35,25 @@ function estimateTextTokens(text) {
   return tokens + signs + (Buffer.byteLength(text) - ascii) / 2;
 }
 
+// What an answer says it cost: `cost`, and at OpenRouter also what the account's own key for another provider was
+// charged (byok). At other gateways that second figure may be the gateway's own cost. 0 when nothing is named.
+export function reportedChargeUsd(usage, { byok = false } = {}) {
+  if (!usage || typeof usage !== "object") return 0;
+  return positive(usage.cost) + (byok && usage.is_byok === true ? positive(usage.cost_details?.upstream_inference_cost) : 0);
+}
+
 // Reads a stream on its way to the client. push() and end() return the bytes to pass on.
 export class StreamMeter {
   // dropUsagePart: the router asked for the usage part, the client did not, so the client does not get it.
-  constructor({ dropUsagePart = false } = {}) {
+  // byok: see reportedChargeUsd().
+  constructor({ dropUsagePart = false, byok = false } = {}) {
     this.dropUsagePart = dropUsagePart;
+    this.byok = byok;
     this.held = Buffer.alloc(0);
     this.dropBlankLine = false;
     this.usage = null; // { tokensIn, tokensOut, costUsd }
+    this.chargedUsd = 0; // see reportedChargeUsd()
+    this.model = null; // the model that the answer names
     this.parts = 0; // since the last usage figures
     this.textTokens = 0; // since the last usage figures
   }
@@ -108,8 +119,11 @@ export class StreamMeter {
     this.parts += written.length;
     for (const text of written) this.textTokens += estimateTextTokens(text);
 
+    if (typeof part.model === "string") this.model = part.model;
     const usage = part.usage ?? part.x_groq?.usage;
     if (!usage || typeof usage !== "object") return false;
+    // Not in #takeUsage(): a cost counts also when it comes without new tokens, as for a search.
+    this.chargedUsd = Math.max(this.chargedUsd, reportedChargeUsd(usage, { byok: this.byok }));
     this.#takeUsage(usage);
     return Array.isArray(part.choices) && written.length === 0;
   }

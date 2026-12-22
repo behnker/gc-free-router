@@ -231,7 +231,21 @@ async function runStatus() {
     for (const line of describeModelWaits(p)) console.log(`  ${line}`);
   }
   console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
+  printUnexpectedCharges(output.unexpectedCharges);
   printProblemsToSolve(output.problemsToSolve);
+}
+
+// One line per model that should have been free: what it cost, and what to do.
+function describeCharge(c) {
+  const by = c.answeredBy ? `, answered by ${c.answeredBy}` : "";
+  return `${c.compositeId}: $${c.costUsd} in ${c.count} answer${c.count === 1 ? "" : "s"}, last ${c.lastAt}${by}; stopped. What to do: check the bill at the provider, then 'gc freerouter clear-refusals ${c.compositeId}' to use it again`;
+}
+
+function printUnexpectedCharges(charges) {
+  if (!Array.isArray(charges) || charges.length === 0) return;
+  console.log("");
+  console.log("MONEY WAS CHARGED (these models were asked for as free, and their answers named a cost):");
+  for (const c of charges) console.log(`  ! ${describeCharge(c)}`);
 }
 
 // One line per resting model: how long, why, and which header said so.
@@ -362,11 +376,18 @@ async function runDoctor() {
   }
 
   const daemon = await fetchDaemonStatus(daemonPort);
-  const problems = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)
-    ? daemon.payload.problemsToSolve
+  const state = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)
+    ? daemon.payload
     : buildStatusPayload(env, new QuotaLedger(DEFAULT_LEDGER_FILE), Date.now(), null, {
         discoveryStore: new ModelDiscoveryStore(),
-      }).problemsToSolve;
+      });
+  const problems = state.problemsToSolve;
+  const charges = state.unexpectedCharges || []; // a running router of an older version has none
+  checks.push({
+    name: "unexpected-charges",
+    ok: charges.length === 0,
+    detail: charges.length === 0 ? "no free model has named a cost" : charges.map(describeCharge).join("\n    "),
+  });
   checks.push({
     name: "provider-refusals",
     ok: problems.length === 0,
@@ -915,6 +936,7 @@ async function runClearRefusals() {
 
   const request = !providerId ? { all: true } : modelId ? { providerId, modelId } : { providerId };
   let cleared;
+  let stillStopped = [];
   let resp = null;
   try {
     resp = await fetch(`http://127.0.0.1:${daemonPort}/v1/refusals/clear`, {
@@ -931,16 +953,21 @@ async function runClearRefusals() {
   }
   if (!resp) {
     // No router is running: change the file it will read when it starts.
-    cleared = new QuotaLedger(DEFAULT_LEDGER_FILE).clearRefusals(request);
+    const ledger = new QuotaLedger(DEFAULT_LEDGER_FILE);
+    cleared = ledger.clearRefusals(request);
+    stillStopped = ledger.listUnexpectedCharges().map((c) => c.compositeId);
   } else if (resp.ok) {
-    cleared = (await resp.json()).cleared;
+    ({ cleared, stillStopped = [] } = await resp.json());
   } else {
     console.error(
       `error: the router on port ${daemonPort} answered HTTP ${resp.status}; nothing was cleared. If it is an older version, restart it and try again`
     );
     process.exit(1);
   }
-  if (wantJson) console.log(JSON.stringify({ ok: true, cleared }, null, 2));
+  if (!wantJson && stillStopped.length > 0) {
+    console.log(`Still stopped, because an answer named a cost (clear each by its name): ${stillStopped.join(", ")}`);
+  }
+  if (wantJson) console.log(JSON.stringify({ ok: true, cleared, stillStopped }, null, 2));
   else if (cleared.length === 0) console.log(`No refusal to clear for ${target || "any provider"}.`);
   else console.log(`Cleared ${cleared.length} refusal${cleared.length === 1 ? "" : "s"}; the router tries again: ${cleared.join(", ")}`);
 }
