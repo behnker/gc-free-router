@@ -137,7 +137,11 @@ test("box: the command line keeps the folders it is given and limits the box", (
 });
 
 test("time limit: the whole process group is killed, not only the program started", async () => {
+  // the sleep keeps the output pipe open: if only the shell were killed, run() would
+  // wait the whole 60 s for it, and the time limit would not hold
+  const t0 = Date.now();
   const r = await run("/bin/sh", ["-c", "sleep 60 & echo $!; wait"], { timeoutMs: 800 });
+  assert.ok(Date.now() - t0 < 10_000, `run() came back after ${Date.now() - t0} ms, not soon after its 800 ms limit`);
   assert.equal(r.timedOut, true);
   const child = Number(r.out.trim());
   assert.ok(child > 0, r.out);
