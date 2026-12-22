@@ -32,6 +32,7 @@ import { ACTIVITY_PACKS } from "../src/collections.mjs";
 import { DEFAULT_DREAM_TEAM_PRESETS } from "../src/dream-team.mjs";
 import { MODEL_ENCYCLOPEDIA } from "../src/model-guide.mjs";
 import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
+import { StreamMeter } from "../src/stream-usage.mjs";
 
 // No test may leave this machine. OVHcloud works without a key, so it is blocked unless a test mocks it;
 // any other call that is not aimed at 127.0.0.1 is refused here and reported by the last test.
@@ -2635,6 +2636,7 @@ const until = async (cond) => {
 
 // behave(provider, model, body) may return { status, headers, usage, text, cut, hold }, or for an answer that
 // breaks off { cutAt: "headers" | "middle" }, { stall } (headers, then nothing), { silent } (nothing at all).
+// { events, ending } streams these strings, then ends, or breaks off ("cut") or goes quiet ("stall").
 // { status, raw } writes the body itself. With gateway: true the AI Gateway is played too, as "gateway/<provider>".
 async function spreadRig(
   t,
@@ -2663,6 +2665,15 @@ async function spreadRig(
       res.writeHead(r.status, { "content-type": "application/json" });
       res.flushHeaders();
       r.raw(res);
+      return;
+    }
+    if (body.stream && r.events) {
+      res.writeHead(200, { "content-type": "text/event-stream", ...r.headers });
+      res.flushHeaders();
+      if (r.hold) await r.hold;
+      for (const e of r.events) res.write(e);
+      if (!r.ending) res.end();
+      if (r.ending === "cut") setTimeout(() => res.destroy(), 30);
       return;
     }
     if (body.stream && !r.status) {
@@ -3641,6 +3652,271 @@ test("85. The local AI ring survives a cut answer and a client that disconnects"
   await until(() => rig.upstreamClosed === 1);
   rig.behave = () => ({});
   assert.equal((await rig.ask("gc-local", { stream: true })).status, 200);
+});
+
+// ---- Tokens of streamed answers: the provider's figures, or the text in the parts, never the wrapping (gfr-01a) ----
+
+// One part as Cloudflare and NVIDIA send it: one token in about 246 bytes.
+const streamPart = (fields) =>
+  `data: ${JSON.stringify({
+    id: "chatcmpl-0f6b7c1e2d3a4b5c6d7e8f901a2b3c4d",
+    object: "chat.completion.chunk",
+    created: 1766400000,
+    model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    system_fingerprint: null,
+    ...fields,
+  })}\n\n`;
+const tokenPart = (delta, index = 0) => streamPart({ choices: [{ index, delta, logprobs: null, finish_reason: null }] });
+const usagePart = (prompt_tokens, completion_tokens, extra = {}) =>
+  streamPart({ choices: [], usage: { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens, ...extra } });
+const DONE = "data: [DONE]\n\n";
+const WORDS = [" the", " router", " counts", " what", " was", " written", ",", " not", " wrap", "ping", ".", "\n"];
+const tokenParts = (n, key = "content") => Array.from({ length: n }, (_, i) => tokenPart({ [key]: WORDS[i % WORDS.length] }));
+const neuronsOf = (tokensIn, tokensOut) =>
+  estimateCloudflareNeurons(PROVIDERS.cloudflare.models.find((m) => `cloudflare/${m.id}` === CF_LLAMA), tokensIn, tokensOut);
+const asksUsage = (body) => body.stream_options?.include_usage === true;
+const NV_GLM = "nvidia/z-ai/glm-5.3-flash";
+
+test("131. A stream is counted by its text: at least one token a part, reasoning and tool calls included, wrapping never", () => {
+  const count = (raw, size = raw.length) => {
+    const meter = new StreamMeter();
+    const bytes = Buffer.from(raw);
+    const out = [];
+    for (let i = 0; i < bytes.length; i += size) out.push(meter.push(bytes.subarray(i, i + size)));
+    out.push(meter.end());
+    assert.equal(Buffer.concat(out).toString(), raw, "the client gets the bytes unchanged");
+    return meter.tokensOut;
+  };
+  assert.ok(Math.abs(tokenPart({ content: " the" }).length - 246) < 40, `${tokenPart({ content: " the" }).length} bytes`);
+  for (const key of ["content", "reasoning_content", "reasoning"]) {
+    const n = count(tokenParts(600, key).join("") + DONE);
+    assert.ok(n >= 600 && n <= 760, `${key}: ${n} for 600 tokens`);
+  }
+
+  const near = (raw, atLeast, atMost, name) => {
+    const n = count(raw);
+    assert.ok(n >= atLeast && n <= atMost, `${name}: ${n}, wanted ${atLeast} to ${atMost}`);
+  };
+  const prose = "The quick brown fox jumps over the lazy dog. ".repeat(20); // 10 tokens each
+  near(tokenPart({ content: prose }), 200, 280, "many tokens in one part");
+  near(tokenPart({ content: "1234567890".repeat(10) }), 100, 110, "digits");
+  near(tokenPart({ content: "\u8def\u7531\u5668".repeat(20) }), 60, 100, "Chinese");
+  near(tokenPart({ content: [{ type: "text", text: prose }] }), 200, 280, "content in a list");
+  near(tokenPart({ reasoning: prose, reasoning_details: [{ type: "reasoning.text", text: prose }] }), 200, 280, "reasoning sent twice");
+  near(tokenPart({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "save", arguments: JSON.stringify({ text: prose }) } }] }), 200, 280, "tool call");
+  near(tokenPart({ content: "a" }) + tokenPart({ content: "a" }, 1), 2, 2, "two choices");
+  near(tokenPart({ content: "" }).repeat(10), 10, 10, "tokens without visible text");
+  near(streamPart({ choices: [0, 1].map((index) => ({ index, delta: { content: "" } })) }), 2, 2, "two choices in one part");
+  near(streamPart({ choices: [{ index: 0, text: prose }] }), 200, 280, "completion format");
+  near('data: {"response":" the","p":"abcdefghijklmnopqrstuvwxyz0123456789"}\n\n'.repeat(50), 50, 70, "Cloudflare format with padding");
+  near(JSON.stringify({ choices: [{ message: { role: "assistant", content: prose } }] }), 200, 280, "a JSON body in place of a stream");
+  near(`data: ${prose}\n\n`, 200, 280, "a line that is no JSON");
+  near("getUserById ".repeat(50), 200, 210, "camelCase"); // get User By Id
+  near(Buffer.from(prose).toString("base64"), 500, 1200, "base64"); // 1,200 characters
+  near("a".repeat(3 * 1024 * 1024), 800000, 1000000, "a line without end");
+  near(": OPENROUTER PROCESSING\n\nevent: ping\nid: 7\nretry: 100\n\n" + DONE, 0, 0, "comments");
+
+  const endless = new StreamMeter();
+  for (let i = 0; i < 30; i += 1) {
+    endless.push(Buffer.alloc(100_000, "a"));
+    assert.ok(endless.held.length <= 1024 * 1024 + 100_000, "a line without end does not fill the memory");
+  }
+
+  // The same count wherever the network cuts the bytes, also inside a letter, and with CRLF.
+  const mixed = [...tokenParts(20), tokenPart({ content: "\u00e9\u8def\ud83d\ude80" }), DONE].join("");
+  for (const size of [1, 7, 100]) assert.equal(count(mixed, size), count(mixed), `pieces of ${size}`);
+  assert.equal(count(mixed.replaceAll("\n\n", "\r\n\r\n")), count(mixed));
+
+  // Usage figures replace the count, wherever and however they come.
+  const ten = tokenParts(10);
+  assert.equal(count(ten.join("") + usagePart(5, 7) + DONE), 7);
+  assert.equal(count(ten.join("") + streamPart({ choices: [], x_groq: { usage: { prompt_tokens: 5, completion_tokens: 7 } } })), 7);
+  assert.equal(count(ten.join("") + usagePart(5, 7, { total_tokens: 112 })), 107, "reasoning only in the total");
+  const growing = ten.map((p, i) => p.replace("}\n\n", `,"usage":{"prompt_tokens":5,"completion_tokens":${i + 1}}}\n\n`));
+  assert.equal(count(growing.join("")), 10, "growing figures");
+  assert.equal(count(growing.slice(0, 4).join("") + tokenPart({ content: "a" }).repeat(3)), 7, "parts after the last figures");
+  for (const useless of [0, null, "?", -3]) assert.ok(count(ten.join("") + usagePart(5, useless, { total_tokens: useless })) >= 10, String(useless));
+  const single = ten.map((p) => p.replace("}\n\n", ',"usage":{"prompt_tokens":5,"completion_tokens":1}}\n\n'));
+  assert.ok(count(single.join("")) >= 10, "figures for each part alone");
+});
+
+test("132. One-token parts are booked at what they are, with and without usage figures, at Cloudflare and other providers", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "nvidia"] });
+  const text = tokenParts(600).join("");
+  const seen = [];
+  const ask = async (model, sends, body = {}) => {
+    seen.length = 0;
+    rig.behave = (_p, _m, b) => (seen.push(b), { events: [text, ...(sends(b) ? [usagePart(1000, 600)] : []), DONE] });
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    assert.equal((await rig.ask(model, { stream: true, tokens: 1000, body })).status, 200);
+    return { entry: rig.audit().at(-1), used: rig.ledger.state.cloudflareNeuronsUsed, received: rig.received };
+  };
+  const GROQ = `groq/${PROVIDERS.groq.models[0].id}`;
+
+  for (const [model, asked] of [[CF_LLAMA, true], [GROQ, true], [NV_GLM, false]]) {
+    const isCf = model === CF_LLAMA;
+    // The provider sends figures if it is asked.
+    const exact = await ask(model, asksUsage);
+    assert.equal(asksUsage(seen[0]), asked, `${model} is ${asked ? "" : "not "}asked for usage figures`);
+    if (asked) assert.deepEqual([exact.entry.tokensIn, exact.entry.tokensOut], [1000, 600], model);
+    assert.equal(exact.received, text + DONE, "the client gets no usage part that it did not ask for");
+    if (isCf) assert.equal(exact.used, neuronsOf(1000, 600));
+
+    // It never sends any.
+    const counted = await ask(model, () => false);
+    assert.ok(counted.entry.tokensOut >= 600 && counted.entry.tokensOut <= 760, `${model}: ${counted.entry.tokensOut} for 600 tokens`);
+    if (isCf) assert.ok(counted.used >= neuronsOf(1000, 600) && counted.used <= neuronsOf(1100, 760), `${counted.used} neurons`);
+    assert.equal(counted.entry.neuronsDelta, counted.used);
+    assert.equal(counted.received, text + DONE);
+
+    // The client asks for them itself.
+    const own = await ask(model, asksUsage, { stream_options: { include_usage: true } });
+    assert.deepEqual([own.entry.tokensIn, own.entry.tokensOut], [1000, 600], model);
+    assert.equal(own.received, text + usagePart(1000, 600) + DONE, "and gets them");
+  }
+
+  // Other stream options stay; a usage part that also carries a choice is passed on.
+  await ask(CF_LLAMA, asksUsage, { stream_options: { include_usage: false, include_obfuscation: false } });
+  assert.deepEqual(seen[0].stream_options, { include_usage: true, include_obfuscation: false });
+  const last = streamPart({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 9, completion_tokens: 600 } });
+  rig.behave = () => ({ events: [text, last, DONE] });
+  await rig.ask(CF_LLAMA, { stream: true });
+  assert.equal(rig.received, text + last + DONE);
+  assert.equal(rig.audit().at(-1).tokensOut, 600);
+
+  // A request that is not streamed is not changed.
+  rig.behave = (_p, _m, b) => (seen.unshift(b), {});
+  await rig.ask(CF_LLAMA);
+  assert.equal(seen[0].stream_options, undefined);
+});
+
+test("133. A stream that breaks off, stalls or loses its client books what was received", async (t) => {
+  const parts = tokenParts(300).join("");
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], streamIdleMs: 300 });
+  const broken = async (model, behaviour, code) => {
+    rig.behave = () => behaviour;
+    rig.clearCooldowns();
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    await askBroken(rig, model, { tokens: 1000 });
+    await until(() => rig.ledger.inflight.size === 0);
+    const entry = rig.audit().at(-1);
+    assert.equal(entry.errorCode, code);
+    assert.equal(rig.ledger.state.cloudflareNeuronsUsed, entry.neuronsDelta);
+    assert.equal(rig.ledger.reservedNeurons, 0);
+    return entry;
+  };
+  for (const [ending, code] of [["cut", "UPSTREAM_STREAM_CUT"], ["stall", "UPSTREAM_STREAM_STALLED"]]) {
+    for (const model of [CF_LLAMA, NV_GLM]) {
+      const entry = await broken(model, { events: [parts], ending }, code);
+      assert.ok(entry.tokensOut >= 300 && entry.tokensOut <= 400, `${model} ${ending}: ${entry.tokensOut} for 300 tokens`);
+      if (model === CF_LLAMA) assert.ok(entry.neuronsDelta >= neuronsOf(1000, 300) && entry.neuronsDelta <= neuronsOf(1100, 400));
+    }
+  }
+  const cached = await broken(CF_LLAMA, { events: [parts], ending: "cut", headers: { "cf-aig-cache-status": "HIT" } }, "UPSTREAM_STREAM_CUT");
+  assert.equal(cached.neuronsDelta, 0, "an answer from the gateway's cache costs nothing");
+  // Half a part at the end still counts; figures that came before the cut are used, plus what came after them.
+  const half = await broken(CF_LLAMA, { events: [parts, tokenPart({ content: " end" }).slice(0, 200)], ending: "cut" }, "UPSTREAM_STREAM_CUT");
+  assert.ok(half.tokensOut > cached.tokensOut && half.tokensOut <= 500, `${half.tokensOut}, without the half ${cached.tokensOut}`);
+  const figures = await broken(CF_LLAMA, { events: [parts, usagePart(1200, 350), tokenPart({ content: "a" })], ending: "cut" }, "UPSTREAM_STREAM_CUT");
+  assert.deepEqual([figures.tokensIn, figures.tokensOut, figures.neuronsDelta], [1200, 351, neuronsOf(1200, 351)]);
+
+  const client = new AbortController();
+  rig.behave = () => ({ events: [parts], ending: "stall" });
+  rig.clearCooldowns();
+  rig.received = "";
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  const pending = rig.ask(CF_LLAMA, { stream: true, tokens: 1000, signal: client.signal }).catch((e) => e);
+  await until(() => rig.received.length === parts.length);
+  client.abort();
+  await pending;
+  await until(() => rig.ledger.inflight.size === 0);
+  const left = rig.audit().at(-1);
+  assert.equal(left.errorCode, "CLIENT_DISCONNECTED");
+  assert.ok(left.tokensOut >= 300 && left.tokensOut <= 400, `${left.tokensOut}`);
+  assert.equal(rig.ledger.state.cloudflareNeuronsUsed, left.neuronsDelta);
+});
+
+test("134. Streams and reservations together: the day's allowance is used, and the 9,500 stop still holds", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"] });
+  const used = () => rig.ledger.state.cloudflareNeuronsUsed;
+  const real = (n) => n * neuronsOf(1000, 700); // 170 neurons a request
+  for (const withUsage of [true, false]) {
+    rig.behave = () => ({ events: [tokenParts(700).join(""), ...(withUsage ? [usagePart(1000, 700)] : []), DONE] });
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    let served = 0;
+    while (served < 99 && (await rig.ask(CF_LLAMA, { stream: true, tokens: 1000, body: { max_tokens: 1500 } })).status === 200) served += 1;
+    // 54 fit by the real figures. By bytes / 16 it was 5.
+    assert.ok(withUsage ? served === 54 : served >= 43 && served < 54, `${served} served, usage figures: ${withUsage}`);
+    assert.ok(used() >= real(served) - 0.01 && used() <= 9500, `${used()} booked, ${real(served)} real`);
+  }
+
+  // The two cases of gfr-v5s, streamed, with answers as long as they are allowed to be.
+  const long = tokenPart({ content: " the" }).repeat(16000);
+  rig.behave = () => ({ events: [long, DONE] });
+  rig.hits.length = 0;
+  rig.ledger.state.cloudflareNeuronsUsed = 8600;
+  assert.equal((await rig.ask(CF_LLAMA, { stream: true, body: { max_tokens: 16000 } })).status, 503);
+  assert.deepEqual([rig.hits.length, used()], [0, 8600]);
+
+  const hold = gate();
+  rig.behave = () => ({ hold: hold.promise, events: [long, DONE] });
+  rig.ledger.state.cloudflareNeuronsUsed = 2400;
+  const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(CF_LLAMA, { stream: true, agent: `r${i}`, body: { max_tokens: 16000 } })));
+  await until(() => rig.hits.length >= 2);
+  hold.open();
+  assert.equal((await all).filter((r) => r.status === 200).length, 2);
+  assert.equal(rig.hits.length, 2);
+  assert.ok(used() >= 2400 + 2 * 16 * 204.805 && used() <= 9500, `${used()} neurons`);
+  assert.equal(rig.ledger.reservedNeurons, 0);
+
+  // A text that counts as more tokens than the request may produce is booked at the limit that was reserved.
+  rig.behave = () => ({ events: [tokenPart({ content: "{}[]();:".repeat(500) }), DONE] });
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  await rig.ask(CF_LLAMA, { stream: true, body: { max_tokens: 1000 } });
+  assert.equal(rig.audit().at(-1).tokensOut, 1000);
+});
+
+test("135. A model that refuses the usage option is asked again without it, and from then on not asked for it", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false });
+  const events = [tokenParts(50).join(""), DONE];
+  const options = [];
+  for (const status of [400, 422]) {
+    for (const model of [CF_LLAMA, "gc-free-patrol"]) {
+      rig.ledger.noStreamUsageOption.clear();
+      options.length = 0;
+      rig.behave = (_p, _m, b) => (options.push(asksUsage(b)), asksUsage(b) ? { status } : { events });
+      for (let i = 0; i < 2; i += 1) {
+        assert.equal((await rig.ask(model, { stream: true })).status, 200, `${status} ${model}`);
+        assert.equal(rig.received, events.join(""));
+      }
+      assert.deepEqual(options, [true, false, false]);
+      assert.equal(rig.ledger.state.modelCooldowns[CF_LLAMA], undefined, "the model is not rested for it");
+      assert.ok(rig.audit().at(-2).failoverTrail.includes(`${CF_LLAMA}:http-${status}-retry-without-usage-option`));
+      assert.equal(rig.ledger.reservedNeurons, 0);
+    }
+  }
+  // A request that is refused either way says nothing about the option.
+  rig.ledger.noStreamUsageOption.clear();
+  options.length = 0;
+  rig.behave = (_p, _m, b) => (options.push(asksUsage(b)), { status: 400 });
+  assert.equal((await rig.ask(CF_LLAMA, { stream: true })).status, 400);
+  assert.deepEqual(options, [true, false]);
+  assert.equal(rig.ledger.noStreamUsageOption.size, 0);
+});
+
+test("136. A paid stream is booked at the price the provider reports, or by its text", async (t) => {
+  const rig = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  const cost = async (events) => {
+    rig.behave = () => ({ events: [...events, DONE] });
+    rig.ledger.state.paidCostUsdToday = 0;
+    assert.equal((await rig.ask("gc-paid-budget", { stream: true, tokens: 1000 })).status, 200);
+    assert.equal(rig.audit().at(-1).costUsd, rig.ledger.state.paidCostUsdToday);
+    return rig.ledger.state.paidCostUsdToday;
+  };
+  assert.equal(await cost([...tokenParts(600), usagePart(1000, 600, { cost: 0.0123 })]), 0.0123);
+  const byTokens = await cost([...tokenParts(600), usagePart(1000, 600)]);
+  const byText = await cost(tokenParts(600));
+  assert.ok(byText >= byTokens && byText <= byTokens * 1.2, `${byText} by text, ${byTokens} by tokens`);
 });
 
 // ---- Requests above the catalogue context limit, and orders when the floor is not met ----

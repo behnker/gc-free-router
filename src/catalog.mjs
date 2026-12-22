@@ -6,6 +6,9 @@ import path from "node:path";
 export const CF_NEURON_DAILY_FREE_LIMIT = 10000;
 export const DEFAULT_CF_NEURON_WATERMARK = 9500; // 95% cutoff prevents Workers Paid overage billing
 
+// streamUsageOption: the provider's pages document stream_options.include_usage, so the router asks for the usage
+// figures of a stream (read 2026-12-22: Cloudflare's schema of glm-4.7-flash, Groq's API reference, Google's OpenAI
+// page). OpenRouter sends them without being asked. For the others no page was found.
 export const PROVIDERS = {
   cloudflare: {
     id: "cloudflare",
@@ -23,6 +26,7 @@ export const PROVIDERS = {
     resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC" },
     supportsCfGateway: true,
     cfGatewaySlug: "workers-ai",
+    streamUsageOption: true,
     buildDirectBaseUrl(env) {
       if (env.GC_MOCK_CLOUDFLARE_BASE_URL) return env.GC_MOCK_CLOUDFLARE_BASE_URL;
       const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
@@ -95,6 +99,7 @@ export const PROVIDERS = {
     resetPolicy: { type: "headers-or-rolling", label: "60s TPM / 24h RPD (live headers)" },
     supportsCfGateway: true,
     cfGatewaySlug: "groq",
+    streamUsageOption: true,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_GROQ_BASE_URL || "https://api.groq.com/openai/v1";
     },
@@ -156,6 +161,7 @@ export const PROVIDERS = {
     resetPolicy: { type: "daily-pt", label: "Daily 00:00 PT (Midnight Pacific)" },
     supportsCfGateway: true,
     cfGatewaySlug: "google-ai-studio",
+    streamUsageOption: true,
     buildDirectBaseUrl(env) {
       return (
         env.GC_MOCK_GOOGLE_BASE_URL ||
