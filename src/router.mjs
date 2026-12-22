@@ -11,7 +11,9 @@ import {
   inferCriticalEligibility,
   isProviderConfigured,
   listAllAllowlistedModels,
+  providerApiKey,
   resolveCandidates,
+  unusedKeyNote,
 } from "./catalog.mjs";
 import {
   formatCountdown,
@@ -113,7 +115,7 @@ function buildUpstreamHeaders(provider, env, useGateway) {
   const headers = {
     "content-type": "application/json",
   };
-  const providerKey = (env[provider.envKey] || "").trim();
+  const providerKey = providerApiKey(provider, env);
   if (providerKey.length > 0) {
     headers.authorization = `Bearer ${providerKey}`;
   }
@@ -297,6 +299,7 @@ export function buildStatusPayload(
       envKey: p.envKey,
       configured: cfg.configured,
       authMode: cfg.mode,
+      keyNote: unusedKeyNote(p, env),
       privacyTier: p.privacyTier,
       trainsOnData: Boolean(p.trainsOnData),
       trainsOnDataBadge:

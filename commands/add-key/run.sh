@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gc freerouter add-key <provider> — Portable hidden-input secret saver for all 11 providers.
+# gc freerouter add-key <provider> — Portable hidden-input secret saver for the providers that need a key.
 # Keys are stored OUTSIDE the repo in ~/.config/kilo/.env (chmod 600) so public clones never touch git.
 
 set -euo pipefail
@@ -22,6 +22,18 @@ if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
 fi
 
 PROVIDER="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+
+# OVHcloud is free only without a key, so a key is neither asked for nor saved.
+if [ "$PROVIDER" = "ovhcloud" ] || [ "$PROVIDER" = "ovh" ]; then
+  cat >&2 <<'EOF'
+No key saved: OVHcloud AI Endpoints is free only WITHOUT a key.
+  Without a key: free, 2 requests per minute per IP and per model. FreeRouter already uses it this way.
+  With a key:    needs a payment method on your OVHcloud project, and requests are billed per token.
+FreeRouter never sends an OVHcloud key. If OVHCLOUD_API_KEY is already set, it is ignored; you can remove it.
+Source: https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-endpoints-getting-started
+EOF
+  exit 1
+fi
 
 mkdir -p "$CFG_DIR"
 chmod 700 "$CFG_DIR"
@@ -139,11 +151,6 @@ case "$PROVIDER" in
     SIGNUP_URL="https://blockrun.ai/"
     VERIFY_URL="https://api.blockrun.ai/v1/models"
     ;;
-  ovhcloud|ovh)
-    ENV_VAR="OVHCLOUD_API_KEY"
-    SIGNUP_URL="https://endpoints.ai.cloud.ovh.net/"
-    VERIFY_URL="https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models"
-    ;;
   openrouter)
     ENV_VAR="OPENROUTER_API_KEY"
     SIGNUP_URL="https://openrouter.ai/settings/keys"
@@ -173,7 +180,7 @@ read -r -s RAW_KEY
 echo ""
 
 CLEAN_KEY="$(printf '%s' "$RAW_KEY" | tr -d '\000-\037\177[:space:]"'\''')"
-if [ "${#CLEAN_KEY}" -eq 0 ] && [ "$ENV_VAR" != "OVHCLOUD_API_KEY" ]; then
+if [ "${#CLEAN_KEY}" -eq 0 ]; then
   echo "ERROR: Empty key entered." >&2
   exit 1
 fi
