@@ -394,6 +394,15 @@ export class Runner {
         response_raw: raw,
       });
 
+      // The router's word for a model that its provider took out of service for now: do not wait for it.
+      if (status === 503) {
+        let error = null;
+        try { error = JSON.parse(raw).error; } catch { /* no details */ }
+        if (error?.code === "MODEL_OUT_OF_SERVICE") {
+          this.used.seconds += seconds;
+          fail(FAILED.unavailable, `model unavailable: HTTP ${status}: ${errorText(error)}`);
+        }
+      }
       if (status === 429 || status === 503) {
         const pause = PAUSES_MS[Math.min(refusals, PAUSES_MS.length - 1)];
         refusals += 1;

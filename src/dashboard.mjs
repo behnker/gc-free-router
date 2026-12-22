@@ -1074,6 +1074,16 @@ let latestData = null;
       return html;
     }
 
+    // One line per model that its provider has taken out of service for now.
+    function renderOutOfService(p, nowMs) {
+      return (p.configured ? p.models || [] : [])
+        .filter((m) => m.outOfServiceUntilMs > nowMs)
+        .map((m) =>
+          '<div class="reset-sub"><span class="badge copper">OUT OF SERVICE</span> <code>' + esc(m.id) +
+          '</code> taken out of service by the provider; asked again in ' + esc(fmtCountdownMs(m.outOfServiceUntilMs, nowMs)) + '</div>'
+        ).join("");
+    }
+
     function renderInflight(inflight, nowMs) {
       const panel = document.getElementById("inflight-panel");
       const dot = document.getElementById("inflight-dot");
@@ -1645,6 +1655,7 @@ let latestData = null;
             esc(p.lastUsedModel) +
             '</code></div>';
         }
+        modelCell += renderOutOfService(p, nowMs);
         const sameRingModel = p.activeCodingModel === p.activePatrolModel;
         if (sameRingModel && p.activeCodingModel) {
           modelCell += '<div class="reset-sub" style="margin-top:4px;">Default: <code>' + esc(p.activeCodingModel) + '</code>' + critSeal + '</div>';
@@ -1694,7 +1705,7 @@ let latestData = null;
               const link = p.signupUrl ? ' <a href="' + esc(p.signupUrl) + '" target="_blank" rel="noopener">Sign up</a>' : '';
               return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">— run <code>gc freerouter add-key ' + esc(p.id) + '</code> to connect' + link + '</span></div>';
             }
-            return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span></div>';
+            return '<div class="provider-group-item"><strong>' + esc(p.name) + '</strong> <span class="reset-sub">' + esc(p.requestsToday || 0) + ' reqs today</span>' + renderOutOfService(p, nowMs) + '</div>';
           }).join("");
           return '<div class="provider-group"><div class="provider-group-title ' + cls + '">' + esc(label) + '</div>' + items + '</div>';
         };

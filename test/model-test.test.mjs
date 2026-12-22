@@ -786,6 +786,20 @@ test("a model its provider took out of service is unavailable, not 'not supporte
   });
 });
 
+test("the router's 503 for a model out of service ends the stage at once, without waiting", async () => {
+  const dir = tmp("out-of-service");
+  const error = { code: "MODEL_OUT_OF_SERVICE", message: 'taken out of service for now (HTTP 400, "DEGRADED")', failoverTrail: ["m:http-400-out-of-service"] };
+  await withRouter((res) => { res.writeHead(503); res.end(JSON.stringify({ error })); }, async (seen) => {
+    await go(dir, ["probes", "analyse"]);
+    assert.equal(seen.length, 2, "one probe and one stage, no retries");
+  });
+  const { status, capability } = resultOf(dir, "probes");
+  assert.equal(status, "model unavailable");
+  assert.ok(Object.values(capability).every((c) => c.supported === null));
+  assert.match(capability.speed.evidence, /HTTP 503: MODEL_OUT_OF_SERVICE taken out of service/);
+  assert.equal(resultOf(dir, "analyse").status, "model unavailable");
+});
+
 test("probes: when even a plain question is refused, nothing is said about what the model can do", async () => {
   for (const code of [400, 404, 500]) {
     await withRouter((res) => { res.writeHead(code, served()); res.end('{"error":{"message":"no"}}'); }, async (seen) => {

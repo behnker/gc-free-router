@@ -22,6 +22,8 @@ import {
   nextUtcMidnightMs,
   MAX_RESET_AHEAD_MS,
   readRetryAfter,
+  OUT_OF_SERVICE_COOLDOWN_SEC,
+  OUT_OF_SERVICE_REASON,
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
@@ -34,6 +36,7 @@ import {
   formatRefusalStep,
   readErrorBody,
   requestQuoteTest,
+  saysOutOfService,
   trailForHeader,
 } from "./refusal.mjs";
 
@@ -358,6 +361,7 @@ export function buildStatusPayload(
         cooldown,
         refusal: ledger.getRefusal(p.id, m.id),
         excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
+        outOfServiceUntilMs: ledger.getOutOfServiceUntilMs(p.id, m.id, nowMs) || null,
       };
     });
     const refusedModels = problems.filter((r) => r.providerId === p.id).length;
@@ -1215,6 +1219,12 @@ export async function handleChatCompletions({
             failoverTrail.push(`${provider.id}/${model.id}:http-400-invalid-key`);
             break;
           }
+          // Not a fault in the request: the same model answers 400 to everything until its provider brings it back.
+          if (saysOutOfService(upstreamResp.status, errText, upstreamBody)) {
+            ledger.markCooldown(provider.id, model.id, OUT_OF_SERVICE_COOLDOWN_SEC, OUT_OF_SERVICE_REASON);
+            failoverTrail.push(`${provider.id}/${model.id}:${OUT_OF_SERVICE_REASON}`);
+            break;
+          }
           // The model may not know the option the router added: ask once more without it.
           if (addsUsage && (upstreamResp.status === 400 || upstreamResp.status === 422) && !clientGone) {
             usageOptionRefused = true;
@@ -1504,13 +1514,23 @@ export async function handleChatCompletions({
     }
   }
 
+  // A model asked for by name that is out of service, found now or by an earlier request: say that, and not that
+  // the free pool is empty.
+  const named = !resolved.isVirtual && ineligibleCriticalSkips === 0 ? resolved.candidates[0] : null;
+  const nowMs = Date.now();
+  const outOfServiceUntilMs = named ? ledger.getOutOfServiceUntilMs(named.provider.id, named.model.id, nowMs) : 0;
+
   const isCriticalRefusal = effectiveTolerance === "critical";
-  const exhaustedCode = isCriticalRefusal
-    ? "CRITICAL_QUALITY_GATE_EXHAUSTED"
-    : "FREE_POOL_EXHAUSTED";
-  const exhaustedMessage = isCriticalRefusal
-    ? `Critical (τ=0) quality gate refused to silently downgrade to a lightweight model: no criticalEligible (frontier / ≥70B high-reasoning) model is currently available for '${requestedModel}' (rejected ${ineligibleCriticalSkips} lightweight candidate(s)).`
-    : "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).";
+  const exhaustedCode = outOfServiceUntilMs
+    ? "MODEL_OUT_OF_SERVICE"
+    : isCriticalRefusal
+      ? "CRITICAL_QUALITY_GATE_EXHAUSTED"
+      : "FREE_POOL_EXHAUSTED";
+  const exhaustedMessage = outOfServiceUntilMs
+    ? `${named.provider.name} has taken '${named.provider.id}/${named.model.id}' out of service for now (HTTP 400, "DEGRADED"). The request itself is not at fault. The router asks this model again in ${formatCountdown(Math.ceil((outOfServiceUntilMs - nowMs) / 1000))}; until then use another model or a gc-free-* ring.`
+    : isCriticalRefusal
+      ? `Critical (τ=0) quality gate refused to silently downgrade to a lightweight model: no criticalEligible (frontier / ≥70B high-reasoning) model is currently available for '${requestedModel}' (rejected ${ineligibleCriticalSkips} lightweight candidate(s)).`
+      : "All $0 free-tier candidates for this capability ring are currently unconfigured, cooling down from rate limits, or at the daily Neuron safety watermark. Paid fallback is strictly disabled ($0 guarantee).";
 
   recordAudit({
     status: "exhausted",
@@ -1531,7 +1551,7 @@ export async function handleChatCompletions({
     JSON.stringify({
       error: {
         message: exhaustedMessage,
-        type: isCriticalRefusal ? "critical_quality_gate_exhausted" : "free_pool_exhausted",
+        type: exhaustedCode.toLowerCase(),
         code: exhaustedCode,
         tolerance: effectiveTolerance,
         rationale: exhaustedMessage,
