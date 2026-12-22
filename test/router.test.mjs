@@ -5223,6 +5223,10 @@ test("124. N4: a limit that ends by itself is no paid plan, and the model is ask
     ["Free requests used up for today. More requires a paid plan", "quota"],
     ["Please upgrade your plan or retry in 3 hours", "quota"],
     ["Your free quota for this model is 0 today", "quota"],
+    ["Free plan limit reached. Upgrade your plan to continue", "quota"],
+    ["You have exceeded your free allowance, more requires a paid plan", "quota"],
+    ["The free tier is busy: upgrade to a paid plan or try again later", "quota"],
+    ["Quota: free tier limit: 0. Please retry in 34.07s", "quota"],
     ["This model requires no paid plan; permission denied for this key", "permission"],
     ["This model does not require a paid plan, permission denied", "permission"],
     ["No paid plan needed, permission denied", "permission"],
@@ -5230,6 +5234,14 @@ test("124. N4: a limit that ends by itself is no paid plan, and the model is ask
     ["This model requires a paid plan", "paid-plan-required"],
     ["This model requires a paid plan. Try again after upgrading", "paid-plan-required"],
     ["Please upgrade your plan to use it", "paid-plan-required"],
+    // "Try again", "retry" and "today" alone do not say that it ends by itself.
+    ["Requires a paid plan. Please upgrade and try again", "paid-plan-required"],
+    ["This model requires a paid plan. Please upgrade and try again.", "paid-plan-required"],
+    ["This model is not available on the free plan. Please upgrade your plan and retry your request.", "paid-plan-required"],
+    ["This model is only available on paid plans. Upgrade today!", "paid-plan-required"],
+    ["Please upgrade your plan and try again", "paid-plan-required"],
+    ["Your free quota for this model is 0. Upgrade today and try again", "paid-plan-required"],
+    ["You exceeded your current quota: free_tier_requests, limit: 0", "paid-plan-required"],
   ];
   for (const [message, kind] of kinds) {
     const r = await describe({ providerId: "groq", body: { error: { message } } });
@@ -6227,6 +6239,81 @@ test("153. D1: a Cloudflare stream that ends after its opening part is booked at
       assert.equal(rig.audit().at(-1).neuronsDelta, used);
     }
   }
+});
+
+test("131. R2: the name of a model is not taken for an id", async () => {
+  const { sanitizeRefusalMessage } = await import("../src/refusal.mjs");
+  const { PROVIDERS } = await import("../src/catalog.mjs");
+  for (const message of [
+    "No such model @cf/zai-org/glm-5.3 or task",
+    "This model was retired, use @cf/zai-org/glm-4.7-flash.",
+  ]) {
+    assert.equal(sanitizeRefusalMessage(message), message);
+  }
+  // The model that was asked keeps its name, also without its maker, after a word that announces an id.
+  for (const [providerId, { models }] of Object.entries(PROVIDERS)) {
+    for (const { id: modelId } of models) {
+      for (const message of [`No such model ${modelId} or task`, `Not for users with ${modelId.split("/").at(-1)}.`]) {
+        assert.equal((await describe({ providerId, modelId, body: { error: { message } } })).message, message);
+      }
+    }
+  }
+  // An id stays hidden, also after a hyphen, as in the name of a header, and beside the model's name.
+  for (const [message, leak] of [
+    ["cf-account-id: ab12cd34ef56 refused", "ab12cd34"],
+    ["x-org/ab12cd34ef56 refused", "ab12cd34"],
+    ["@cf/zai-org/glm-5.3 is off for org ab12cd34ef56", "ab12cd34"],
+  ]) {
+    const r = await describe({ providerId: "cloudflare", modelId: "@cf/zai-org/glm-5.3", body: { error: { message } } });
+    assert.ok(!r.message.includes(leak), r.message);
+  }
+});
+
+test("132. R3: the end of a known key and short or spaced account numbers do not get through", async () => {
+  const env = {
+    GROQ_API_KEY: "gsk-AbCdEf12GhIjKl34QrStUv",
+    ZAI_API_KEY: "Zk4TqW9xLmB2vRt7test", // its end looks like a word
+    CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789ab5018", // its end looks like an error code
+  };
+  for (const [message, leak] of [
+    ["Invalid key ending in StUv", "StUv"],
+    ["Invalid key (rStUv)", "StUv"],
+    ["Invalid key ...QrStUv.", "StUv"],
+    ["Invalid key: 4QrStUv", "StUv"],
+    ["Invalid key that ends with 'test'", "'test'"],
+    ["Invalid key, last 4 characters: test", ": test"],
+    ["Unknown account ending in 5018", "5018"],
+    ["account number: 12345", "12345"],
+    ["Account 12345 is restricted", "12345"],
+    ["customer no. 12345.", "12345"],
+    ["ACCOUNT 1234 5678 9012", "1234|5678|9012"],
+    ["account id 123456 7890 refused", "123456|7890"],
+    ["tenant #12 345 67 refused", "345"],
+  ]) {
+    const r = await describe({ env, body: { error: { message } } });
+    assert.doesNotMatch(r.message, new RegExp(leak), message);
+  }
+  // Ordinary words, codes and amounts stay.
+  for (const message of [
+    "This is a test, error 5018",
+    "AiError: 5018: this account cannot use the model",
+    "Limit per user: 10000 tokens, per account 10 000 requests, per project 50000 input tokens",
+    "Account 5018 plan 12",
+    "Account 12 34 refused",
+    "The organization 20000/day limit",
+  ]) {
+    assert.equal((await describe({ env, body: { error: { message } } })).message, message);
+  }
+  assert.equal((await describe({ env, body: { error: { code: "StUv", message: "m" } } })).code, "redacted");
+});
+
+test("133. N7: naming the model that was asked is no quote of the request", async () => {
+  const { requestQuoteTest } = await import("../src/refusal.mjs");
+  const quotesRequest = requestQuoteTest([{ role: "user", content: "Is openai/gpt-oss-120b good at this?" }]);
+  const message = 'The model "openai/gpt-oss-120b" is not enabled here';
+  const ask = (modelId) => describe({ providerId: "groq", modelId, quotesRequest, body: { error: { message } } });
+  assert.equal((await ask("openai/gpt-oss-120b")).message, message);
+  assert.equal((await ask("openai/gpt-oss-20b")).messageLeftOut, true);
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
