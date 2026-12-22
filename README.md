@@ -92,9 +92,11 @@ Open `http://127.0.0.1:4010/` in any browser. Four pages answer one question eac
 
 Every number comes from the audit log, the quota ledger, the catalogue and this machine's model tests. A number that is not recorded reads "not known".
 
-The Models page calls a model better only when it beat the model used now on tests both took, even comparing its worst run with the other's best. It must also be free to try now, fit the job's requests and not train on your data. Results that differ between runs show their range. Provisional results, measured before a test's scoring was corrected, are shown but never count. The gold button is only for a model that doesn't train on your data; one the page offered goes away when it is no longer recommended.
+The Models page calls a model better only when it beat the model used now on tests both took, even comparing its worst run with the other's best. It must also be free to try now, fit the job's requests and not train on your data. Results that differ between runs show their range. Provisional results, measured before a test's scoring was corrected, are shown but never count. The gold button is only for a model that doesn't train on your data; one the page offered, on Overview too, goes away when it is no longer recommended.
 
-The Providers page gives every resting model its own wait and reason, and names the models a provider has taken out of service. One model's wait is never shown as the provider's.
+A free model that the router stopped because an answer cost money is never recommended and can't be picked. The top bar warns on every page, and its provider's tile says how much it cost, when, and the `gc freerouter clear-refusals` command that brings it back.
+
+The Providers page gives every resting model its own wait and reason (rests under a minute only in the tile's model list), and names the models a provider has taken out of service. One model's wait is never shown as the provider's.
 
 - `GET /v1/cockpit`: the data behind the four pages.
 - `GET /v1/role-models`, `POST /v1/role-models` with `{"role":"boot","model":"<provider>/<model>"}`, `DELETE /v1/role-models?role=boot`: the free model to try first for a role (`mayor`, `builders`, `reviewers`, `watchers`, `deacon`, `boot`, `dogs`). Changes need `X-GC-Local-Admin: 1` and come only from the router's own page or a program on this machine; anything else gets 403. It applies to `gc-free-coding`, `gc-free-patrol`, their private versions and `gc-critical`, not to `gc-free-dgk` or an exact model. Privacy, quality, cooldown and size checks still apply, and the usual order follows when the model cannot answer. Stored in `~/.config/kilo/freerouter-role-models.json`.

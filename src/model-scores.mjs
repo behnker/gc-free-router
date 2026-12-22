@@ -30,6 +30,11 @@ const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const PROVISIONAL = {
   "run-2026-12-21T23-53-19-331Z": ["design", "build", "test", "video"],
 };
+// When the corrected scoring reached main (6f311a9). In such a run, a stage measured again after it (--resume), or whose
+// saved answer was checked again after it (recheck, which keeps recorded_at), is settled. Without a date it is not.
+const SCORING_CORRECTED_MS = Date.parse("2026-12-22T12:32:36Z");
+const isProvisional = (runId, stage, r) =>
+  (PROVISIONAL[runId] || []).includes(stage) && !(Date.parse(r.checked_at || r.recorded_at) >= SCORING_CORRECTED_MS);
 
 // Every valid score per model and stage over all runs. `score` is the newest; `low`, `high` and `runs` say how far
 // the runs differ. A provisional score only stands where there is no other.
@@ -51,7 +56,7 @@ export function mergeScores(runs) {
           continue;
         }
         scoredHere += 1;
-        const provisional = (PROVISIONAL[run.run_id] || []).includes(stage);
+        const provisional = isProvisional(run.run_id, stage, r);
         (found[stage] ||= []).push({ score: r.score, at, provisional });
       }
       const speed = m.capability && m.capability.speed;

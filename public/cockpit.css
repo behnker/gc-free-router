@@ -154,6 +154,9 @@ body {
 .fr-waits li { display: flex; gap: var(--gc-space-2); align-items: flex-start; min-width: 0; }
 .fr-waits li > span { min-width: 0; }
 .fr-waits .gc-icon { flex: none; margin-top: 2px; }
+.fr-stops { color: var(--gc-text); }
+.fr-stops .gc-icon { color: var(--gc-danger); }
+.fr-stops .gc-code { overflow-wrap: anywhere; }
 .fr-empty-group { margin: 0; padding: var(--gc-space-3); border: 1px dashed var(--gc-border); border-radius: var(--gc-radius-sm); color: var(--gc-text-muted); font-size: var(--gc-font-size-sm); }
 
 /* More */
