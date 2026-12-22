@@ -31,5 +31,6 @@ gc freerouter status                 # Live 10-provider quota, cooldown & Neuron
 gc freerouter doctor --probe         # Check 0600 secrets, $0 policy & live reachability
 gc freerouter models --ring patrol   # Inspect verified $0 allowlisted models
 gc freerouter add-key groq           # Save a provider key via hidden terminal prompt
+gc freerouter clear-refusals groq    # Try a refused provider's models again after the cause is solved
 gc freerouter serve --daemon         # Start background proxy on 127.0.0.1:4010
 ```

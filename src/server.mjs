@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline, Readable } from "node:stream";
 import { AccountsTelemetryCache, saveSubscriptionCalibration } from "./accounts.mjs";
+import { PROVIDERS } from "./catalog.mjs";
 import {
   AuditStore,
   DEFAULT_AUDIT_FILE,
@@ -57,6 +58,19 @@ async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   }
   const rawBody = Buffer.concat(chunks).toString("utf8");
   return JSON.parse(rawBody || "{}");
+}
+
+// What a clear request asks for, or null when it is not exactly one of the three forms: a wrong field name must not
+// clear everything.
+function clearRefusalsTarget(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const fields = Object.keys(body).sort().join();
+  if (fields === "all") return body.all === true ? { all: true } : null;
+  if (fields !== "providerId" && fields !== "modelId,providerId") return null;
+  const { providerId, modelId } = body;
+  if (typeof providerId !== "string" || !Object.hasOwn(PROVIDERS, providerId)) return null;
+  if (fields !== "providerId" && (typeof modelId !== "string" || !modelId)) return null;
+  return { providerId, modelId };
 }
 
 export function createRouterServer(options = {}) {
@@ -131,7 +145,7 @@ export function createRouterServer(options = {}) {
     const pathname = urlContext.pathname;
     const env = loadEnv(envFilePath, envOverrides);
 
-    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/");
+    const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/") || pathname === "/v1/refusals/clear";
     if (!isLocalAdminRoute) {
       res.setHeader("access-control-allow-origin", "*");
       res.setHeader(
@@ -161,7 +175,7 @@ export function createRouterServer(options = {}) {
 
       if (req.method === "GET" && pathname === "/health") {
         const payload = {
-          ...buildStatusPayload(env, ledger),
+          ...buildStatusPayload(env, ledger, Date.now(), null, { discoveryStore }),
           version: VERSION,
           localAi: localAiSupervisor.getStatus(),
         };
@@ -246,7 +260,7 @@ export function createRouterServer(options = {}) {
         const accountsSnap = accountsCache
           ? await accountsCache.getSnapshot(env, false)
           : null;
-        const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+        const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap, { discoveryStore });
         const proj = url.searchParams.get("project") || "";
         const projPolicy = proj ? policyStore.getPolicy(proj) : null;
         const rec = recommendModels({
@@ -383,6 +397,7 @@ export function createRouterServer(options = {}) {
           projectPolicies: policyStore.listAll(),
           auditSummary: auditQuick,
           discoveryLastSyncedAt: discoveryStore.state.lastSyncedAt,
+          discoveryStore,
         });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(payload, null, 2));
@@ -435,6 +450,44 @@ export function createRouterServer(options = {}) {
         const evicted = await localAiSupervisor.evictForHeavySlot(Number(body.needMib || 4096));
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ...evicted, status: localAiSupervisor.getStatus() }, null, 2));
+        return;
+      }
+
+      // For `gc freerouter clear-refusals` and `add-key`: this process holds the ledger, so an edit of the file is lost.
+      if (req.method === "POST" && pathname === "/v1/refusals/clear") {
+        const remote = req.socket?.remoteAddress || "";
+        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "forbidden_admin_origin",
+                message: "Clearing refusals requires a loopback caller without browser Origin and with X-GC-Local-Admin: 1.",
+              },
+            })
+          );
+          return;
+        }
+        const target = await readJsonBody(req).then(clearRefusalsTarget, (err) => {
+          if (err.statusCode) throw err; // too large
+          return null; // not JSON
+        });
+        if (!target) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: "invalid_clear_request",
+                message: 'Nothing was cleared. Send {"providerId": "..."}, {"providerId": "...", "modelId": "..."} or {"all": true}, with a known provider.',
+              },
+            })
+          );
+          return;
+        }
+        const cleared = ledger.clearRefusals(target);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, cleared }, null, 2));
         return;
       }
 
@@ -609,6 +662,7 @@ export function createRouterServer(options = {}) {
           discoveryStore,
           timeoutMs,
           streamIdleMs: options.streamIdleMs,
+          refusalReadBudgetMs: options.refusalReadBudgetMs,
           spreadState,
         });
         return;

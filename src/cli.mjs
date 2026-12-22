@@ -80,7 +80,7 @@ async function runStatus() {
     const accountsSnap = await new AccountsTelemetryCache().getSnapshot(env);
     payload = payload
       ? { ...payload, accounts: accountsSnap }
-      : buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+      : buildStatusPayload(env, ledger, Date.now(), accountsSnap, { discoveryStore: new ModelDiscoveryStore() });
   }
   const output = {
     daemon: {
@@ -118,7 +118,7 @@ async function runStatus() {
     `CF Gateway:   ${
       output.cloudflare.gatewayRoutingReady
         ? `READY (${output.cloudflare.gatewayId})`
-        : "DIRECT MODE (run save-cloudflare-key to activate gas-city-gw edge caching)"
+        : "DIRECT MODE (run: gc freerouter add-key cloudflare, to activate gas-city-gw edge caching)"
     }`
   );
   console.log(
@@ -205,6 +205,8 @@ async function runStatus() {
     if (p.configured) {
       if (p.quotaExhaustedUntilReset) {
         stateStr = "DAILY CAP HIT";
+      } else if (p.needsAction) {
+        stateStr = `REFUSED ${p.refusedModels}/${p.models.length}`;
       } else if (p.cooldownRemainingSec > 0) {
         stateStr = `COOLDOWN ${p.nextResetHuman}`;
       } else {
@@ -223,6 +225,32 @@ async function runStatus() {
     if (p.keyNote) console.log(`  ${p.keyNote}`);
   }
   console.log("(* = model actively used in recent requests; 'NO' = private-safe zero-train endpoint)");
+  printProblemsToSolve(output.problemsToSolve);
+}
+
+// One block per refused model: what the provider said, and what to do. It does not end by waiting.
+function describeProblem(r) {
+  const code = r.code ? ` code ${r.code}` : "";
+  const via = r.viaGateway ? " via AI Gateway" : "";
+  const msg = r.message ? ` "${r.message}"` : "";
+  return {
+    head: `${r.compositeId}: HTTP ${r.status}${code}${via} (${r.kind})${msg}`,
+    seen: `seen ${r.count}x, last ${r.lastAt}${r.excludedFromFreeRings ? "; left out of the free rings" : ""}`,
+    hint: r.hint,
+  };
+}
+
+function printProblemsToSolve(problems) {
+  if (!Array.isArray(problems) || problems.length === 0) return;
+  console.log("");
+  console.log(`PROBLEMS TO SOLVE (${problems.length} refused model${problems.length === 1 ? "" : "s"}; these do not end by waiting):`);
+  for (const r of problems) {
+    const d = describeProblem(r);
+    console.log(`  ! ${d.head}`);
+    console.log(`      ${d.seen}`);
+    console.log(`      what to do: ${d.hint}`);
+  }
+  console.log("When one is solved, 'gc freerouter clear-refusals <provider>' makes the router try it again at once.");
 }
 
 async function runModels() {
@@ -314,6 +342,24 @@ async function runDoctor() {
   }
 
   const daemon = await fetchDaemonStatus(daemonPort);
+  const problems = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)
+    ? daemon.payload.problemsToSolve
+    : buildStatusPayload(env, new QuotaLedger(DEFAULT_LEDGER_FILE), Date.now(), null, {
+        discoveryStore: new ModelDiscoveryStore(),
+      }).problemsToSolve;
+  checks.push({
+    name: "provider-refusals",
+    ok: problems.length === 0,
+    detail:
+      problems.length === 0
+        ? "no provider refuses a model (HTTP 401/402/403/404)"
+        : problems
+            .map((r) => {
+              const d = describeProblem(r);
+              return `${d.head}; ${d.seen}; what to do: ${d.hint}`;
+            })
+            .join("\n    "),
+  });
   checks.push({
     name: "local-daemon",
     ok: true,
@@ -427,7 +473,9 @@ async function runRecommend() {
   const env = loadEnv(DEFAULT_ENV_FILE);
   const ledger = new QuotaLedger(DEFAULT_LEDGER_FILE);
   const accountsSnap = await new AccountsTelemetryCache().getSnapshot(env);
-  const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap);
+  const statusSnap = buildStatusPayload(env, ledger, Date.now(), accountsSnap, {
+    discoveryStore: new ModelDiscoveryStore(),
+  });
   const policyStore = new ProjectPolicyStore(DEFAULT_POLICIES_FILE);
   const projPolicy = project ? policyStore.getPolicy(project) : null;
 
@@ -812,6 +860,52 @@ async function runCalibrate() {
   else console.log(`Calibrated ${provider} (${cal.buckets.map((b) => `${b.name}: ${b.usedPct == null ? "unknown" : b.usedPct + "% used"}`).join(" | ")})`);
 }
 
+// Forgets why a provider refused its models, so that the rings try them again at once.
+async function runClearRefusals() {
+  const target = rest.find((a, i) => !a.startsWith("-") && rest[i - 1] !== "--port") || "";
+  const slash = target.indexOf("/");
+  const providerId = slash > 0 ? target.slice(0, slash) : target || null;
+  const modelId = slash > 0 ? target.slice(slash + 1) : null;
+  if (Boolean(target) === rest.includes("--all") || modelId === "" || (providerId && !PROVIDERS[providerId])) {
+    if (providerId && !PROVIDERS[providerId]) {
+      console.error(`error: unknown provider '${providerId}' (known: ${Object.keys(PROVIDERS).join(", ")})`);
+    }
+    console.error("Usage: gc freerouter clear-refusals <provider> | <provider>/<model> | --all [--json]");
+    process.exit(2);
+  }
+
+  const request = !providerId ? { all: true } : modelId ? { providerId, modelId } : { providerId };
+  let cleared;
+  let resp = null;
+  try {
+    resp = await fetch(`http://127.0.0.1:${daemonPort}/v1/refusals/clear`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    if (err?.cause?.code !== "ECONNREFUSED") {
+      console.error(`error: the router on port ${daemonPort} did not answer (${err.message}); nothing was cleared`);
+      process.exit(1);
+    }
+  }
+  if (!resp) {
+    // No router is running: change the file it will read when it starts.
+    cleared = new QuotaLedger(DEFAULT_LEDGER_FILE).clearRefusals(request);
+  } else if (resp.ok) {
+    cleared = (await resp.json()).cleared;
+  } else {
+    console.error(
+      `error: the router on port ${daemonPort} answered HTTP ${resp.status}; nothing was cleared. If it is an older version, restart it and try again`
+    );
+    process.exit(1);
+  }
+  if (wantJson) console.log(JSON.stringify({ ok: true, cleared }, null, 2));
+  else if (cleared.length === 0) console.log(`No refusal to clear for ${target || "any provider"}.`);
+  else console.log(`Cleared ${cleared.length} refusal${cleared.length === 1 ? "" : "s"}; the router tries again: ${cleared.join(", ")}`);
+}
+
 if (subcmd === "status") {
   await runStatus();
 } else if (subcmd === "models") {
@@ -838,9 +932,11 @@ if (subcmd === "status") {
   await runBenchmark();
 } else if (subcmd === "calibrate") {
   await runCalibrate();
+} else if (subcmd === "clear-refusals") {
+  await runClearRefusals();
 } else {
   console.error(
-    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate> [--json]"
+    "Usage: node src/cli.mjs <status|models|doctor|audit|recommend|project-policy|sync-models|add-model|collections|model-guide|dream-team|benchmark|calibrate|clear-refusals> [--json]"
   );
   process.exit(2);
 }

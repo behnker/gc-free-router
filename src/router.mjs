@@ -13,6 +13,7 @@ import {
   listAllAllowlistedModels,
   providerApiKey,
   resolveCandidates,
+  syncCustomModelsIntoCatalog,
   unusedKeyNote,
 } from "./catalog.mjs";
 import {
@@ -23,6 +24,16 @@ import {
 } from "./ledger.mjs";
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
+import {
+  MAX_BODY_WAIT_MS,
+  REFUSAL_READ_BUDGET_MS,
+  REFUSAL_STATUSES,
+  describeRefusal,
+  formatRefusalStep,
+  readErrorBody,
+  requestQuoteTest,
+  trailForHeader,
+} from "./refusal.mjs";
 
 function sanitizeHeaderAscii(value) {
   return String(value || "")
@@ -259,6 +270,17 @@ export function buildStatusPayload(
   const utcResetMs = nextUtcMidnightMs(nowMs);
   const utcResetSec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
   const cfCapReached = ledger.state.cloudflareNeuronsUsed >= watermark;
+  // A refusal is a problem only while the router can still use the model: the provider has a key, and the
+  // model is in the catalogue and not retired. (Any OpenRouter model may be asked for when a paid cap is set.)
+  const isStillUsed = ({ providerId, modelId }) => {
+    const p = PROVIDERS[providerId];
+    if (!p || !isProviderConfigured(p, env).configured) return false;
+    if (extras.discoveryStore?.isRetiredUpstream(providerId, modelId)) return false;
+    return p.models.some((m) => m.id === modelId) || (providerId === "openrouter" && dailyPaidCap > 0);
+  };
+  const refusals = ledger.listRefusals({ needsActionOnly: true });
+  if (refusals.length > 0) syncCustomModelsIntoCatalog(); // the operator's own models are current models too
+  const problems = refusals.filter(isStillUsed);
 
   const providers = Object.values(PROVIDERS).map((p) => {
     const cfg = isProviderConfigured(p, env);
@@ -272,8 +294,11 @@ export function buildStatusPayload(
         tierClass: m.tierClass || "standard",
         criticalEligible: Boolean(m.criticalEligible),
         cooldownSec: p.id === "cloudflare" && cfCapReached ? Math.max(cd, utcResetSec) : cd,
+        refusal: ledger.getRefusal(p.id, m.id),
+        excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
       };
     });
+    const refusedModels = problems.filter((r) => r.providerId === p.id).length;
     const activeCooldownMin =
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
@@ -321,6 +346,9 @@ export function buildStatusPayload(
       cooldownRemainingSec: activeCooldownMin,
       quotaExhaustedUntilReset: p.id === "cloudflare" && cfCapReached,
       lastCooldownReason: pState.lastCooldownReason || null,
+      // Refusals that do not end by themselves: a problem to solve, not a rest.
+      needsAction: refusedModels > 0,
+      refusedModels,
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
@@ -381,6 +409,20 @@ export function buildStatusPayload(
     auditSummary: extras.auditSummary || null,
     discoveryLastSyncedAt: extras.discoveryLastSyncedAt || null,
     providers,
+    problemsToSolve: problems.map((r) => ({
+      compositeId: r.compositeId,
+      providerId: r.providerId,
+      status: r.status,
+      code: r.code,
+      message: r.message,
+      kind: r.kind,
+      viaGateway: r.viaGateway,
+      excludedFromFreeRings: ledger.isExcludedFromFreeRings(r.providerId, r.modelId, nowMs),
+      hint: r.hint,
+      count: r.count,
+      firstAt: r.firstAt,
+      lastAt: r.lastAt,
+    })),
     recentEvents: ledger.state.recentEvents.slice(-15),
   };
 }
@@ -398,6 +440,7 @@ export async function handleChatCompletions({
   discoveryStore = null,
   timeoutMs = 45000,
   streamIdleMs = 300000, // same as the limit fetch() already applies between two chunks
+  refusalReadBudgetMs = REFUSAL_READ_BUDGET_MS,
   spreadState = null,
 }) {
   const startedAtMs = Date.now();
@@ -530,6 +573,26 @@ export async function handleChatCompletions({
   });
   let ineligibleCriticalSkips = 0;
 
+  // The provider's own reason for a 401/402/403/404: never a key, an account id or the user's text.
+  const quotesRequest = requestQuoteTest(body.messages);
+  let refusalReadMsLeft = refusalReadBudgetMs;
+  const readRefusal = async (upstreamResp, controller, provider, model, viaGateway) => {
+    const startedMs = performance.now();
+    const waitMs = Math.min(MAX_BODY_WAIT_MS, refusalReadMsLeft);
+    const errorBody = await readErrorBody(upstreamResp, controller, { waitMs });
+    refusalReadMsLeft -= performance.now() - startedMs;
+    return describeRefusal({
+      status: upstreamResp.status,
+      bodyText: errorBody.text,
+      bodyComplete: errorBody.complete,
+      env,
+      providerId: provider.id,
+      modelId: model.id,
+      viaGateway,
+      quotesRequest,
+    });
+  };
+
   let candidateList = resolved.candidates;
   if (resolved.isVirtual && effectiveTolerance === "strict") {
     const strong = candidateList.filter((c) => (c.model.tierClass || "standard") !== "fast");
@@ -573,6 +636,14 @@ export async function handleChatCompletions({
       discoveryStore.isRetiredUpstream(provider.id, model.id)
     ) {
       return "skipped(retired-upstream)";
+    }
+    // A model that needs a paid plan has left the free rings; asking for it by name still tries it.
+    if (
+      !isPaid &&
+      resolved.isVirtual &&
+      ledger.isExcludedFromFreeRings(provider.id, model.id, Date.now())
+    ) {
+      return "skipped(paid-plan-required)";
     }
     const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, Date.now());
     if (cdSec > 0) {
@@ -946,8 +1017,9 @@ export async function handleChatCompletions({
             (upstreamResp.status === 401 && provider.id !== "cloudflare"))
         ) {
           ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+          const gwRefusal = await readRefusal(upstreamResp, controller, provider, model, true);
           failoverTrail.push(
-            `${provider.id}/cf-gateway:http-${upstreamResp.status}-fallback-direct`
+            `${provider.id}/cf-gateway:${formatRefusalStep(gwRefusal)}-fallback-direct`
           );
           continue;
         }
@@ -992,21 +1064,27 @@ export async function handleChatCompletions({
           break;
         }
 
-        if (
-          upstreamResp.status >= 500 ||
-          upstreamResp.status === 401 ||
-          upstreamResp.status === 402 ||
-          upstreamResp.status === 403 ||
-          upstreamResp.status === 404
-        ) {
-          const coolSec = upstreamResp.status >= 500 ? 30 : 300;
+        if (upstreamResp.status >= 500) {
+          ledger.markCooldown(provider.id, model.id, 30, `http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          break;
+        }
+
+        if (REFUSAL_STATUSES.has(upstreamResp.status)) {
+          const refusal = await readRefusal(upstreamResp, controller, provider, model, useGateway);
+          if (clientGone) {
+            // The body was cut on this side: what it says is not the provider's reason.
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            return;
+          }
+          ledger.recordRefusal(provider.id, model.id, refusal);
           ledger.markCooldown(
             provider.id,
             model.id,
-            coolSec,
-            `http-${upstreamResp.status}`
+            300,
+            `http-${upstreamResp.status}${refusal.code ? `-code-${refusal.code}` : ""}:${refusal.kind}`
           );
-          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:${formatRefusalStep(refusal)}`);
           break;
         }
 
@@ -1101,7 +1179,7 @@ export async function handleChatCompletions({
           "x-gc-cost-usd": "0.000000",
         };
         if (failoverTrail.length > 0) {
-          commonOutHeaders["x-gc-failover-trail"] = failoverTrail.join(" -> ").slice(0, 512);
+          commonOutHeaders["x-gc-failover-trail"] = trailForHeader(failoverTrail);
         }
 
         if (isStream && upstreamResp.body) {

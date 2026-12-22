@@ -40,6 +40,9 @@ gc freerouter add-key cloudflare   # Verifies Workers AI + AI Gateway & creates 
 gc freerouter add-key groq
 gc freerouter add-key google
 gc freerouter add-key nvidia
+
+# 'status' lists refused models under PROBLEMS TO SOLVE. After you solve one (add-key does this by itself):
+gc freerouter clear-refusals cloudflare
 ```
 
 ---
