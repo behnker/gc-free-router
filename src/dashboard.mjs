@@ -1645,6 +1645,7 @@ let latestData = null;
           "<td>" +
             "<a href=\\"" + esc(p.signupUrl) + "\\" target=\\"_blank\\" rel=\\"noopener\\"><strong>" + esc(p.name) + "</strong></a>" +
             "<div class=\\"reset-sub\\" style=\\"margin-top:3px;\\"><code>" + esc(p.authMode) + "</code> • " + esc(p.freeQuotaSummary) + "</div>" +
+            (p.keyNote ? "<div class=\\"reset-sub\\">" + esc(p.keyNote) + "</div>" : "") +
           "</td>" +
           "<td>" + modelCell + "</td>" +
           "<td>" + trainCell + "</td>" +

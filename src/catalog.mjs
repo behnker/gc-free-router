@@ -555,7 +555,9 @@ export const PROVIDERS = {
     spreadWeight: 1,
     signupUrl: "https://endpoints.ai.cloud.ovh.net/",
     envKey: "OVHCLOUD_API_KEY",
-    keylessAllowed: true, // Anonymous "" free sandbox tier works with zero signup!
+    keylessAllowed: true, // Free only without a key (2 requests per minute, per IP and per model)
+    // A key needs a payment method and its requests are billed per token, so it is never sent (gfr-j2y).
+    keyUnusedNote: "key present, not used: OVHcloud bills requests made with a key",
     privacyTier: "private-safe",
     trainsOnData: false,
     trainsOnDataBadge: "NO (EU Zero-Retain)",
@@ -880,6 +882,19 @@ export function listAllAllowlistedModels() {
   return entries;
 }
 
+// The key to send to this provider, or "" for none. Every request to a provider takes its key from here,
+// so a provider that bills requests made with a key (keyUnusedNote) is always called without one.
+export function providerApiKey(provider, env) {
+  if (provider.keyUnusedNote) return "";
+  return (env[provider.envKey] || "").trim();
+}
+
+// Says that a key is set but deliberately not used, or null.
+export function unusedKeyNote(provider, env) {
+  if (!provider.keyUnusedNote) return null;
+  return (env[provider.envKey] || "").trim() ? provider.keyUnusedNote : null;
+}
+
 export function isProviderConfigured(provider, env) {
   if (provider.id === "cloudflare") {
     const key = (env.CLOUDFLARE_API_TOKEN || "").trim();
@@ -889,8 +904,7 @@ export function isProviderConfigured(provider, env) {
     }
     return { configured: false, mode: key.length > 0 ? "missing-acct-id" : "missing" };
   }
-  const key = (env[provider.envKey] || "").trim();
-  if (key.length > 0) return { configured: true, mode: "api-key" };
+  if (providerApiKey(provider, env)) return { configured: true, mode: "api-key" };
   if (provider.keylessAllowed) return { configured: true, mode: "keyless" };
   return { configured: false, mode: "missing" };
 }
