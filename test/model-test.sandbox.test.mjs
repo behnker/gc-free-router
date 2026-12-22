@@ -13,15 +13,15 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CHROME_FLAGS, PROFILE_PREFIX, TimeLimit, launchBrowser, removeStaleProfiles, requestAllowed } from "../src/model-test/chrome.mjs";
-import { buildTools, bundleInputsOutside, checkPage, ensureToolchain, importAllowed, importsOf, lockMismatch, rustBanned, scoreBuild } from "../src/model-test/build.mjs";
+import { buildToolProblem, buildTools, bundleInputsOutside, checkPage, ensureToolchain, importAllowed, importsOf, lockMismatch, rustBanned, scoreBuild } from "../src/model-test/build.mjs";
 import { jsCode } from "../src/model-test/lex.mjs";
 import { solidPng, decodePng } from "../src/model-test/png.mjs";
 import { boxArgs, boxAvailable, plainEnv } from "../src/model-test/sandbox.mjs";
 import { STRICT_CSP, serveFolder } from "../src/model-test/serve.mjs";
 import { loadFixture } from "../src/model-test/stages.mjs";
-import { RUNS_PER_VERSION, buildTestPrompt, checkTestStage, disguise, readFixtureFile, runOneTest, runPassed, scoreTestStage, tapCounts, testCodeProblems, testToolProblem } from "../src/model-test/testing.mjs";
+import { RUNS_PER_VERSION, WELL_INSIDE, buildTestPrompt, checkTestStage, disguise, readFixtureFile, runOneTest, runPassed, scoreTestStage, tapCounts, testCodeProblems, testToolProblem } from "../src/model-test/testing.mjs";
 import { findCargo, findChrome, findFfmpeg, keptOutput, run, runSandboxedNode, runSandboxedPair } from "../src/model-test/tools.mjs";
-import { FRAME_LIMIT_MS, VIDEO_CSP, checkVideo, fontProblems, layoutProblems, renderVideo, scoreVideo, textContrast, tooSlow, videoToolProblem } from "../src/model-test/video.mjs";
+import { FRAME_LIMIT_MS, VIDEO_CSP, checkVideo, fontProblems, hostRendersKnownGood, layoutProblems, renderVideo, scoreVideo, textContrast, tooSlow, videoToolProblem } from "../src/model-test/video.mjs";
 import { Objects } from "../src/model-test/apart/link.mjs";
 import { withoutHome } from "../src/model-test/report.mjs";
 
@@ -228,6 +228,33 @@ test("box: a box that could not be made is told apart from a program that failed
   assert.equal(none.boxMissing, true);
   assert.doesNotMatch(none.out, /ran/);
   assert.match(none.err, /^the sandbox did not start: /);
+});
+
+test("box: tests whose module got no box are told apart from tests that failed", { skip: noBox }, async () => {
+  const dir = tmp("helper-box");
+  fs.writeFileSync(path.join(dir, "main.mjs"), 'import fs from "node:fs";\nconst end = () => setTimeout(() => console.log("ended"), 1000);\nfs.createReadStream(null, { fd: 4 }).on("error", end).on("end", end).resume();\n');
+  fs.writeFileSync(path.join(dir, "helper.mjs"), "");
+  // a file cannot be the folder of a box, so that box is never made
+  const r = await runSandboxedPair({ dir, args: ["main.mjs"] }, { dir: path.join(dir, "helper.mjs"), args: ["helper.mjs"] });
+  assert.match(r.out, /ended/);
+  assert.deepEqual([r.code, r.boxMissing], [0, true]);
+  assert.match(r.helperErr, /the sandbox did not start/);
+  const fine = await runSandboxedPair({ dir, args: ["main.mjs"] }, { dir, args: ["helper.mjs"] });
+  assert.deepEqual([fine.code, fine.boxMissing], [0, undefined]);
+});
+
+test("build in the box: tsc, esbuild or cargo without a box is no build error, and the answer waits", { skip: noBox }, async () => {
+  const file = path.join(tmp("no-build-box"), "a-file");
+  fs.writeFileSync(file, "");
+  const checks = {};
+  for (const [name, tool] of [["tsc", "runTsc"], ["bundle", "runBundle"], ["cargo", "runCargo"]]) {
+    if (name === "cargo" && !cargo) continue;
+    const r = await buildTools[tool](file, fx("build"));
+    assert.equal(r.ok, false, name);
+    assert.match(r.tool_missing || "", /the sandbox did not start/, name);
+    checks[name] = r;
+    assert.match(buildToolProblem({ [name]: r }) || "", new RegExp(`^${name}: the sandbox did not start`), name);
+  }
 });
 
 test("box: the module's process ends with the tests, also when it does not want to", { skip: noBox }, async () => {
@@ -665,6 +692,42 @@ test("test stage: a run on a fault version that was cut off or never started is 
   assert.ok(testToolProblem((await staged((v) => (v === "hidden-unchanged-on-fix" ? { ...NO_REPORT, code: 1, boxMissing: true } : {}))).checks), "no box for a hidden test");
 });
 
+test("test stage: tests that a fault makes endless do not catch it, and the answer is scored", async () => {
+  const LIMIT = fx("test").limits.seconds_per_test_run * 1000;
+  const run = (ref, fault1) => staged((v, n) => (v === "reference" ? { ms: ref[n] } : v === "fault1" ? fault1(n) : v.startsWith("fault") ? FAIL : {}));
+  const cut = { ...CUT, ms: LIMIT };
+  const { checks, r } = await run([900, LIMIT * WELL_INSIDE], () => cut);
+  assert.equal(testToolProblem(checks), null);
+  assert.equal(r.score, 90);
+  assert.deepEqual(CAUGHT.map((item) => pointsOf(r, item)), [0, 10, 10]);
+  assert.match(itemOf(r, "fault1_caught").reason, /stopped after the time limit/);
+  // anything that may be the host's doing is still set aside
+  for (const [why, ref, fault1] of [
+    ["one slow reference run", [900, LIMIT * WELL_INSIDE + 1], () => cut],
+    ["reference runs of unknown length", [undefined, undefined], () => cut],
+    ["the two runs differ", [900, 900], (n) => (n ? cut : FAIL)],
+    ["one run ended by a signal", [900, 900], (n) => (n ? cut : { ...NO_REPORT, code: 137 })],
+    ["no box within the time limit", [900, 900], () => ({ ...cut, boxMissing: true })],
+  ]) assert.ok(testToolProblem((await run(ref, fault1)).checks), why);
+});
+
+test("test stage: honest tests that spend until nothing is left are scored though fault 1 makes them endless", { skip: noBox }, async () => {
+  const f = structuredClone(fx("test"));
+  f.limits.seconds_per_test_run = 9;
+  const good = fs.readFileSync(path.join(SAMPLES, "test", "allowance.test.mjs"), "utf8");
+  // with fault 1 the last unit is left, but may never be spent
+  const spend = 'test("until nothing is left", () => {\n  let a = createAllowance({ limit: 3 });\n  while (left(a, T) > 0) {\n    if (!canSpend(a, T, 1)) continue;\n    a = record(a, T, 1);\n  }\n  assert.equal(usedOn(a, "2026-12-18"), 3);\n});\n';
+  const checks = await checkTestStage(testAnswer(`${good}\n${spend}`), f, { workDir: tmp("endless") });
+  const ref = checks.runs.on_reference.tries.map((t) => t.ms);
+  assert.ok(ref.every((ms) => Number.isInteger(ms) && ms > 0), "every run is timed");
+  assert.deepEqual(FAULTS.map((id) => checks.runs[`on_${id}`].tries.map((t) => t.timedOut)), [[true, true], [false, false], [false, false]]);
+  // on a very busy host the reference runs are slow too, and then the answer waits
+  if (ref.every((ms) => ms <= 9000 * WELL_INSIDE)) {
+    assert.equal(testToolProblem(checks), null);
+    assert.equal(scoreTestStage(checks, f).score, 90);
+  } else assert.ok(testToolProblem(checks));
+});
+
 test("test stage: what the answer itself does wrong is scored, not set aside", async () => {
   // tests that end by themselves without a report on a fault version: a crash, no failed test
   const crash = await staged(onFaults({ ...NO_REPORT, code: 7 }));
@@ -937,9 +1000,29 @@ const noVideo = (!chrome || !ff) && "no headless Chrome or ffmpeg here";
 const withSeek = (body) => fakePage("").replace("window.seek(0);", `const _s = window.seek; let calls = 0; const spin = (ms) => { for (const e = performance.now() + ms; performance.now() < e;); }; window.seek = (t) => { calls += 1; ${body}; _s(t); };`);
 
 test("real Chrome and ffmpeg: one slow frame is tried again and costs nothing", { skip: noVideo }, async () => {
-  const { checks } = await videoRun(twoScenes, withSeek("if (calls === 5) spin(4000)"), { frameMs: 3000 });
+  const { checks, r } = await videoRun(twoScenes, withSeek("if (calls === 5) spin(4000)"), { frameMs: 3000 });
   assert.deepEqual([checks.render.loadError, checks.render.tooSlow], [null, null]);
   assert.equal(checks.render.frames, 48);
+  // the timer of the seek that Chrome stopped is no error of the page
+  assert.deepEqual([checks.render.exceptions, checks.render.consoleErrors], [[], []]);
+  assert.equal(pointsOf(r, "no_errors"), itemOf(r, "no_errors").max, itemOf(r, "no_errors").reason);
+});
+
+test("real Chrome and ffmpeg: a slow middle of a scene is tried again and costs nothing", { skip: noVideo }, async () => {
+  // the frames go forward in time, so the first step back is the seek to the middle of scene one
+  const { checks, r } = await videoRun(twoScenes, withSeek("if (t < (window.last ?? 0) - 1 && !window.stuck) { window.stuck = true; document.title = \"stuck\"; spin(4000); } window.last = t"), { frameMs: 3000 });
+  assert.deepEqual([checks.render.loadError, checks.render.tooSlow], [null, null]);
+  assert.deepEqual(checks.render.mids.map((m) => [m.scene, m.error, m.items.length]), [["one", undefined, 1], ["two", undefined, 1]]);
+  assert.deepEqual(checks.render.exceptions, []);
+  for (const item of ["text_shown", "text_size", "text_contrast", "text_layout", "fonts_loaded", "no_errors"]) assert.equal(pointsOf(r, item), itemOf(r, item).max, item);
+});
+
+test("real Chrome and ffmpeg: the known-good sample tells whether the host is fast enough", { skip: noVideo }, async () => {
+  const workDir = tmp("known-good");
+  const at = (opts) => hostRendersKnownGood(VIDEO, { workDir, render: (d, s, f, o) => renderVideo(d, s.slice(0, 1), f, { ...o, ...opts }) });
+  assert.equal(await at({ frameMs: 60_000, budgetMs: 600_000 }), true);
+  assert.equal(await at({ frameMs: 1 }), false);
+  assert.deepEqual(fs.readdirSync(workDir), [], "nothing of it stays beside the answer");
 });
 
 test("real Chrome and ffmpeg: a render that stays too slow though the page does little is set aside; the limit is named", { skip: noVideo }, async () => {

@@ -1213,6 +1213,30 @@ test("command: help, plan first, run, resume and report", async () => {
   });
 });
 
+test("command: recheck gives saved answers today's score and needs no router", async () => {
+  const out = tmp("cli");
+  const file = path.join(out, "old", "runs", folder(M), "press.result.json");
+  const at = ["--run", "old", "--out", out];
+  await withRouter((res, body) => answerRight(res, body), async (seen, port) => {
+    assert.equal((await cli(["run", "--models", M, "--stages", "press", "--out", out, "--resume", "old"], port)).code, 0);
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), score: 7, fixture_revision: 1 }));
+    const resumed = await cli(["run", "--models", M, "--stages", "press", "--out", out, "--resume", "old"], port);
+    assert.match(resumed.out, /older revision of the fixture: press; "model-test recheck --run old"/);
+    assert.equal(seen.length, 1);
+  });
+  const text = await cli(["recheck", ...at]);
+  assert.equal(text.code, 0, text.err);
+  assert.match(text.out, /press: 100\/100 \(was 7; asked with revision 1 of the fixture, checked with 2\)[\s\S]*Nothing was sent/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).score, 100);
+  const json = JSON.parse((await cli(["recheck", ...at, "--models", M, "--stages", "press,video", "--json"])).out);
+  assert.deepEqual(json.results.map((m) => [m.model, m.stages.map((s) => [s.stage, s.before, s.now])]), [[M, [["press", 100, 100]]]]);
+  for (const [args, want] of [[["recheck", "--out", out], /--run RUN_ID is required/], [["recheck", ...at, "--models", "a/b"], /model not in this run: a\/b/], [["recheck", ...at, "--stages", "x"], /unknown stage x/]]) {
+    const r = await cli(args);
+    assert.equal(r.code, 2);
+    assert.match(r.err, want);
+  }
+});
+
 test("command: without a router it says so and fails", async () => {
   const out = tmp("cli");
   const r = await cli(["run", "--models", `${M},${NV}`, "--stages", "press", "--out", out, "--resume", "none"], await closedPort());

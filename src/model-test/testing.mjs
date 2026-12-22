@@ -112,9 +112,10 @@ export async function runOneTest({ workDir, name, moduleText, testText, modulePa
   write(testsDir, modulePath, standIn(moduleExports, modulePath));
   write(moduleDir, modulePath, moduleText);
   for (const [folder, file] of [[testsDir, "link.mjs"], [testsDir, "stand-in.mjs"], [moduleDir, "link.mjs"], [moduleDir, "host.mjs"]]) apart(folder, file);
+  const t0 = performance.now();
   const r = await runSandboxedPair({ dir: testsDir, args: ["--test-reporter=tap", testPath] }, { dir: moduleDir, args: [".apart/host.mjs", modulePath] }, { timeoutMs });
   const counts = tapCounts(r.out);
-  return { name, passed: runPassed({ ...r, ...counts }, expected), code: r.code, timedOut: r.timedOut, ...(r.boxMissing ? { boxMissing: true } : {}), ...counts, output: `${r.out}\n${r.err}\n${r.helperErr || ""}`.trim().slice(-2000) };
+  return { name, passed: runPassed({ ...r, ...counts }, expected), code: r.code, timedOut: r.timedOut, ms: Math.round(performance.now() - t0), ...(r.boxMissing ? { boxMissing: true } : {}), ...counts, output: `${r.out}\n${r.err}\n${r.helperErr || ""}`.trim().slice(-2000) };
 }
 
 // How often the model's tests run on each version.
@@ -132,9 +133,17 @@ function shuffled(list) {
 // The runs of one version as one result: passed only if every run passed.
 const together = (tries) => ({ ...tries[0], passed: tries.every((t) => t.passed), tries });
 
+// A fault can make honest tests endless ("spend until nothing is left"). Every run of that
+// version then ends at the time limit, while the same tests came to their report on the
+// reference in at most this share of it. That says something about the tests, not about the
+// host: the fault counts as not caught. Slower reference runs, or runs that differ, leave it open.
+export const WELL_INSIDE = 1 / 3;
+const endless = (r, ref, timeoutMs) => r.tries.length === RUNS_PER_VERSION && r.tries.every((t) => t.timedOut && !t.boxMissing)
+  && ref.tries.every((t) => reported(t) && t.ms <= timeoutMs * WELL_INSIDE);
+
 // Why the runs cannot be judged, if the host and not the answer may be the reason: a box
 // that was not made, or a run that was cut off on a version that the tests do run on.
-function notChecked(runs) {
+function notChecked(runs, timeoutMs) {
   const all = Object.values(runs).flatMap((r) => r.tries || [r]);
   const noBox = all.find((r) => r.boxMissing);
   if (noBox) return `the sandbox of a run did not start (${noBox.name})`;
@@ -142,7 +151,7 @@ function notChecked(runs) {
   if (!ref || !ref.tries.some(reported)) return null;
   // a fix that never ends is the answer's own fault, so its runs are not looked at here
   const known = ref.passed ? Object.keys(runs).filter((k) => k.startsWith("on_") && k !== "on_own_fix") : ["on_reference"];
-  const cut = known.map((k) => runs[k]).flatMap((r) => r.tries).find(cutOff);
+  const cut = known.map((k) => runs[k]).filter((r) => r === ref || !endless(r, ref, timeoutMs)).flatMap((r) => r.tries).find(cutOff);
   return cut ? `the tests ran on the reference version, but a run (${cut.name}) ${cut.timedOut ? "was stopped after the time limit" : "was ended from outside"} without a complete report` : null;
 }
 
@@ -178,7 +187,7 @@ export async function checkTestStage(answerText, fixture, { workDir, runTest = r
     for (const [id, f] of Object.entries(fixture.faults)) runs[`hidden_${id}`] = await runTest({ ...hidden(f.hidden_test), name: `hidden-${id}-on-fix` });
     runs.hidden_unchanged = await runTest({ ...hidden(fixture.unchanged_test), name: "hidden-unchanged-on-fix" });
   }
-  const unchecked = notChecked(runs);
+  const unchecked = notChecked(runs, common.timeoutMs);
   return { parsed: { missing: parsed.missing, unknown: parsed.unknown, formatFollowed: parsed.formatFollowed }, runs, ...(refused.length ? { refused } : {}), ...(unchecked ? { unchecked } : {}) };
 }
 

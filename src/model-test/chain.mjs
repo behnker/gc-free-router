@@ -7,7 +7,7 @@
 // M2, ...). The pages and the video are asked to keep them apart as well.
 import fs from "node:fs";
 import path from "node:path";
-import { FAILED, StageFailure, modelDir, readJson, stageResultPath } from "./runner.mjs";
+import { FAILED, StageFailure, modelDir, readJson, requestFiles, stageResultPath } from "./runner.mjs";
 import { catalogueLabelWithoutBrackets } from "./stages.mjs";
 
 export const CHAINED = ["showcase", "promo"];
@@ -105,6 +105,21 @@ export function promoBrief(dir, model, label) {
     "",
     "Keep what you say about yourself apart from what was measured: a scene with a measured figure says so (for example \"Measured:\").",
   ].join("\n");
+}
+
+// The material that a saved promo answer was made from, taken from the record of its
+// request. It holds the scores of that day, so it cannot be built again once a score has
+// changed. Null when there is no such record.
+export function sentPromoBrief(dir, model, answerText) {
+  for (const file of requestFiles(dir, model).reverse()) {
+    const r = readJson(file);
+    if (r?.stage !== "promo" || r.answer?.text !== answerText) continue;
+    const prompt = String(r.request_body?.messages?.[0]?.content ?? "");
+    // buildVideoPrompt puts the rules of the video after the material
+    const end = prompt.lastIndexOf("\n\nThe video is ");
+    return end > 0 ? prompt.slice(0, end) : null;
+  }
+  return null;
 }
 
 // All text of the material, for the check that every number on screen comes from it.

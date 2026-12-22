@@ -1,5 +1,6 @@
 // Runs the stages for one model: asks, checks, scores and writes each result.
 // A stage is either "ok", with a score, or failed, with a reason and no score.
+import fs from "node:fs";
 import path from "node:path";
 import { estimateCloudflareNeurons, listAllAllowlistedModels } from "../catalog.mjs";
 import { SOURCE_CUT, bareJson, field, isObject, stripOuterFence } from "./normalize.mjs";
@@ -11,11 +12,11 @@ import {
 } from "./stages.mjs";
 import { scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "./scoring.mjs";
 import { buildBuildPrompt, buildToolProblem, checkBuild, ensureToolchain, scoreBuild } from "./build.mjs";
-import { promoBrief, showcaseBrief } from "./chain.mjs";
+import { promoBrief, sentPromoBrief, showcaseBrief } from "./chain.mjs";
 import { buildDesignPrompt, extractDesign, scoreDesign } from "./design.mjs";
 import { buildTestPrompt, checkTestStage, scoreTestStage, testToolProblem } from "./testing.mjs";
 import { missingTools } from "./tools.mjs";
-import { buildVideoPrompt, checkVideo, gcdsFontsMissing, scoreVideo, slimVideoChecks, videoSourceText, videoToolProblem } from "./video.mjs";
+import { SLOW_CHECKS_BEFORE_CONTROL, buildVideoPrompt, checkVideo, gcdsFontsMissing, hostRendersKnownGood, scoreVideo, slimVideoChecks, videoSourceText, videoToolProblem } from "./video.mjs";
 
 // Part 1, the text stages; part 2, the stages that make and check code, pages and video;
 // then the chained run on the model's own answers, which is not scored.
@@ -116,8 +117,21 @@ async function runProbes(ctx) {
   return { status: main.status, reason: `no result for ${open.map(([k]) => k).join(", ")}: ${main.evidence}`, capability, ...(stopped?.modelDown ? { stop: stopped } : {}) };
 }
 
-// Asks a text question; an HTTP error ends the stage.
+// Whether a result holds a finished answer that can be checked again.
+export function hasSavedAnswer(stage, result) {
+  if (!isObject(result) || !(result.status === "ok" || result.recheck)) return false;
+  if (stage === "probes") return false;
+  if (stage === "selfguide") return result.q1?.finish_reason === "stop" && typeof result.q2?.text === "string";
+  return typeof result.answer_text === "string";
+}
+
+// Asks a text question; an HTTP error ends the stage. With `ctx.again` nothing is asked:
+// the saved answer is given back.
 async function answerOf(ctx, stage, body) {
+  if (ctx.again) {
+    if (!hasSavedAnswer(stage, ctx.previous)) throw new StageFailure(FAILED.notFinished, "no saved answer");
+    return stage === "selfguide" ? { text: ctx.previous.q2.text, finish: ctx.previous.q2.finish_reason } : { text: ctx.previous.answer_text, finish: ctx.previous.finish_reason };
+  }
   const answer = await ctx.runner.request(stage, body);
   if (answer.httpError === 404) throw new StageFailure(FAILED.notFound, `model not found at the provider: ${answer.reason}`, { modelDown: true });
   if (answer.httpError) throw new StageFailure(FAILED.notFinished, answer.reason);
@@ -199,14 +213,17 @@ function trimChecks(checks) {
 // A stage whose answer is made into something and checked by tools. Tools that are
 // missing stop it before anything is sent. An answer whose checks could not be made
 // (a tool broke, not the answer) is kept, and checked again on resume without a new request.
-async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () => null, before, slim = (c) => c, needs = () => null }) {
+// `tooSlow` says whether the checks failed for want of time, and `hostIsFast` whether this
+// host does the same work on a known-good answer: after SLOW_CHECKS_BEFORE_CONTROL slow
+// checks of one answer, a fast host means that the answer is slow, and it is scored.
+async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () => null, before, slim = (c) => c, needs = () => null, tooSlow = () => false, hostIsFast }) {
   const missing = missingTools(stage, ctx.opts.found);
   const need = needs();
   if (need) missing.push(need);
   if (missing.length) throw new StageFailure(FAILED.notFinished, `tools missing, nothing was sent: ${missing.join("; ")}`);
   const prepared = before ? await before() : null;
   const work = path.join(modelDir(ctx.dir, ctx.model), stage);
-  const reuse = ctx.previous?.recheck && typeof ctx.previous.answer_text === "string";
+  const reuse = (ctx.again || ctx.previous?.recheck) && typeof ctx.previous.answer_text === "string";
   let answer;
   if (reuse) answer = { text: ctx.previous.answer_text, finish: ctx.previous.finish_reason };
   else {
@@ -216,14 +233,24 @@ async function runArtifact(ctx, stage, { prompt, check, score, toolProblem = () 
   ensureDir(work);
   writeFileAtomic(path.join(work, "answer.md"), answer.text);
   const keep = { answer_text: answer.text, finish_reason: answer.finish, ...(reuse ? { checked_again: true } : {}) };
+  let slowChecks = (reuse && ctx.previous.slow_checks) || 0;
+  const open = (why) => ({ status: FAILED.notFinished, reason: `the answer could not be checked: ${why}`, ...keep, recheck: true, ...(slowChecks ? { slow_checks: slowChecks } : {}) });
   let checks;
+  let problem;
   try {
     checks = await check(answer.text, work, prepared);
+    problem = toolProblem(checks);
+    if (problem && tooSlow(checks)) {
+      if (slowChecks >= SLOW_CHECKS_BEFORE_CONTROL && (await hostIsFast(work))) {
+        problem = null;
+        checks.slow_page = `too slow in ${slowChecks + 1} checks, while the known-good sample was rendered in time on the same host`;
+      }
+      slowChecks += 1;
+    }
   } catch (err) {
-    return { status: FAILED.notFinished, reason: `the answer could not be checked: ${err.message}`, ...keep, recheck: true };
+    return open(err.message);
   }
-  const problem = toolProblem(checks);
-  if (problem) return { status: FAILED.notFinished, reason: `the answer could not be checked: ${problem}`, ...keep, recheck: true, checks: trimChecks(slim(checks)) };
+  if (problem) return { ...open(problem), checks: trimChecks(slim(checks)) };
   return { status: "ok", ...keep, checks: trimChecks(slim(checks)), ...score(checks) };
 }
 
@@ -256,9 +283,12 @@ function runTestStage(ctx) {
 
 function runVideoStage(ctx, stage = "video", brief, sourceText) {
   const fixture = loadFixture("video-v1");
+  const tools = { ...(ctx.opts.render ? { render: ctx.opts.render } : {}), ...(ctx.opts.gcds ? { gcds: ctx.opts.gcds } : {}) };
   return runArtifact(ctx, stage, {
     prompt: () => buildVideoPrompt(fixture, brief),
-    check: (text, workDir) => checkVideo(text, fixture, { workDir, ...(ctx.opts.render ? { render: ctx.opts.render } : {}), ...(ctx.opts.gcds ? { gcds: ctx.opts.gcds } : {}) }),
+    check: (text, workDir) => checkVideo(text, fixture, { workDir, ...tools }),
+    tooSlow: (checks) => Boolean(checks.render?.tooSlow),
+    hostIsFast: (workDir) => hostRendersKnownGood(fixture, { workDir, ...tools }),
     score: (checks) => scoreVideo(checks, fixture, sourceText ?? videoSourceText(fixture)),
     toolProblem: videoToolProblem,
     slim: slimVideoChecks,
@@ -272,7 +302,9 @@ function runShowcase(ctx) {
 }
 
 function runPromo(ctx) {
-  const brief = promoBrief(ctx.dir, ctx.model, ctx.label);
+  // a saved answer is judged on the material it was made from, not on today's scores
+  const saved = (ctx.again || ctx.previous?.recheck) && typeof ctx.previous.answer_text === "string";
+  const brief = (saved && sentPromoBrief(ctx.dir, ctx.model, ctx.previous.answer_text)) || promoBrief(ctx.dir, ctx.model, ctx.label);
   return runVideoStage(ctx, "promo", brief, brief);
 }
 
@@ -283,7 +315,10 @@ const RUN = {
 
 // ---------- all stages of one model ----------
 
+const FIGURES = ["requests", "retries", "waited_seconds", "seconds", "tokens", "tokens_in"];
 const fixtureRevision = (stage) => (FIXTURE_OF[stage] ? loadFixture(FIXTURE_OF[stage]).revision ?? null : null);
+// The revision that a saved answer was asked with; `fixture_revision` is the one it was checked with.
+const askedRevision = (previous) => previous?.asked_revision ?? previous?.fixture_revision ?? null;
 
 // `opts` replaces tools in tests: { found, ensureToolchain, buildTools, runTest, render, gcds }.
 export async function runAllStages({ dir, model, maxRequests = 30, stages = STAGES, catalogLabel = model, clock, opts = {} }) {
@@ -302,7 +337,7 @@ export async function runAllStages({ dir, model, maxRequests = 30, stages = STAG
       if (previous?.capability) result.capability = previous.capability;
       if (previous?.q1) result.q1 = previous.q1;
       // an answer still waiting for its checks is not thrown away by a later failure
-      if (previous?.recheck && typeof previous.answer_text === "string") Object.assign(result, { answer_text: previous.answer_text, finish_reason: previous.finish_reason, recheck: true });
+      if (previous?.recheck && typeof previous.answer_text === "string") Object.assign(result, { answer_text: previous.answer_text, finish_reason: previous.finish_reason, recheck: true, asked_revision: askedRevision(previous), ...(previous.slow_checks ? { slow_checks: previous.slow_checks } : {}) });
       return result;
     };
     // an answer waiting only for its checks needs no request, so it is still checked
@@ -327,14 +362,69 @@ export async function runAllStages({ dir, model, maxRequests = 30, stages = STAG
     const now = runner.takeStageFigures();
     const add = (key) => (previous && previous[key] === null) || now[key] === null ? null : Number(((previous?.[key] || 0) + now[key]).toFixed(2));
     writeJsonAtomic(file, {
-      stage, model, ...result,
-      ...Object.fromEntries(["requests", "retries", "waited_seconds", "seconds", "tokens", "tokens_in"].map((key) => [key, add(key)])),
+      stage, model, ...result, ...(result.checked_again ? { asked_revision: askedRevision(previous) } : {}),
+      ...Object.fromEntries(FIGURES.map((key) => [key, add(key)])),
       events: [...(previous?.events || []), ...now.events],
       fixture_revision: fixtureRevision(stage), recorded_at: new Date().toISOString(),
     });
     if (stop) throw stop;
   }
   return { runner };
+}
+
+// ---------- saved answers, checked again ----------
+
+// The promo comes first: when the record of its request is gone, its material is built
+// again from the scores of the other stages, which must then still be the old ones.
+export const RECHECK_ORDER = ["promo", ...STAGES.filter((s) => s !== "probes" && s !== "promo")];
+
+// Checks the saved answers of one model again with today's checks, and sends nothing. A
+// score that stood stays, with what was made from the answer, when the new check cannot be
+// made. Returns for each stage { stage, before, now, reason?, kept?, asked_revision, revision }.
+export async function recheckAnswers({ dir, model, stages = STAGES, catalogLabel = model, opts = {} }) {
+  const done = [];
+  for (const stage of RECHECK_ORDER.filter((s) => stages.includes(s))) {
+    const file = stageResultPath(dir, model, stage);
+    const previous = readJson(file);
+    if (!hasSavedAnswer(stage, previous)) continue;
+    const had = previous.status === "ok";
+    // what was made from the answer is put aside until the new check is through; one that
+    // is still aside comes from a check that was broken off
+    const work = path.join(modelDir(dir, model), stage);
+    const aside = `${work}.before`;
+    const putBack = () => {
+      if (!fs.existsSync(aside)) return;
+      fs.rmSync(work, { recursive: true, force: true });
+      fs.renameSync(aside, work);
+    };
+    putBack();
+    const existed = fs.existsSync(work);
+    if (had && existed) fs.renameSync(work, aside);
+    let result;
+    try {
+      result = await RUN[stage]({ dir, model, label: catalogLabel, runner: null, previous, opts, again: true });
+    } catch (err) {
+      result = { status: FAILED.notFinished, reason: err instanceof StageFailure ? err.reason : `fault in the test set: ${err.message}` };
+    }
+    delete result.stop;
+    const row = { stage, before: had ? previous.score : null, now: result.status === "ok" ? result.score : null, asked_revision: askedRevision(previous), revision: fixtureRevision(stage) };
+    if (result.status !== "ok") row.reason = result.reason;
+    if (result.status !== "ok" && (had || !result.recheck)) {
+      // the old result says more than this one
+      if (existed) putBack();
+      else fs.rmSync(work, { recursive: true, force: true });
+      done.push({ ...row, kept: true });
+      continue;
+    }
+    writeJsonAtomic(file, {
+      stage, model, ...result, checked_again: true, asked_revision: row.asked_revision,
+      ...Object.fromEntries(FIGURES.map((key) => [key, previous[key] ?? null])),
+      events: previous.events || [], fixture_revision: row.revision, recorded_at: previous.recorded_at ?? null, checked_at: new Date().toISOString(),
+    });
+    fs.rmSync(aside, { recursive: true, force: true });
+    done.push(row);
+  }
+  return done;
 }
 
 // ---------- the plan, shown before the first request ----------
@@ -351,10 +441,12 @@ export function planRun({ dir, models, stages = STAGES, maxRequests = 30 }) {
     const entry = catalogue.get(model);
     const requests = [];
     const skipped = [];
+    const older = [];
     for (const stage of stages) {
       const previous = readJson(stageResultPath(dir, model, stage));
       if (isDone(previous)) {
         skipped.push(stage);
+        if (hasSavedAnswer(stage, previous) && (previous.fixture_revision ?? null) !== fixtureRevision(stage)) older.push(stage);
       } else if (stage === "probes") {
         for (const { key, body } of buildProbes()) {
           if (typeof probesBefore(previous)[key]?.supported !== "boolean") requests.push({ stage, in: tokensOf(JSON.stringify(body)), out: body.max_tokens });
@@ -385,7 +477,7 @@ export function planRun({ dir, models, stages = STAGES, maxRequests = 30 }) {
     const sent = countPriorRequests(dir, model);
     return {
       model, provider: model.split("/")[0], planned_requests: requests.length, already_sent: sent, cap: maxRequests, left: Math.max(0, maxRequests - sent),
-      skipped, tokens_in: sum("in"), tokens_out_limit: sum("out"),
+      skipped, older_revision: older, tokens_in: sum("in"), tokens_out_limit: sum("out"),
       cloudflare_units_limit: entry?.neuronsPer1kIn ? Math.round(estimateCloudflareNeurons(entry, sum("in"), sum("out"))) : null,
     };
   });
@@ -398,6 +490,7 @@ export function formatPlan({ runId, dir, plan }) {
     lines.push(`- ${p.model}: ${p.planned_requests} requests, and at most ${p.left} with retries (cap ${p.cap} for this run, ${p.already_sent} already sent)`);
     lines.push(`  about ${n(p.tokens_in)} tokens in, at most ${n(p.tokens_out_limit)} tokens out${p.cloudflare_units_limit === null ? "" : `, at most ${n(p.cloudflare_units_limit)} Cloudflare units`}`);
     if (p.skipped.length) lines.push(`  already done, not sent again: ${p.skipped.join(", ")}`);
+    if (p.older_revision?.length) lines.push(`  scored with an older revision of the fixture: ${p.older_revision.join(", ")}; "model-test recheck --run ${runId}" checks the saved answers again, nothing is sent`);
     if (p.planned_requests > p.left) lines.push(`  WARNING: the cap leaves ${p.left} requests, so not every stage can finish`);
   }
   const sum = (key) => plan.reduce((a, p) => a + p[key], 0);
