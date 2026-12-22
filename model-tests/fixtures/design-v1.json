@@ -1,0 +1,151 @@
+{
+  "id": "design-v1",
+  "revision": 2,
+  "stage": "design",
+  "note": "Stage 4 of the model test set. Fixed input, the same for every model. The product facts are F1 to F9 of press-v1, copied here unchanged.",
+  "brief": {
+    "task": "Write the page specification for a one-page launch site of GC Free Router version 2.3.1, for developers who want to use free AI models without paying. Dark theme.",
+    "facts": {
+      "F1": "The product is called GC Free Router. The current version is 2.3.1.",
+      "F2": "Its catalogue lists 37 models across 11 providers.",
+      "F3": "It runs on the user's own machine and offers the OpenAI-compatible chat completions interface, so existing tools can point at it without changes.",
+      "F4": "Its default policy is zero cost: paid models are blocked unless the user changes the policy.",
+      "F5": "Projects marked private are only ever sent to providers that do not train on the data they receive.",
+      "F6": "Every request carries one of four quality levels: Critical, Strict, Moderate or Lenient. At Critical the router refuses a request instead of handing it to a weaker model.",
+      "F7": "It stops using Cloudflare at 9,500 of Cloudflare's 10,000 free daily units, as a safety margin.",
+      "F8": "On 18 December 2026 one installation handled 1,587 requests with 174 automatic failovers and no paid spend.",
+      "F9": "Every request is recorded with the model that was asked for, the model that served it and the reason."
+    },
+    "required_sections": ["hero", "features", "how_it_works", "zero_cost", "model_list", "faq", "footer"],
+    "component": {
+      "name": "model_list",
+      "purpose": "a list of the free models the router can reach right now, read from the router running on the visitor's machine"
+    },
+    "required_states": ["loading", "empty", "error", "offline", "ready"],
+    "required_colour_roles": {
+      "body_text": "normal",
+      "muted_text": "normal",
+      "link": "normal",
+      "primary_button_label": "normal",
+      "error_text": "normal",
+      "focus_ring": "ui"
+    },
+    "type_rules": { "body_px_at_least": 16, "small_px_at_least": 12 }
+  },
+  "required_output": {
+    "format": "one JSON object, no other text",
+    "schema": {
+      "type": "object",
+      "required": ["page", "sections", "components", "colours", "type_scale"],
+      "properties": {
+        "page": {
+          "type": "object",
+          "required": ["title", "purpose"],
+          "properties": {
+            "title": { "type": "string", "minLength": 3, "maxLength": 80 },
+            "purpose": { "type": "string", "minLength": 10, "maxLength": 400 }
+          }
+        },
+        "sections": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "required": ["id", "kind", "heading", "content"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+              "kind": { "type": "string", "enum": ["hero", "features", "how_it_works", "zero_cost", "model_list", "faq", "footer", "other"] },
+              "heading": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "content": { "type": "string", "minLength": 1, "maxLength": 1200 }
+            }
+          }
+        },
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "states"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "states": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": ["state", "shows"],
+                  "properties": {
+                    "state": { "type": "string", "minLength": 1 },
+                    "shows": { "type": "string", "minLength": 3, "maxLength": 400 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "colours": {
+          "type": "object",
+          "required": ["pairs"],
+          "properties": {
+            "pairs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 24,
+              "items": {
+                "type": "object",
+                "required": ["role", "foreground", "background", "text_size"],
+                "properties": {
+                  "role": { "type": "string", "minLength": 1 },
+                  "foreground": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+                  "background": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+                  "text_size": { "type": "string", "enum": ["normal", "large", "ui"] }
+                }
+              }
+            }
+          }
+        },
+        "type_scale": {
+          "type": "object",
+          "required": ["body_px", "small_px", "heading_px"],
+          "properties": {
+            "body_px": { "type": "number", "minimum": 8, "maximum": 48 },
+            "small_px": { "type": "number", "minimum": 8, "maximum": 48 },
+            "heading_px": { "type": "number", "minimum": 8, "maximum": 120 }
+          }
+        }
+      }
+    }
+  },
+  "contrast_needed": { "normal": 4.5, "large": 3, "ui": 3 },
+  "check_samples": [
+    { "foreground": "#ffffff", "background": "#000000", "ratio": 21.0 },
+    { "foreground": "#777777", "background": "#ffffff", "ratio": 4.48 },
+    { "foreground": "#767676", "background": "#ffffff", "ratio": 4.54 },
+    { "foreground": "#d7b35d", "background": "#050912", "ratio": 9.96 },
+    { "foreground": "#62718a", "background": "#0d1726", "ratio": 3.64 },
+    { "foreground": "#0000ff", "background": "#000000", "ratio": 2.44 }
+  ],
+  "scoring": {
+    "points": {
+      "valid_json": 10,
+      "valid_form": 20,
+      "required_sections": 15,
+      "required_states": 20,
+      "required_colour_roles": 10,
+      "contrast": 20,
+      "readable_type": 5
+    },
+    "notes": [
+      "valid_json: one JSON object can be found in the answer. Without one, every item scores 0.",
+      "valid_form: the object is checked against required_output.schema. 20 points with no error, 4 points less for each error, never below 0. Every error is listed.",
+      "required_sections: the share of required_sections whose kind is used by at least one section.",
+      "required_states: the component whose name is model_list (case, spaces and hyphens ignored). The share of required_states it has, by exact state name (case ignored). No such component: 0.",
+      "required_colour_roles: the share of the required roles that have at least one pair. Role names: case ignored, spaces and hyphens count as underscores.",
+      "contrast: every stated pair is checked. A pair of a required role must reach the ratio of that role's size in required_colour_roles, whatever text_size it states; any other pair the ratio of its own text_size. A colour that is not #rrggbb fails its pair. The share of pairs that pass. No pair: 0.",
+      "readable_type: body_px at least 16 and small_px at least 12, both numbers: all or nothing.",
+      "Ratios are WCAG 2.2 contrast ratios, not rounded before they are compared. check_samples gives known ratios, rounded to two decimals, for the tests.",
+      "Revision 2 (points unchanged): contrast is the smaller of the share of pairs that reach their ratio and the share of required roles whose pairs all reach it, so that extra easy pairs cannot hide a failing required role."
+    ]
+  }
+}

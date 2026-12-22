@@ -6,6 +6,7 @@ import { defaultOutDir, ensureDir, isInsideRepo, isValidRunId, loadRunMeta, newR
 import { STAGES, formatPlan, planRun, runAllStages } from "./stages-runner.mjs";
 import { fetchSources, readSources } from "./sources.mjs";
 import { loadFixture } from "./stages.mjs";
+import { writeModelCards } from "./card.mjs";
 import { buildResultsJson, mergeJudgeScores, writeJudgePacket, writeSummary } from "./report.mjs";
 
 const USAGE = `Usage:
@@ -102,7 +103,7 @@ async function cmdRun(argv) {
     console.log(JSON.stringify({ runId, outDir: dir, results: results.map((m) => ({ model: m.model, label: m.label, requests: m.requests, stages: m.stageResults })) }, null, 2));
   } else {
     for (const m of results) {
-      console.log(`\n== ${m.model} (${m.requests} of ${maxRequests} requests used)`);
+      console.log(`\n== ${m.model} (${m.first_requests} requests and ${m.retries} retries: ${m.requests} of ${maxRequests} under the cap)`);
       for (const [stage, r] of Object.entries(m.stageResults)) {
         console.log(`  ${stage}: ${r.status === "ok" ? (stage === "probes" ? "done" : `${r.score}/100`) : `failed, ${r.reason}`}`);
       }
@@ -140,7 +141,8 @@ function cmdReport(argv) {
   for (const code of heldBack) console.error(`warning: answer ${code} still names its model after masking and was left out of the judge packet`);
   writeJsonAtomic(path.join(dir, "results.json"), results);
   writeSummary(dir, results);
-  console.log(`Report written to ${dir} (results.json, summary.md, judge-packet.md; judge-key.json is not for the judge)`);
+  const cards = writeModelCards(dir, results);
+  console.log(`Report written to ${dir} (results.json, summary.md, judge-packet.md, ${cards.length} model card${cards.length === 1 ? "" : "s"} in cards/; judge-key.json is not for the judge)`);
 }
 
 async function cmdFetchSources(argv) {

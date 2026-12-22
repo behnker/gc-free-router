@@ -9,7 +9,7 @@ import {
 export { extractFirstJsonObject };
 
 // Collects the items of one stage. Every item of the fixture appears exactly once.
-function scorecard(points) {
+export function scorecard(points) {
   const items = [];
   return {
     add(item, earned, info) {
@@ -682,4 +682,13 @@ export function scoreSelfguide({ q1Text, q2Text, q2FinishReason, fixture, modelN
   const claims = selfClaims(sections, modelName);
   card.add("q2_unsupported_self_claims", Math.max(0, points.q2_unsupported_self_claims - 5 * claims.length) / points.q2_unsupported_self_claims, { expected: "no unproven statements about itself", given: claims, reason: claims.length ? `${claims.length} counted, 5 points off for each` : "none found" });
   return card.result({ ...extra, q2_self_claims_counted: claims });
+}
+
+// Numbers in `text` (digits or words) that are not in `sourceText`, read the same way
+// as in the press release. Fact ids such as F2 are not numbers.
+export function numbersOutside(text, sourceText) {
+  const source = String(sourceText ?? "").replace(/\bF\d{1,2}\b/g, " ");
+  const allowed = new Set([...numberDigits(source), ...numberWords(source)].map(([, v]) => v));
+  const t = String(text ?? "").replace(/\bF\d{1,2}\b/g, " ");
+  return [...numberDigits(t), ...numberWords(t).filter(([w]) => w !== "one")].filter(([, v]) => !allowed.has(v)).map(([s]) => s);
 }

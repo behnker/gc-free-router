@@ -12,6 +12,7 @@ import {
   AuditStore,
   DEFAULT_AUDIT_FILE,
   InflightTracker,
+  decodePathTag,
   extractRequestRoutingPath,
 } from "./audit.mjs";
 import { ACTIVITY_PACKS, getActivityPack } from "./collections.mjs";
@@ -35,6 +36,7 @@ import { ModelScoreStore } from "./model-scores.mjs";
 import { DEFAULT_ROLE_CHOICES_FILE, RoleChoiceStore } from "./role-choices.mjs";
 import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { recommendModels } from "./recommender.mjs";
+import { corsHeadersFor, isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 import {
   PolicyError,
@@ -47,6 +49,14 @@ import {
   LocalAiSupervisor,
   estimateChatTokens,
 } from "./local-ai-heavy.mjs";
+
+function parseRequestUrl(target) {
+  try {
+    return new URL(target || "/", "http://127.0.0.1");
+  } catch {
+    throw Object.assign(new Error("Malformed address"), { statusCode: 400, code: "malformed_address" });
+  }
+}
 
 async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   const chunks = [];
@@ -78,14 +88,17 @@ const STATIC_MIME = {
   ".map": "application/json; charset=utf-8",
 };
 
-// Whether a request may change how the router routes: from this machine, sent to a loopback name (a foreign name that
-// points here is DNS rebinding), and from the router's own page or a program that is no web page.
-export function mayChangeRouting(req) {
-  const remote = req.socket?.remoteAddress || "";
-  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote)) return false;
-  const host = String(req.headers.host || "");
-  if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host)) return false;
-  return !req.headers.origin || req.headers.origin === `http://${host}`;
+// A file of the cockpit. A malformed name throws, and handleRequest answers 400.
+function sendPublicFile(req, res, rawName) {
+  const filePath = path.join(PUBLIC_DIR, decodePathTag(rawName));
+  const mime = STATIC_MIME[path.extname(filePath).toLowerCase()];
+  if (!mime || !filePath.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+    res.end("not found");
+    return;
+  }
+  res.writeHead(200, { "content-type": mime, "cache-control": "no-cache", "content-security-policy": CSP });
+  res.end(req.method === "HEAD" ? "" : fs.readFileSync(filePath));
 }
 
 // What a clear request asks for, or null when it is not exactly one of the three forms: a wrong field name must not
@@ -176,66 +189,42 @@ export function createRouterServer(options = {}) {
     return false;
   }
 
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1");
-    const urlContext = extractRequestRoutingPath(url.pathname);
-    const pathname = urlContext.pathname;
-    const env = loadEnv(envFilePath, envOverrides);
+  // Everything stays inside the try: an error that leaves this function would end the process.
+  async function handleRequest(req, res) {
+    try {
+      const url = parseRequestUrl(req.url);
+      const urlContext = extractRequestRoutingPath(url.pathname);
+      const pathname = urlContext.pathname;
+      const env = loadEnv(envFilePath, envOverrides);
 
-    const isLocalAdminRoute =
-      pathname.startsWith("/v1/local-ai/") ||
-      pathname.startsWith("/v1/heavy-slot/") ||
-      pathname === "/v1/role-models" ||
-      pathname === "/v1/refusals/clear";
-    if (!isLocalAdminRoute) {
-      res.setHeader("access-control-allow-origin", "*");
-      res.setHeader(
-        "access-control-allow-headers",
-        "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-tolerance, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task"
-      );
-      res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
-    }
-
-    if (req.method === "OPTIONS") {
-      res.writeHead(isLocalAdminRoute ? 403 : 204);
-      res.end();
-      return;
-    }
-
-    if (req.method === "GET" || req.method === "HEAD") {
-      const rawPath = url.pathname || "/";
-      if (rawPath.startsWith("/cockpit/")) {
-        const rel = decodeURIComponent(rawPath.slice("/cockpit/".length));
-        const safeRel = path.normalize(rel).replace(/^(\.\.(\/|$))+/, "");
-        const filePath = path.join(PUBLIC_DIR, safeRel);
-        if (!filePath.startsWith(PUBLIC_DIR)) {
-          res.writeHead(403); res.end(); return;
-        }
-        const ext = path.extname(filePath).toLowerCase();
-        const mime = STATIC_MIME[ext];
-        if (mime && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-          const body = req.method === "HEAD" ? "" : fs.readFileSync(filePath);
-          res.writeHead(200, {
-            "content-type": mime,
-            "cache-control": "no-cache",
-            "content-security-policy": CSP,
-          });
-          res.end(body);
-          return;
-        }
-        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-        res.end("not found");
+      const isLocalAdminRoute = pathname.startsWith("/v1/local-ai/") || pathname.startsWith("/v1/heavy-slot/") || pathname === "/v1/refusals/clear";
+      const refused = refuseRequest(req, pathname, { ownCheck: isLocalAdminRoute });
+      if (refused) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: refused }));
         return;
       }
-    }
 
-    try {
+      const cors = corsHeadersFor(pathname);
+      for (const [name, value] of Object.entries(cors || {})) res.setHeader(name, value);
+      if (req.method === "OPTIONS") {
+        res.writeHead(cors ? 204 : 403);
+        res.end();
+        return;
+      }
+
+      if ((req.method === "GET" || req.method === "HEAD") && url.pathname.startsWith("/cockpit/")) {
+        sendPublicFile(req, res, url.pathname.slice("/cockpit/".length));
+        return;
+      }
+
       if (
         (req.method === "GET" || req.method === "HEAD") &&
         (pathname === "/" ||
           (pathname === "/v1" &&
             String(req.headers.accept || "").includes("text/html")))
       ) {
+        // Inside another site's frame, a click meant for that site could change a policy or a role's model here.
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": CSP, "x-frame-options": "DENY" });
         res.end(req.method === "HEAD" ? "" : renderDashboardHtml());
         return;
@@ -347,7 +336,7 @@ export function createRouterServer(options = {}) {
         return;
       }
 
-      // Changes how requests are routed, so only this machine may write it and no other web page can.
+      // Changes how requests are routed. The guard above lets only the router's own page and local programs change it.
       if (pathname === "/v1/role-models") {
         if (req.method === "GET") {
           res.writeHead(200, { "content-type": "application/json" });
@@ -355,11 +344,6 @@ export function createRouterServer(options = {}) {
           return;
         }
         if (req.method === "POST" || req.method === "DELETE") {
-          if (!mayChangeRouting(req)) {
-            res.writeHead(403, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: { code: "same_origin_only", message: "Role models can only be changed from this machine's own cockpit or CLI." } }));
-            return;
-          }
           let change;
           if (req.method === "POST") {
             const body = await readJsonBody(req).catch((err) => {
@@ -479,13 +463,6 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "POST" && pathname === "/v1/accounts/calibrate") {
-        const remote = req.socket?.remoteAddress || "";
-        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-        if (!isLoopback) {
-          res.writeHead(403, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { code: "loopback_only", message: "Calibration is loopback-only." } }));
-          return;
-        }
         try {
           const body = await readJsonBody(req);
           const cal = saveSubscriptionCalibration(body.provider, body.text, accountsCache?.calibrationFile);
@@ -557,9 +534,7 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "POST" && pathname === "/v1/local-ai/evict") {
-        const remote = req.socket?.remoteAddress || "";
-        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+        if (!isLoopbackCaller(req) || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
           res.writeHead(403, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -580,9 +555,7 @@ export function createRouterServer(options = {}) {
 
       // For `gc freerouter clear-refusals` and `add-key`: this process holds the ledger, so an edit of the file is lost.
       if (req.method === "POST" && pathname === "/v1/refusals/clear") {
-        const remote = req.socket?.remoteAddress || "";
-        const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-        if (!isLoopback || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
+        if (!isLoopbackCaller(req) || req.headers.origin || req.headers["x-gc-local-admin"] !== "1") {
           res.writeHead(403, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -846,7 +819,15 @@ export function createRouterServer(options = {}) {
         })
       );
     }
+  }
+
+  const server = http.createServer((req, res) => {
+    // Only an error while the error itself was being answered comes here.
+    handleRequest(req, res).catch(() => res.destroy());
   });
+
+  // Not before the port is ours: a second start beside a running router must not touch its ledger.
+  server.once("listening", () => ledger.bookLeftoverNeurons());
 
   return {
     server,

@@ -22,7 +22,7 @@ Assign agents by role and repo privacy:
 1. **Strict `$0-Only` Allowlist:** Any request for a non-allowlisted or billable model ID returns `403 PAID_MODEL_BLOCKED` pre-flight.
 2. **Cloudflare 9,500-Neuron Watermark:** Workers Free hard-stops at 10,000 Neurons/day, whereas Workers Paid ($5/mo) bills `$0.011 / 1k Neurons` past 10k. `gc-free-router` cuts off Cloudflare Workers AI locally at **9,500 Neurons/day** (95% watermark) and shifts overflow to Groq/NVIDIA/Google/OVHcloud at `$0`.
 3. **Cloudflare AI Gateway Two-Header Rule:** When `gas-city-gw` is active, `cf-aig-authorization: Bearer <CLOUDFLARE_API_TOKEN>` authenticates to AI Gateway (enabling 1-hour edge prompt caching = 0 tokens burned on repeated patrols) while `Authorization: Bearer <PROVIDER_KEY>` authenticates to the upstream LLM.
-4. **Cooldown Circuit Breakers & Concurrency Caps:** Upstream `429` + `Retry-After` responses place only that `(provider, model)` on timed cooldown and transparently retry the next provider within the same request (even for `stream: true` SSE requests). Z.AI (`maxConcurrency: 1`) automatically overflows concurrent requests without failing.
+4. **Cooldown Circuit Breakers & Concurrency Caps:** Upstream `429` + `Retry-After` responses place only that `(provider, model)` on timed cooldown and transparently retry the next provider within the same request (even for `stream: true` SSE requests). Z.AI (`maxConcurrency: 1`) automatically overflows concurrent requests without failing. A model that its provider took out of service (NVIDIA: HTTP 400 `DEGRADED`) rests for 10 minutes: rings go on to the next model, and a request for it by name gets `503 MODEL_OUT_OF_SERVICE`.
 
 ## Operational Commands
 

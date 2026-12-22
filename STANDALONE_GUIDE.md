@@ -261,3 +261,9 @@ top of the same standalone proxy.
 - **Status & audit:** `curl -s http://127.0.0.1:4010/v1/status` and
   `curl -s http://127.0.0.1:4010/v1/audit` show live provider health and recent
   request logs.
+- **HTTP 403 `forbidden_host`:** open the page, status and audit as `127.0.0.1`,
+  `localhost` or an IP address. Other host names (for example
+  `host.docker.internal`) work only for `/v1/models` and `/v1/chat/completions`.
+- **HTTP 403 `forbidden_admin_origin`:** a script that changes something (policies,
+  model sync, calibration) must run on this machine and send
+  `X-GC-Local-Admin: 1`. If the router's own page shows this, reload the page.

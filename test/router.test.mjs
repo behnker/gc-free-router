@@ -1,7 +1,7 @@
 // test/router.test.mjs — Automated test suite for gc-free-router
 import { forbiddenCalls, forbidPort, liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -16,6 +16,7 @@ import {
   CF_HIGHEST_NEURONS_PER_1K,
   estimateCloudflareNeurons,
   findBilledModel,
+  FREE_ONLY_MODELS,
   inferCriticalEligibility,
   PROVIDERS,
   resolveCandidates,
@@ -26,12 +27,14 @@ import {
   nextUtcMidnightMs,
   parseResetHeaderToMs,
   QuotaLedger,
+  readRetryAfter,
 } from "../src/ledger.mjs";
 import { FREE_MODEL_SCORES, recommendModels } from "../src/recommender.mjs";
 import { ACTIVITY_PACKS } from "../src/collections.mjs";
 import { DEFAULT_DREAM_TEAM_PRESETS } from "../src/dream-team.mjs";
 import { MODEL_ENCYCLOPEDIA } from "../src/model-guide.mjs";
 import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
+import { StreamMeter } from "../src/stream-usage.mjs";
 
 // No test may leave this machine. OVHcloud works without a key, so it is blocked unless a test mocks it;
 // any other call that is not aimed at 127.0.0.1 is refused here and reported by the last test.
@@ -786,7 +789,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     // 1. Set project policies via HTTP API
     await fetch(`http://127.0.0.1:${port}/v1/policies`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         project: "oss-tutor",
         mode: "free-only",
@@ -795,7 +798,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     });
     await fetch(`http://127.0.0.1:${port}/v1/policies`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         project: "enterprise-api",
         mode: "paid-api-only",
@@ -803,7 +806,7 @@ test("11. Per-project exclusive policies enforce free-only, subscription-only, p
     });
     await fetch(`http://127.0.0.1:${port}/v1/policies`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         project: "vip-sub",
         mode: "subscription-only",
@@ -1220,7 +1223,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
   try {
     const postResp = await fetch(`http://127.0.0.1:${port}/v1/dream-team`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
         teamName: "Ralph Steampunk Squad nvapi-SECRET12345",
         handle: "@ralph",
@@ -2635,10 +2638,11 @@ const until = async (cond) => {
 
 // behave(provider, model, body) may return { status, headers, usage, text, cut, hold }, or for an answer that
 // breaks off { cutAt: "headers" | "middle" }, { stall } (headers, then nothing), { silent } (nothing at all).
+// { events, ending } streams these strings, then ends, or breaks off ("cut") or goes quiet ("stall").
 // { status, raw } writes the body itself. With gateway: true the AI Gateway is played too, as "gateway/<provider>".
 async function spreadRig(
   t,
-  { keys = [], ovh = true, behave = () => ({}), env = {}, streamIdleMs, refusalReadBudgetMs, localRing = false, gateway = false } = {}
+  { keys = [], ovh = true, behave = () => ({}), env = {}, timeoutMs, streamIdleMs, refusalReadBudgetMs, localRing = false, gateway = false } = {}
 ) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-rig-"));
   const rig = { hits: [], behave, upstreamClosed: 0, received: "" };
@@ -2663,6 +2667,15 @@ async function spreadRig(
       res.writeHead(r.status, { "content-type": "application/json" });
       res.flushHeaders();
       r.raw(res);
+      return;
+    }
+    if (body.stream && r.events) {
+      res.writeHead(200, { "content-type": "text/event-stream", ...r.headers });
+      res.flushHeaders();
+      if (r.hold) await r.hold;
+      for (const e of r.events) res.write(e);
+      if (!r.ending) res.end();
+      if (r.ending === "cut") setTimeout(() => res.destroy(), 30);
       return;
     }
     if (body.stream && !r.status) {
@@ -2703,6 +2716,7 @@ async function spreadRig(
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
     envOverrides: { ...envOverrides, ...env },
+    ...(timeoutMs ? { timeoutMs } : {}),
     ...(streamIdleMs ? { streamIdleMs } : {}),
     ...(refusalReadBudgetMs ? { refusalReadBudgetMs } : {}),
     ...(localRing
@@ -2828,7 +2842,7 @@ test("57. Eight simultaneous Cloudflare requests cannot pass the 9,500 cap, and 
 test("58. A failed Cloudflare request gives its reservation and its slot back", async (t) => {
   const rig = await spreadRig(t, { keys: ["cloudflare"] });
   rig.ledger.state.cloudflareNeuronsUsed = 8500; // one 677-neuron request fits, two do not
-  for (const failure of [{ status: 500 }, { status: 429 }, { status: 400 }, { status: 403 }, { cut: true }]) {
+  for (const failure of [{ status: 500 }, { status: 429 }, { status: 400 }, { status: 403 }]) {
     rig.behave = () => failure;
     assert.notEqual((await rig.ask(CF_LLAMA, { tokens: 20000 })).status, 200);
     assert.equal(rig.ledger.reservedNeurons, 0, JSON.stringify(failure));
@@ -2878,18 +2892,59 @@ test("60. A refused reservation does not keep the in-flight slot", async (t) => 
   assert.equal((await rig.ask("gc-free-patrol")).served.split("/")[0], "nvidia");
 });
 
-test("61. Reservations do not survive a restart and stay out of the saved ledger", async (t) => {
+test("61. A reservation left by a stopped router is booked by the next one that listens, and by nothing else", async (t) => {
   const hold = gate();
   const rig = await spreadRig(t, { keys: ["cloudflare"], behave: () => ({ hold: hold.promise }) });
   const pending = rig.ask(CF_LLAMA, { tokens: 20000 });
   await until(() => rig.hits.length === 1);
-  assert.ok(rig.ledger.reservedNeurons > 600);
-  rig.ledger.save();
-  const restarted = new QuotaLedger(rig.ledgerFile);
-  assert.equal(restarted.state.cloudflareNeuronsUsed, 0);
-  assert.equal(restarted.reservedNeurons, 0);
+  const reserved = rig.ledger.reservedNeurons;
+  assert.ok(reserved > 600);
+  const onDisk = () => JSON.parse(fs.readFileSync(rig.ledgerFile, "utf8"));
+  const figures = () => [onDisk().cloudflareNeuronsUsed, onDisk().cloudflareNeuronsReserved];
+  assert.deepEqual(figures(), [0, reserved], "saved before the request is sent");
+
+  // The command line reads and writes the file while the router runs: it must neither book nor lose the reservation.
+  const commandLine = new QuotaLedger(rig.ledgerFile);
+  commandLine.save();
+  assert.deepEqual(figures(), [0, reserved]);
+  // A second router that does not get the port changes nothing.
+  const start = () => createRouterServer({ envFilePath: `${rig.ledgerFile}.env`, ledgerFilePath: rig.ledgerFile, accountsCache: null });
+  const second = start().server;
+  await new Promise((resolve) => second.once("error", resolve).listen(rig.port, "127.0.0.1"));
+  assert.deepEqual(figures(), [0, reserved]);
+
+  // The router is gone and another one takes over the file.
+  const next = start();
+  await startServer(next.server);
+  t.after(() => stopServer(next.server));
+  assert.deepEqual(figures(), [reserved, 0]);
+  assert.equal(next.ledger.canSpendCloudflareNeurons(9500 - reserved + 1).allowed, false);
   hold.open();
   await pending;
+});
+
+test("61b. Reservations and the UTC day: a running router keeps them, a file of yesterday is not booked", async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gfr-61b-")), "ledger.json");
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const now = Date.now();
+  const running = new QuotaLedger(file);
+  running.reserveCloudflareNeurons(1000, {}, now);
+  running.ensureCurrentUtcDay(now + 86400000);
+  assert.deepEqual([running.state.cloudflareNeuronsUsed, running.reservedNeurons], [0, 1000]);
+
+  for (const [utcDate, saved, booked] of [
+    [new Date(now).toISOString().slice(0, 10), 1000, 1200],
+    [new Date(now - 86400000).toISOString().slice(0, 10), 1000, 0],
+    // An older version wrote no such field, and a damaged one must not lower the count.
+    [new Date(now).toISOString().slice(0, 10), undefined, 200],
+    [new Date(now).toISOString().slice(0, 10), -5000, 200],
+    [new Date(now).toISOString().slice(0, 10), "many", 200],
+  ]) {
+    fs.writeFileSync(file, JSON.stringify({ utcDate, cloudflareNeuronsUsed: 200, cloudflareNeuronsReserved: saved }));
+    const restarted = new QuotaLedger(file);
+    restarted.bookLeftoverNeurons();
+    assert.deepEqual([restarted.state.cloudflareNeuronsUsed, restarted.reservedNeurons], [booked, 0], `${utcDate} ${saved}`);
+  }
 });
 
 // ---- Prices: what the free rings may call, and what Cloudflare really charges (gfr-8mq) ----
@@ -2989,7 +3044,7 @@ test("121. add-model and the custom models file cannot bring a billed model back
   // Z.AI's prices say nothing about another provider's offer of the same model. (Cloudflare has a rule of its own.)
   for (const id of Object.keys(PROVIDERS).filter((p) => p !== "zai" && p !== "cloudflare")) {
     assert.equal(findBilledModel(id, "glm-5.3-flash"), null, id);
-    assert.equal(addableModelId(id, " z-ai/glm-5.3-flash "), "z-ai/glm-5.3-flash", id);
+    if (!FREE_ONLY_MODELS[id]) assert.equal(addableModelId(id, " z-ai/glm-5.3-flash "), "z-ai/glm-5.3-flash", id);
   }
   assert.equal((await cli("add-model", "nvidia", "z-ai/glm-5.3-flash")).code, 0);
 
@@ -3538,6 +3593,285 @@ test("79. Recommender: a model that was not measured has no scores and says so",
   assert.ok(!ranked.some((c) => c.id === CF_LLAMA), "an unmeasured model never outranks a measured one");
 });
 
+// ---- Requests that do not finish, fields that were not counted, and paid models of resellers (gfr-30a) ----
+
+const CF_LLAMA_MODEL = PROVIDERS.cloudflare.models.find((m) => `cloudflare/${m.id}` === CF_LLAMA);
+// Asks, and lets the client leave as soon as the provider has the request.
+async function askAndLeave(rig, model, opts) {
+  const before = rig.hits.length;
+  const client = new AbortController();
+  const pending = rig.ask(model, { signal: client.signal, ...opts }).catch((e) => e);
+  await until(() => rig.hits.length > before);
+  await new Promise((r) => setTimeout(r, 30));
+  client.abort();
+  await pending;
+  await until(() => rig.ledger.inflight.size === 0);
+}
+
+test("137. A Cloudflare request that does not finish is booked at the whole reservation", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"], timeoutMs: 300, streamIdleMs: 100 });
+  const body = { max_tokens: 8000 };
+  const least = estimateCloudflareNeurons(CF_LLAMA_MODEL, 1000, 8000); // the input is a little more: the JSON around it
+  const used = () => rig.ledger.state.cloudflareNeuronsUsed;
+  const ask = (opts) => rig.ask(CF_LLAMA, { tokens: 1000, body, ...opts }).catch((e) => e);
+  const leave = (opts) => askAndLeave(rig, CF_LLAMA, { tokens: 1000, body, ...opts });
+  const cases = [
+    ["the time limit passes", { silent: true }, () => ask()],
+    ["the time limit passes, streamed", { silent: true }, () => ask({ stream: true })],
+    ["the client leaves before the answer", { silent: true }, () => leave()],
+    ["the client leaves before the answer, streamed", { silent: true }, () => leave({ stream: true })],
+    ["the client leaves while the body is on its way", { stall: true }, () => leave()],
+    ["the body is cut", { cut: true }, () => ask()],
+    ["a stream is cut before its first part", { cutAt: "headers" }, () => ask({ stream: true })],
+    ["a stream stalls before its first part", { stall: true }, () => ask({ stream: true })],
+    ["408", { status: 408 }, () => ask()],
+    ["504", { status: 504 }, () => ask()],
+    ["524", { status: 524 }, () => ask()],
+  ];
+  for (const [name, behaviour, run] of cases) {
+    rig.behave = () => behaviour;
+    rig.hits.length = 0;
+    rig.clearCooldowns();
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    await run();
+    await until(() => rig.ledger.inflight.size === 0);
+    assert.equal(rig.hits.length, 1, name);
+    assert.ok(used() >= least && used() < least + 5, `${name}: ${used()} neurons booked, ${least} reserved`);
+    assert.equal(rig.ledger.reservedNeurons, 0, name);
+    assert.equal(JSON.parse(fs.readFileSync(rig.ledgerFile, "utf8")).cloudflareNeuronsUsed, used(), name);
+  }
+  // The audit log says the same as the ledger, and the trail says why the figure is so high.
+  rig.behave = () => ({ silent: true });
+  rig.clearCooldowns();
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  await leave();
+  assert.equal(rig.audit().at(-1).neuronsDelta, used());
+  assert.match((await ask()).error.failoverTrail.join(), /network-error\(unfinished-\d+(\.\d+)?-neurons-booked\)/);
+
+  // So the stop holds: of ten such requests only those that fit are sent.
+  rig.hits.length = 0;
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  for (let i = 0; i < 10; i += 1) {
+    rig.clearCooldowns();
+    await ask();
+  }
+  assert.equal(rig.hits.length, 5);
+  assert.ok(5 * least <= used() && used() <= 9500, `${used()} neurons`);
+});
+
+test("138. A request that Cloudflare did not get, turned down or answered from the cache is not booked", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], timeoutMs: 300 });
+  const used = () => rig.ledger.state.cloudflareNeuronsUsed;
+  for (const status of [400, 401, 403, 404, 422, 429, 500, 503]) {
+    rig.behave = () => ({ status });
+    rig.clearCooldowns();
+    assert.notEqual((await rig.ask(CF_LLAMA)).status, 200);
+    assert.equal(used(), 0, String(status));
+  }
+  // The client leaves while the reason of a refusal is being read: it is refused all the same.
+  rig.clearCooldowns();
+  rig.behave = () => ({ status: 403, raw: () => {} });
+  await askAndLeave(rig, CF_LLAMA);
+  assert.equal(used(), 0, "refused, client left");
+  rig.clearCooldowns();
+  rig.behave = () => ({ cut: true, headers: { "cf-aig-cache-status": "HIT" } });
+  await rig.ask(CF_LLAMA).catch((e) => e);
+  assert.equal(used(), 0, "cut answer from the gateway's cache");
+  // Another provider's unfinished request has nothing to do with neurons.
+  rig.behave = () => ({ silent: true });
+  await rig.ask(NV_ULTRA);
+  assert.equal(used(), 0, "nvidia");
+  assert.equal(rig.ledger.reservedNeurons, 0);
+
+  const closed = http.createServer();
+  const port = await startServer(closed);
+  await stopServer(closed);
+  const refusing = await spreadRig(t, { keys: ["cloudflare"], env: { GC_MOCK_CLOUDFLARE_BASE_URL: `http://127.0.0.1:${port}` } });
+  const r = await refusing.ask(CF_LLAMA);
+  assert.match(r.error.failoverTrail.join(), /:network-error$/);
+  assert.deepEqual([refusing.ledger.state.cloudflareNeuronsUsed, refusing.ledger.reservedNeurons], [0, 0], "connection refused");
+});
+
+test("139. An unfinished try through the AI Gateway is booked, and the direct try needs a reservation of its own", async (t) => {
+  const one = estimateCloudflareNeurons(CF_LLAMA_MODEL, 1000, 8000);
+  const usage = { prompt_tokens: 1000, completion_tokens: 10 };
+  for (const [before, hits, status] of [[0, 2, 200], [9500 - 1.5 * one, 1, 503]]) {
+    const rig = await spreadRig(t, {
+      keys: ["cloudflare"],
+      gateway: true,
+      timeoutMs: 300,
+      behave: (provider) => (provider.startsWith("gateway/") ? { silent: true } : { usage }),
+    });
+    rig.ledger.state.cloudflareNeuronsUsed = before;
+    const r = await rig.ask(CF_LLAMA, { tokens: 1000, body: { max_tokens: 8000 } });
+    assert.equal(r.status, status);
+    assert.equal(rig.hits.length, hits);
+    const expected = one + (status === 200 ? estimateCloudflareNeurons(CF_LLAMA_MODEL, 1000, 10) : 0);
+    const booked = rig.ledger.state.cloudflareNeuronsUsed - before;
+    assert.ok(booked >= expected && booked < expected + 5, `${booked} neurons booked, ${expected} expected`);
+    assert.ok(rig.ledger.state.cloudflareNeuronsUsed <= 9500);
+    assert.equal(rig.ledger.reservedNeurons, 0);
+    if (status !== 200) assert.match(r.error.failoverTrail.join(), /cf-gateway:network-fallback-direct,.*skipped\(neuron-watermark-/);
+  }
+});
+
+test("140. A real router stopped with requests in flight counts them after the restart", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-140-"));
+  let hits = 0;
+  const cloudflare = http.createServer((req) => {
+    hits += 1;
+    req.resume(); // never answered
+  });
+  const cfPort = await startServer(cloudflare);
+  t.after(async () => {
+    cloudflare.closeAllConnections();
+    await stopServer(cloudflare);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const envFile = path.join(tmpDir, ".env");
+  fs.writeFileSync(
+    envFile,
+    `CLOUDFLARE_API_TOKEN=test\nCF_GATEWAY_ENABLED=0\nGC_MOCK_CLOUDFLARE_BASE_URL=http://127.0.0.1:${cfPort}\n`,
+    { mode: 0o600 }
+  );
+  const env = { PATH: process.env.PATH, HOME: tmpDir, GC_FREEROUTER_CONFIG_DIR: tmpDir, GC_FREEROUTER_ENV_FILE: envFile };
+  const start = async () => {
+    const child = spawn(process.execPath, ["src/server.mjs", "--port", "0"], { env, stdio: ["ignore", "pipe", "inherit"] });
+    t.after(() => child.kill("SIGKILL"));
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    await until(() => /:\d+\/v1/.test(out));
+    return { child, url: `http://127.0.0.1:${out.match(/:(\d+)\/v1/)[1]}` };
+  };
+  const ask = (url) =>
+    fetch(`${url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: CF_LLAMA, max_tokens: 20000, messages: [{ role: "user", content: "hi" }] }), // 4,097 neurons
+    }).then((r) => r.status, () => "cut");
+
+  const first = await start();
+  const cut = [ask(first.url), ask(first.url)];
+  await until(() => hits === 2);
+  const exited = new Promise((resolve) => first.child.once("exit", resolve));
+  first.child.kill("SIGTERM");
+  await exited;
+  assert.deepEqual(await Promise.all(cut), ["cut", "cut"]);
+
+  const second = await start();
+  const status = await (await fetch(`${second.url}/v1/status`)).json();
+  assert.ok(status.cloudflare.neuronsUsedToday > 8190 && status.cloudflare.neuronsUsedToday < 8210, `${status.cloudflare.neuronsUsedToday}`);
+  assert.equal(await ask(second.url), 503);
+  assert.equal(hits, 2, "a third request would pass the stop");
+});
+
+test("141. The input of a streamed answer is booked, whole or broken off midway", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"] });
+  const input = 20 * 26.668; // 20,000 tokens
+  const reservation = estimateCloudflareNeurons(CF_LLAMA_MODEL, 20000, 700);
+  for (const behaviour of [{}, { cutAt: "middle" }]) {
+    rig.behave = () => behaviour;
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    await rig.ask(CF_LLAMA, { tokens: 20000, stream: true }).catch((e) => e);
+    await until(() => rig.ledger.inflight.size === 0);
+    const used = rig.ledger.state.cloudflareNeuronsUsed;
+    assert.ok(used > input && used < reservation - 100, `${JSON.stringify(behaviour)}: ${used} neurons`);
+    assert.equal(rig.audit().at(-1).neuronsDelta, used);
+  }
+});
+
+test("142. Every field that is sent to Cloudflare is counted, in bytes and not in characters", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"] });
+  const big = "d".repeat(80000); // 20,000 tokens: 533 neurons
+  for (const extra of [
+    { prompt: big },
+    { documents: [{ text: big }] },
+    { guided_json: { description: big } },
+    { chat_template_kwargs: { note: big } },
+    { metadata: { note: big } },
+    { a_field_of_tomorrow: big },
+  ]) {
+    rig.ledger.state.cloudflareNeuronsUsed = 9200;
+    assert.equal((await rig.ask(CF_LLAMA, { body: { max_tokens: 10, ...extra } })).status, 503, Object.keys(extra)[0]);
+  }
+  // 60,000 characters of three bytes: 1,200 neurons by bytes, 400 by characters.
+  const messages = [{ role: "user", content: "漢".repeat(60000) }];
+  rig.ledger.state.cloudflareNeuronsUsed = 8700;
+  assert.equal((await rig.ask(CF_LLAMA, { body: { max_tokens: 10, messages } })).status, 503, "three-byte characters");
+  assert.deepEqual(rig.hits, []);
+  rig.ledger.state.cloudflareNeuronsUsed = 8200;
+  assert.equal((await rig.ask(CF_LLAMA, { body: { max_tokens: 10, messages } })).status, 200);
+});
+
+test("143. add-model and the custom models file take only models with a confirmed free offer", async (t) => {
+  // Every provider is either held to its free models or known not to bill; a new one has to be decided on.
+  const doesNotBill = ["cloudflare", "groq", "nvidia", "ovhcloud"];
+  assert.deepEqual([...Object.keys(FREE_ONLY_MODELS), ...doesNotBill].sort(), Object.keys(PROVIDERS).sort());
+  for (const p of Object.values(PROVIDERS)) {
+    if (p.id === "blockrun") continue; // its one catalogue model could not be confirmed (gfr-8mq, P5)
+    for (const m of p.models) assert.equal(addableModelId(p.id, m.id), m.id, `${p.id}/${m.id} breaks its provider's rule`);
+  }
+
+  const refused = [
+    ["openrouter", "openai/gpt-5"],
+    ["openrouter", "https://openrouter.ai/anthropic/claude-sonnet-4.6"],
+    ["openrouter", "z-ai/glm-5.3"],
+    ["openrouter", "openai/gpt-5:free-trial"],
+    ["openrouter", ":free"],
+    ["kilo", "anthropic/claude-sonnet-4.6"],
+    ["tokenrouter", "deepseek/deepseek-v4.1-flash-1214"],
+    ["blockrun", "openai/gpt-5"],
+    ["blockrun", "openai/gpt-5:free"],
+    ["opencode", "claude-sonnet-4-6"],
+    ["google", "gemini-3-pro"],
+  ];
+  const accepted = [
+    ["openrouter", "test/new-model:free"],
+    ["kilo", "kilo-auto/free"],
+    ["tokenrouter", "deepseek/deepseek-v4.1-flash-1214-free"],
+    ["google", "gemini-3.6-flash"],
+    ["groq", "test/any"],
+  ];
+  const upstream = await noModelList(t);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-143-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const envFor = (dir) => ({
+    PATH: process.env.PATH,
+    HOME: dir,
+    GC_FREEROUTER_CONFIG_DIR: dir,
+    GC_FREEROUTER_ENV_FILE: path.join(dir, ".env"),
+    ...Object.fromEntries(Object.keys(PROVIDERS).map((id) => [`GC_MOCK_${id.toUpperCase()}_BASE_URL`, upstream])),
+  });
+  const add = async ([providerId, id], i) => {
+    const dir = path.join(tmpDir, String(i));
+    fs.mkdirSync(dir);
+    const r = await runScript(process.execPath, ["src/cli.mjs", "add-model", providerId, id], envFor(dir));
+    return { ...r, saved: fs.existsSync(path.join(dir, "freerouter-custom-models.json")), name: `${providerId} ${id}` };
+  };
+  const results = await Promise.all([...refused, ...accepted].map(add));
+  for (const r of results.slice(0, refused.length)) {
+    assert.deepEqual([r.code, r.saved], [1, false], `${r.name}: ${r.out}`);
+    assert.match(r.out, /not a model that .* lists as free\. Free there: .+ \(https:.*, 2026-12-22\)\. Nothing saved/, r.name);
+  }
+  for (const r of results.slice(refused.length)) assert.deepEqual([r.code, r.saved], [0, true], `${r.name}: ${r.out}`);
+
+  // A file from before this rule, or written by hand. A price in it is not overlooked either.
+  const rings = ["coding", "patrol", "dgk"];
+  const models = [...refused, ...accepted].map(([providerId, id]) => ({ providerId, id, rings }));
+  for (const field of ["inputCostUsd", "outputCostUsd", "inputCostPer1MUsd", "outputCostPer1MUsd"]) {
+    models.push({ providerId: "nvidia", id: `test/priced-${field}`, rings, [field]: 0.1 });
+  }
+  fs.writeFileSync(path.join(tmpDir, "freerouter-custom-models.json"), JSON.stringify({ models }));
+  const script = `import { PROVIDERS, RING_PRIORITIES, resolveCandidates } from "./src/catalog.mjs";
+    const known = () => [...Object.values(PROVIDERS).flatMap((p) => p.models.map((m) => p.id + " " + m.id)),
+      ...Object.values(RING_PRIORITIES).flat().map((pair) => pair.join(" "))];
+    const before = new Set(known());
+    resolveCandidates("auto");
+    console.log(JSON.stringify([...new Set(known())].filter((m) => !before.has(m)).sort()));`;
+  const added = await runScript(process.execPath, ["--input-type=module", "-e", script], envFor(tmpDir));
+  assert.deepEqual(JSON.parse(added.out), accepted.map((a) => a.join(" ")).sort());
+});
+
 // ---- Broken answers: the router process must survive each of these ----
 
 const askBroken = (rig, model, opts) =>
@@ -3641,6 +3975,271 @@ test("85. The local AI ring survives a cut answer and a client that disconnects"
   await until(() => rig.upstreamClosed === 1);
   rig.behave = () => ({});
   assert.equal((await rig.ask("gc-local", { stream: true })).status, 200);
+});
+
+// ---- Tokens of streamed answers: the provider's figures, or the text in the parts, never the wrapping (gfr-01a) ----
+
+// One part as Cloudflare and NVIDIA send it: one token in about 246 bytes.
+const streamPart = (fields) =>
+  `data: ${JSON.stringify({
+    id: "chatcmpl-0f6b7c1e2d3a4b5c6d7e8f901a2b3c4d",
+    object: "chat.completion.chunk",
+    created: 1766400000,
+    model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    system_fingerprint: null,
+    ...fields,
+  })}\n\n`;
+const tokenPart = (delta, index = 0) => streamPart({ choices: [{ index, delta, logprobs: null, finish_reason: null }] });
+const usagePart = (prompt_tokens, completion_tokens, extra = {}) =>
+  streamPart({ choices: [], usage: { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens, ...extra } });
+const DONE = "data: [DONE]\n\n";
+const WORDS = [" the", " router", " counts", " what", " was", " written", ",", " not", " wrap", "ping", ".", "\n"];
+const tokenParts = (n, key = "content") => Array.from({ length: n }, (_, i) => tokenPart({ [key]: WORDS[i % WORDS.length] }));
+const neuronsOf = (tokensIn, tokensOut) =>
+  estimateCloudflareNeurons(PROVIDERS.cloudflare.models.find((m) => `cloudflare/${m.id}` === CF_LLAMA), tokensIn, tokensOut);
+const asksUsage = (body) => body.stream_options?.include_usage === true;
+const NV_GLM = "nvidia/z-ai/glm-5.3-flash";
+
+test("131. A stream is counted by its text: at least one token a part, reasoning and tool calls included, wrapping never", () => {
+  const count = (raw, size = raw.length) => {
+    const meter = new StreamMeter();
+    const bytes = Buffer.from(raw);
+    const out = [];
+    for (let i = 0; i < bytes.length; i += size) out.push(meter.push(bytes.subarray(i, i + size)));
+    out.push(meter.end());
+    assert.equal(Buffer.concat(out).toString(), raw, "the client gets the bytes unchanged");
+    return meter.tokensOut;
+  };
+  assert.ok(Math.abs(tokenPart({ content: " the" }).length - 246) < 40, `${tokenPart({ content: " the" }).length} bytes`);
+  for (const key of ["content", "reasoning_content", "reasoning"]) {
+    const n = count(tokenParts(600, key).join("") + DONE);
+    assert.ok(n >= 600 && n <= 760, `${key}: ${n} for 600 tokens`);
+  }
+
+  const near = (raw, atLeast, atMost, name) => {
+    const n = count(raw);
+    assert.ok(n >= atLeast && n <= atMost, `${name}: ${n}, wanted ${atLeast} to ${atMost}`);
+  };
+  const prose = "The quick brown fox jumps over the lazy dog. ".repeat(20); // 10 tokens each
+  near(tokenPart({ content: prose }), 200, 280, "many tokens in one part");
+  near(tokenPart({ content: "1234567890".repeat(10) }), 100, 110, "digits");
+  near(tokenPart({ content: "\u8def\u7531\u5668".repeat(20) }), 60, 100, "Chinese");
+  near(tokenPart({ content: [{ type: "text", text: prose }] }), 200, 280, "content in a list");
+  near(tokenPart({ reasoning: prose, reasoning_details: [{ type: "reasoning.text", text: prose }] }), 200, 280, "reasoning sent twice");
+  near(tokenPart({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "save", arguments: JSON.stringify({ text: prose }) } }] }), 200, 280, "tool call");
+  near(tokenPart({ content: "a" }) + tokenPart({ content: "a" }, 1), 2, 2, "two choices");
+  near(tokenPart({ content: "" }).repeat(10), 10, 10, "tokens without visible text");
+  near(streamPart({ choices: [0, 1].map((index) => ({ index, delta: { content: "" } })) }), 2, 2, "two choices in one part");
+  near(streamPart({ choices: [{ index: 0, text: prose }] }), 200, 280, "completion format");
+  near('data: {"response":" the","p":"abcdefghijklmnopqrstuvwxyz0123456789"}\n\n'.repeat(50), 50, 70, "Cloudflare format with padding");
+  near(JSON.stringify({ choices: [{ message: { role: "assistant", content: prose } }] }), 200, 280, "a JSON body in place of a stream");
+  near(`data: ${prose}\n\n`, 200, 280, "a line that is no JSON");
+  near("getUserById ".repeat(50), 200, 210, "camelCase"); // get User By Id
+  near(Buffer.from(prose).toString("base64"), 500, 1200, "base64"); // 1,200 characters
+  near("a".repeat(3 * 1024 * 1024), 800000, 1000000, "a line without end");
+  near(": OPENROUTER PROCESSING\n\nevent: ping\nid: 7\nretry: 100\n\n" + DONE, 0, 0, "comments");
+
+  const endless = new StreamMeter();
+  for (let i = 0; i < 30; i += 1) {
+    endless.push(Buffer.alloc(100_000, "a"));
+    assert.ok(endless.held.length <= 1024 * 1024 + 100_000, "a line without end does not fill the memory");
+  }
+
+  // The same count wherever the network cuts the bytes, also inside a letter, and with CRLF.
+  const mixed = [...tokenParts(20), tokenPart({ content: "\u00e9\u8def\ud83d\ude80" }), DONE].join("");
+  for (const size of [1, 7, 100]) assert.equal(count(mixed, size), count(mixed), `pieces of ${size}`);
+  assert.equal(count(mixed.replaceAll("\n\n", "\r\n\r\n")), count(mixed));
+
+  // Usage figures replace the count, wherever and however they come.
+  const ten = tokenParts(10);
+  assert.equal(count(ten.join("") + usagePart(5, 7) + DONE), 7);
+  assert.equal(count(ten.join("") + streamPart({ choices: [], x_groq: { usage: { prompt_tokens: 5, completion_tokens: 7 } } })), 7);
+  assert.equal(count(ten.join("") + usagePart(5, 7, { total_tokens: 112 })), 107, "reasoning only in the total");
+  const growing = ten.map((p, i) => p.replace("}\n\n", `,"usage":{"prompt_tokens":5,"completion_tokens":${i + 1}}}\n\n`));
+  assert.equal(count(growing.join("")), 10, "growing figures");
+  assert.equal(count(growing.slice(0, 4).join("") + tokenPart({ content: "a" }).repeat(3)), 7, "parts after the last figures");
+  for (const useless of [0, null, "?", -3]) assert.ok(count(ten.join("") + usagePart(5, useless, { total_tokens: useless })) >= 10, String(useless));
+  const single = ten.map((p) => p.replace("}\n\n", ',"usage":{"prompt_tokens":5,"completion_tokens":1}}\n\n'));
+  assert.ok(count(single.join("")) >= 10, "figures for each part alone");
+});
+
+test("132. One-token parts are booked at what they are, with and without usage figures, at Cloudflare and other providers", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare", "groq", "nvidia"] });
+  const text = tokenParts(600).join("");
+  const seen = [];
+  const ask = async (model, sends, body = {}) => {
+    seen.length = 0;
+    rig.behave = (_p, _m, b) => (seen.push(b), { events: [text, ...(sends(b) ? [usagePart(1000, 600)] : []), DONE] });
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    assert.equal((await rig.ask(model, { stream: true, tokens: 1000, body })).status, 200);
+    return { entry: rig.audit().at(-1), used: rig.ledger.state.cloudflareNeuronsUsed, received: rig.received };
+  };
+  const GROQ = `groq/${PROVIDERS.groq.models[0].id}`;
+
+  for (const [model, asked] of [[CF_LLAMA, true], [GROQ, true], [NV_GLM, false]]) {
+    const isCf = model === CF_LLAMA;
+    // The provider sends figures if it is asked.
+    const exact = await ask(model, asksUsage);
+    assert.equal(asksUsage(seen[0]), asked, `${model} is ${asked ? "" : "not "}asked for usage figures`);
+    if (asked) assert.deepEqual([exact.entry.tokensIn, exact.entry.tokensOut], [1000, 600], model);
+    assert.equal(exact.received, text + DONE, "the client gets no usage part that it did not ask for");
+    if (isCf) assert.equal(exact.used, neuronsOf(1000, 600));
+
+    // It never sends any.
+    const counted = await ask(model, () => false);
+    assert.ok(counted.entry.tokensOut >= 600 && counted.entry.tokensOut <= 760, `${model}: ${counted.entry.tokensOut} for 600 tokens`);
+    if (isCf) assert.ok(counted.used >= neuronsOf(1000, 600) && counted.used <= neuronsOf(1100, 760), `${counted.used} neurons`);
+    assert.equal(counted.entry.neuronsDelta, counted.used);
+    assert.equal(counted.received, text + DONE);
+
+    // The client asks for them itself.
+    const own = await ask(model, asksUsage, { stream_options: { include_usage: true } });
+    assert.deepEqual([own.entry.tokensIn, own.entry.tokensOut], [1000, 600], model);
+    assert.equal(own.received, text + usagePart(1000, 600) + DONE, "and gets them");
+  }
+
+  // Other stream options stay; a usage part that also carries a choice is passed on.
+  await ask(CF_LLAMA, asksUsage, { stream_options: { include_usage: false, include_obfuscation: false } });
+  assert.deepEqual(seen[0].stream_options, { include_usage: true, include_obfuscation: false });
+  const last = streamPart({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 9, completion_tokens: 600 } });
+  rig.behave = () => ({ events: [text, last, DONE] });
+  await rig.ask(CF_LLAMA, { stream: true });
+  assert.equal(rig.received, text + last + DONE);
+  assert.equal(rig.audit().at(-1).tokensOut, 600);
+
+  // A request that is not streamed is not changed.
+  rig.behave = (_p, _m, b) => (seen.unshift(b), {});
+  await rig.ask(CF_LLAMA);
+  assert.equal(seen[0].stream_options, undefined);
+});
+
+test("133. A stream that breaks off, stalls or loses its client books what was received", async (t) => {
+  const parts = tokenParts(300).join("");
+  const rig = await spreadRig(t, { keys: ["cloudflare", "nvidia"], streamIdleMs: 300 });
+  const broken = async (model, behaviour, code) => {
+    rig.behave = () => behaviour;
+    rig.clearCooldowns();
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    await askBroken(rig, model, { tokens: 1000 });
+    await until(() => rig.ledger.inflight.size === 0);
+    const entry = rig.audit().at(-1);
+    assert.equal(entry.errorCode, code);
+    assert.equal(rig.ledger.state.cloudflareNeuronsUsed, entry.neuronsDelta);
+    assert.equal(rig.ledger.reservedNeurons, 0);
+    return entry;
+  };
+  for (const [ending, code] of [["cut", "UPSTREAM_STREAM_CUT"], ["stall", "UPSTREAM_STREAM_STALLED"]]) {
+    for (const model of [CF_LLAMA, NV_GLM]) {
+      const entry = await broken(model, { events: [parts], ending }, code);
+      assert.ok(entry.tokensOut >= 300 && entry.tokensOut <= 400, `${model} ${ending}: ${entry.tokensOut} for 300 tokens`);
+      if (model === CF_LLAMA) assert.ok(entry.neuronsDelta >= neuronsOf(1000, 300) && entry.neuronsDelta <= neuronsOf(1100, 400));
+    }
+  }
+  const cached = await broken(CF_LLAMA, { events: [parts], ending: "cut", headers: { "cf-aig-cache-status": "HIT" } }, "UPSTREAM_STREAM_CUT");
+  assert.equal(cached.neuronsDelta, 0, "an answer from the gateway's cache costs nothing");
+  // Half a part at the end still counts; figures that came before the cut are used, plus what came after them.
+  const half = await broken(CF_LLAMA, { events: [parts, tokenPart({ content: " end" }).slice(0, 200)], ending: "cut" }, "UPSTREAM_STREAM_CUT");
+  assert.ok(half.tokensOut > cached.tokensOut && half.tokensOut <= 500, `${half.tokensOut}, without the half ${cached.tokensOut}`);
+  const figures = await broken(CF_LLAMA, { events: [parts, usagePart(1200, 350), tokenPart({ content: "a" })], ending: "cut" }, "UPSTREAM_STREAM_CUT");
+  assert.deepEqual([figures.tokensIn, figures.tokensOut, figures.neuronsDelta], [1200, 351, neuronsOf(1200, 351)]);
+
+  const client = new AbortController();
+  rig.behave = () => ({ events: [parts], ending: "stall" });
+  rig.clearCooldowns();
+  rig.received = "";
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  const pending = rig.ask(CF_LLAMA, { stream: true, tokens: 1000, signal: client.signal }).catch((e) => e);
+  await until(() => rig.received.length === parts.length);
+  client.abort();
+  await pending;
+  await until(() => rig.ledger.inflight.size === 0);
+  const left = rig.audit().at(-1);
+  assert.equal(left.errorCode, "CLIENT_DISCONNECTED");
+  assert.ok(left.tokensOut >= 300 && left.tokensOut <= 400, `${left.tokensOut}`);
+  assert.equal(rig.ledger.state.cloudflareNeuronsUsed, left.neuronsDelta);
+});
+
+test("134. Streams and reservations together: the day's allowance is used, and the 9,500 stop still holds", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"] });
+  const used = () => rig.ledger.state.cloudflareNeuronsUsed;
+  const real = (n) => n * neuronsOf(1000, 700); // 170 neurons a request
+  for (const withUsage of [true, false]) {
+    rig.behave = () => ({ events: [tokenParts(700).join(""), ...(withUsage ? [usagePart(1000, 700)] : []), DONE] });
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    let served = 0;
+    while (served < 99 && (await rig.ask(CF_LLAMA, { stream: true, tokens: 1000, body: { max_tokens: 1500 } })).status === 200) served += 1;
+    // 54 fit by the real figures. By bytes / 16 it was 5.
+    assert.ok(withUsage ? served === 54 : served >= 43 && served < 54, `${served} served, usage figures: ${withUsage}`);
+    assert.ok(used() >= real(served) - 0.01 && used() <= 9500, `${used()} booked, ${real(served)} real`);
+  }
+
+  // The two cases of gfr-v5s, streamed, with answers as long as they are allowed to be.
+  const long = tokenPart({ content: " the" }).repeat(16000);
+  rig.behave = () => ({ events: [long, DONE] });
+  rig.hits.length = 0;
+  rig.ledger.state.cloudflareNeuronsUsed = 8600;
+  assert.equal((await rig.ask(CF_LLAMA, { stream: true, body: { max_tokens: 16000 } })).status, 503);
+  assert.deepEqual([rig.hits.length, used()], [0, 8600]);
+
+  const hold = gate();
+  rig.behave = () => ({ hold: hold.promise, events: [long, DONE] });
+  rig.ledger.state.cloudflareNeuronsUsed = 2400;
+  const all = Promise.all(Array.from({ length: 8 }, (_, i) => rig.ask(CF_LLAMA, { stream: true, agent: `r${i}`, body: { max_tokens: 16000 } })));
+  await until(() => rig.hits.length >= 2);
+  hold.open();
+  assert.equal((await all).filter((r) => r.status === 200).length, 2);
+  assert.equal(rig.hits.length, 2);
+  assert.ok(used() >= 2400 + 2 * 16 * 204.805 && used() <= 9500, `${used()} neurons`);
+  assert.equal(rig.ledger.reservedNeurons, 0);
+
+  // A text that counts as more tokens than the request may produce is booked at the limit that was reserved.
+  rig.behave = () => ({ events: [tokenPart({ content: "{}[]();:".repeat(500) }), DONE] });
+  rig.ledger.state.cloudflareNeuronsUsed = 0;
+  await rig.ask(CF_LLAMA, { stream: true, body: { max_tokens: 1000 } });
+  assert.equal(rig.audit().at(-1).tokensOut, 1000);
+});
+
+test("135. A model that refuses the usage option is asked again without it, and from then on not asked for it", async (t) => {
+  const rig = await spreadRig(t, { keys: ["cloudflare"], ovh: false });
+  const events = [tokenParts(50).join(""), DONE];
+  const options = [];
+  for (const status of [400, 422]) {
+    for (const model of [CF_LLAMA, "gc-free-patrol"]) {
+      rig.ledger.noStreamUsageOption.clear();
+      options.length = 0;
+      rig.behave = (_p, _m, b) => (options.push(asksUsage(b)), asksUsage(b) ? { status } : { events });
+      for (let i = 0; i < 2; i += 1) {
+        assert.equal((await rig.ask(model, { stream: true })).status, 200, `${status} ${model}`);
+        assert.equal(rig.received, events.join(""));
+      }
+      assert.deepEqual(options, [true, false, false]);
+      assert.equal(rig.ledger.state.modelCooldowns[CF_LLAMA], undefined, "the model is not rested for it");
+      assert.ok(rig.audit().at(-2).failoverTrail.includes(`${CF_LLAMA}:http-${status}-retry-without-usage-option`));
+      assert.equal(rig.ledger.reservedNeurons, 0);
+    }
+  }
+  // A request that is refused either way says nothing about the option.
+  rig.ledger.noStreamUsageOption.clear();
+  options.length = 0;
+  rig.behave = (_p, _m, b) => (options.push(asksUsage(b)), { status: 400 });
+  assert.equal((await rig.ask(CF_LLAMA, { stream: true })).status, 400);
+  assert.deepEqual(options, [true, false]);
+  assert.equal(rig.ledger.noStreamUsageOption.size, 0);
+});
+
+test("136. A paid stream is booked at the price the provider reports, or by its text", async (t) => {
+  const rig = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  const cost = async (events) => {
+    rig.behave = () => ({ events: [...events, DONE] });
+    rig.ledger.state.paidCostUsdToday = 0;
+    assert.equal((await rig.ask("gc-paid-budget", { stream: true, tokens: 1000 })).status, 200);
+    assert.equal(rig.audit().at(-1).costUsd, rig.ledger.state.paidCostUsdToday);
+    return rig.ledger.state.paidCostUsdToday;
+  };
+  assert.equal(await cost([...tokenParts(600), usagePart(1000, 600, { cost: 0.0123 })]), 0.0123);
+  const byTokens = await cost([...tokenParts(600), usagePart(1000, 600)]);
+  const byText = await cost(tokenParts(600));
+  assert.ok(byText >= byTokens && byText <= byTokens * 1.2, `${byText} by text, ${byTokens} by tokens`);
 });
 
 // ---- Requests above the catalogue context limit, and orders when the floor is not met ----
@@ -4687,7 +5286,7 @@ test("126. The clear address refuses a caller from another machine", async () =>
       const req = Object.assign(Readable.from([Buffer.from('{"all":true}')]), {
         method: "POST",
         url: "/v1/refusals/clear",
-        headers: { "x-gc-local-admin": "1" },
+        headers: { host: "127.0.0.1:4010", "x-gc-local-admin": "1" },
         socket: { remoteAddress },
       });
       let status;
@@ -4909,7 +5508,7 @@ test("97. With OVHCLOUD_API_KEY set, no request to OVHcloud carries a key; statu
       assert.match((await rig.ask(model)).served, /^ovhcloud\//);
     }
   }
-  await fetch(`http://127.0.0.1:${port}/v1/models/sync`, { method: "POST" });
+  await fetch(`http://127.0.0.1:${port}/v1/models/sync`, { method: "POST", headers: { "x-gc-local-admin": "1" } });
 
   // The command line: doctor, its live check, add-model's look-up and status.
   const cliEnv = {
@@ -5001,6 +5600,292 @@ test("98. add-key ovhcloud explains why and saves nothing", async (t) => {
 
   const help = fs.readFileSync("commands/add-key/help.md", "utf8");
   assert.match(help, /ovhcloud .*free only without a key and bills requests made with one/);
+});
+
+// ---- The wait that is really in force, per model (gfr-37u) ----
+
+const OVH_DS = "DeepSeek-V4.1-Flash-1017";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const FIXED_NOW = Date.UTC(2026, 11, 18, 18, 48); // the day of the report, 5 h 12 min before 00:00 UTC
+const JAN_1 = String(Date.UTC(2027, 0, 1) / 1000);
+const providerRow = (ledger, id, nowMs, env = {}) => buildStatusPayload(env, ledger, nowMs).providers.find((p) => p.id === id);
+const testLedger = (t, nowMs = FIXED_NOW) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-37u-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = new QuotaLedger(path.join(dir, "ledger.json"));
+  ledger.state = ledger._emptyState(nowMs);
+  return ledger;
+};
+// What the router does with a 429, at a fixed time.
+const answer429 = (ledger, providerId, modelId, headers, nowMs = FIXED_NOW) => {
+  const h = new Headers(headers);
+  ledger.updateRateLimitHeaders(providerId, h, nowMs, modelId);
+  const retry = readRetryAfter(h, 60, nowMs);
+  ledger.markCooldown(providerId, modelId, retry.seconds, `http-429(retry-${retry.seconds}s)`, nowMs, retry);
+};
+
+test("137. One OVHcloud 429 with a reset in 13 days: only that model waits, until 00:00 UTC, and the source is kept", (t) => {
+  const ledger = testLedger(t);
+  answer429(ledger, "ovhcloud", OVH_DS, { "x-ratelimit-reset": JAN_1 });
+  const row = providerRow(ledger, "ovhcloud", FIXED_NOW);
+  assert.equal(row.cooldownRemainingSec, 0);
+  assert.equal(row.nextResetAtMs, null);
+  assert.equal(row.resetSource, "rolling-window");
+  assert.equal(row.headerReset, null);
+  assert.doesNotMatch(JSON.stringify(row), /317h/);
+  assert.deepEqual(row.models.filter((m) => m.cooldownSec > 0).map((m) => m.id), [OVH_DS]);
+  assert.deepEqual(row.models.find((m) => m.id === OVH_DS).cooldown, {
+    untilMs: Date.UTC(2026, 11, 19),
+    untilIso: "2026-12-19T00:00:00.000Z",
+    remainingSec: 5 * 3600 + 12 * 60,
+    reason: "http-429",
+    header: "x-ratelimit-reset",
+    namedResetAtIso: "2027-01-01T00:00:00.000Z",
+    why: "http-429, x-ratelimit-reset says 2027-01-01 00:00 UTC; tried again sooner",
+  });
+  // The wait shown is the one in force: the model is ready again at that moment, not before.
+  const midnight = Date.UTC(2026, 11, 19);
+  assert.ok(ledger.getCooldownRemainingSec("ovhcloud", OVH_DS, midnight - 1) > 0);
+  assert.equal(ledger.getCooldownRemainingSec("ovhcloud", OVH_DS, midnight), 0);
+});
+
+test("138. A provider waits only when all its models do, and then for the first one", (t) => {
+  const ledger = testLedger(t);
+  const [a, b, c] = PROVIDERS.ovhcloud.models.map((m) => m.id);
+  answer429(ledger, "ovhcloud", a, { "retry-after": "7200" });
+  answer429(ledger, "ovhcloud", b, { "retry-after": "600" });
+  let row = providerRow(ledger, "ovhcloud", FIXED_NOW);
+  assert.equal(row.cooldownRemainingSec, 0);
+  assert.equal(row.nextResetAtMs, null);
+  assert.deepEqual(row.models.map((m) => m.cooldown?.why ?? null), ["http-429, time from retry-after", "http-429, time from retry-after", null]);
+  answer429(ledger, "ovhcloud", c, {});
+  row = providerRow(ledger, "ovhcloud", FIXED_NOW);
+  assert.equal(row.cooldownRemainingSec, 60);
+  assert.equal(row.nextResetAtMs, FIXED_NOW + 60000);
+  assert.equal(row.resetSource, "cooldown-timer");
+  assert.equal(row.models.find((m) => m.id === c).cooldown.why, "http-429");
+});
+
+test("139. A reset time is kept with its header and model, up to 24 hours ahead; no odd value breaks the status", (t) => {
+  const kept = (headers) => {
+    const ledger = testLedger(t);
+    ledger.updateRateLimitHeaders("groq", new Headers(headers), FIXED_NOW, "m1");
+    const s = ledger.state.providers.groq;
+    return [s.resetRequestsAtMs && s.resetRequestsAtMs - FIXED_NOW, s.resetRequestsFrom?.header ?? null, s.resetTokensAtMs && s.resetTokensAtMs - FIXED_NOW, s.resetTokensFrom?.header ?? null];
+  };
+  assert.deepEqual(kept({ "x-ratelimit-reset-requests": "2m", "x-ratelimit-reset-tokens": "7s" }), [120000, "x-ratelimit-reset-requests", 7000, "x-ratelimit-reset-tokens"]);
+  assert.deepEqual(kept({ "x-ratelimit-reset": "30", "retry-after": "9" }), [30000, "x-ratelimit-reset", null, null]);
+  assert.deepEqual(kept({ "retry-after": "86400" }), [DAY_MS, "retry-after", null, null]);
+  assert.deepEqual(kept({ "retry-after": "86401", "x-ratelimit-reset-tokens": "25h" }), [null, null, null, null]);
+
+  // An implausible time replaces an earlier plausible one: the newest answer counts.
+  const ledger = testLedger(t);
+  const groq = ledger.state.providers.groq;
+  ledger.updateRateLimitHeaders("groq", new Headers({ "retry-after": "60" }), FIXED_NOW, "m1");
+  ledger.updateRateLimitHeaders("groq", new Headers({ "retry-after": "900000" }), FIXED_NOW, "m1");
+  assert.deepEqual([groq.resetRequestsAtMs, groq.resetRequestsFrom], [null, null]);
+
+  // Microseconds or a number no date can hold: the model still rests, and the status can be read.
+  for (const value of ["1797552000000000", "1e300"]) {
+    const odd = testLedger(t);
+    answer429(odd, "ovhcloud", OVH_DS, { "x-ratelimit-reset": value });
+    const row = providerRow(odd, "ovhcloud", FIXED_NOW);
+    const { cooldown } = row.models.find((m) => m.id === OVH_DS);
+    assert.equal(cooldown.namedResetAtIso, null);
+    assert.equal(cooldown.why, "http-429, no plausible time in x-ratelimit-reset");
+    assert.equal(row.nextResetAtMs, null);
+  }
+
+  // A ledger written by the version before this one still holds such a time, without its source.
+  const old = testLedger(t);
+  const single = Object.values(PROVIDERS).find((p) => p.models.length === 1).id;
+  for (const id of ["ovhcloud", single]) {
+    old.state.providers[id].resetRequestsAtMs = Number(JAN_1) * 1000;
+    const row = providerRow(old, id, FIXED_NOW);
+    assert.equal(row.headerReset, null);
+    assert.notEqual(row.resetSource, "upstream-header");
+  }
+});
+
+test("140. A header's reset time is shown for its model, and for the provider only when it has one model", (t) => {
+  const single = Object.values(PROVIDERS).find((p) => p.models.length === 1);
+  assert.ok(single && PROVIDERS.groq.models.length > 1);
+  for (const [p, scope] of [[single, "provider"], [PROVIDERS.groq, "model"]]) {
+    const ledger = testLedger(t);
+    const modelId = p.models[0].id;
+    ledger.updateRateLimitHeaders(p.id, new Headers({ "x-ratelimit-reset-requests": "2m", "x-ratelimit-reset-tokens": "7s" }), FIXED_NOW, modelId);
+    const row = providerRow(ledger, p.id, FIXED_NOW);
+    assert.equal(row.headerReset.atMs, FIXED_NOW + 120000);
+    assert.equal(row.headerReset.header, "x-ratelimit-reset-requests");
+    assert.equal(row.headerReset.modelId, modelId);
+    assert.equal(row.resetSource === "upstream-header", scope === "provider", p.id);
+    assert.equal(row.nextResetAtMs === FIXED_NOW + 120000, scope === "provider", p.id);
+  }
+});
+
+test("141. Through the router: a far reset rests one model, the others answer, and CLI and page say which one waits", async (t) => {
+  const far = Date.now() + 13 * DAY_MS;
+  const rig = await spreadRig(t, {
+    behave: (_provider, model) => (model === OVH_DS ? { status: 429, headers: { "x-ratelimit-reset": String(Math.floor(far / 1000)) } } : {}),
+  });
+  await rig.ask(`ovhcloud/${OVH_DS}`);
+  // The router names the model whose answer carried a reset time.
+  const near = await spreadRig(t, { behave: () => ({ headers: { "x-ratelimit-reset": "60" } }) });
+  await near.ask(`ovhcloud/${OVH_DS}`);
+  assert.deepEqual(near.ledger.state.providers.ovhcloud.resetRequestsFrom, { header: "x-ratelimit-reset", modelId: OVH_DS });
+  const other = PROVIDERS.ovhcloud.models.find((m) => m.id !== OVH_DS).id;
+  assert.equal((await rig.ask(`ovhcloud/${other}`)).status, 200);
+  const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
+  const row = status.providers.find((p) => p.id === "ovhcloud");
+  assert.equal(row.nextResetAtMs, null);
+  assert.equal(row.cooldownRemainingSec, 0);
+  const waiting = row.models.filter((m) => m.cooldown);
+  assert.deepEqual(waiting.map((m) => [m.id, m.cooldown.header]), [[OVH_DS, "x-ratelimit-reset"]]);
+  assert.ok(waiting[0].cooldown.untilMs <= nextUtcMidnightMs());
+
+  const daemon = http.createServer((req, res) => res.end(JSON.stringify({ ...status, accounts: {} })));
+  const port = await startServer(daemon);
+  t.after(() => stopServer(daemon));
+  const { code, out } = await runCommand(process.execPath, ["src/cli.mjs", "status"], { dir: path.dirname(rig.ledgerFile), port });
+  assert.equal(code, 0, out);
+  const lines = out.split("\n");
+  const at = lines.findIndex((l) => l.startsWith("OVHcloud"));
+  assert.match(lines[at], / READY +60s RPM/);
+  const wait = lines.slice(at + 1).find((l) => l.startsWith("  resting: "));
+  assert.match(wait, /^ {2}resting: DeepSeek-V4\.1-Flash-1017 for .+ \(http-429, x-ratelimit-reset says \d{4}-\d\d-\d\d \d\d:\d\d UTC; tried again sooner\)$/);
+  assert.equal(lines.filter((l) => l.startsWith("  resting: ")).length, 1);
+
+  // The page's own function, on the same data.
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const [source] = html.match(/function renderModelWaits\(p, nowMs\) \{[\s\S]*?\n {4}\}\n/);
+  const render = new Function("esc", "fmtCountdownMs", `${source} return renderModelWaits;`)((s) => String(s).replace(/</g, "&lt;"), () => "5h");
+  assert.equal(
+    render(row, Date.now()),
+    `<div class="reset-sub"><code>${OVH_DS}</code> rests 5h (${waiting[0].cooldown.why})</div>`
+  );
+  assert.match(html, /badge \+= renderModelWaits\(p, nowMs\);/);
+  const limit = { configured: true, models: [{ id: "m1" }, { id: "m2" }], headerReset: { modelId: "m<1", header: "x-ratelimit-reset", atMs: 1 } };
+  assert.equal(render(limit, 0), '<div class="reset-sub">Limit of <code>m&lt;1</code> resets in 5h (x-ratelimit-reset)</div>');
+  assert.equal(render({ ...limit, models: [{ id: "m1" }] }, 0), "");
+  assert.equal(render({ ...row, quotaExhaustedUntilReset: true }, 0), "");
+});
+
+test("142. Routing is unchanged: no requests left and a far reset still block a provider for the day", async (t) => {
+  assert.equal(readRetryAfter(new Headers({ "x-ratelimit-reset": JAN_1 }), 60, FIXED_NOW).seconds, 86400);
+  const rig = await spreadRig(t, { keys: ["groq"], ovh: true });
+  const groqModel = PROVIDERS.groq.models[0].id;
+  rig.ledger.updateRateLimitHeaders("groq", new Headers({ "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "300h" }), Date.now(), groqModel);
+  assert.equal((await rig.ask("gc-free-private")).served.split("/")[0], "ovhcloud");
+});
+
+// ---- A model out of service: NVIDIA's "DEGRADED" (gfr-jn2) ----
+
+const ULTRA = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
+const ULTRA_ID = ULTRA.slice("nvidia/".length);
+const DEGRADED_BODY = `{"title":"Bad Request","detail":"Function id '...': DEGRADED function cannot be invoked"}`; // as seen on 2026-12-19
+const degradedUltra = (_provider, model) => (model === ULTRA_ID ? { status: 400, text: DEGRADED_BODY } : {});
+
+test("131. A model asked for by name that is DEGRADED gives 503 with the reason, and is left alone for 10 minutes", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: degradedUltra });
+  for (const opts of [{}, { stream: true }, { headers: { "x-gc-tolerance": "critical" } }]) {
+    const r = await rig.ask(ULTRA, opts);
+    assert.deepEqual([r.status, r.error.code, r.error.type], [503, "MODEL_OUT_OF_SERVICE", "model_out_of_service"]);
+    assert.ok(r.error.message.includes(ULTRA), r.error.message);
+    assert.match(r.error.message, /out of service.*DEGRADED.*not at fault.*again in (?:10m|9m \d+s)/);
+    assert.equal(rig.audit().at(-1).errorCode, "MODEL_OUT_OF_SERVICE");
+  }
+  assert.deepEqual(rig.hits, [ULTRA], "asked once; the other two requests did not reach NVIDIA");
+  const rest = rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID);
+  assert.ok(rest > 590 && rest <= 600, `rests ${rest} s`);
+  assert.equal(rig.ledger.getRefusal("nvidia", ULTRA_ID), null);
+
+  // After the rest it is asked again, and answers when NVIDIA has brought it back.
+  rig.ledger.state.modelCooldowns[ULTRA].untilMs = Date.now() - 1;
+  assert.equal(rig.ledger.getOutOfServiceUntilMs("nvidia", ULTRA_ID), 0);
+  rig.behave = () => ({});
+  assert.equal((await rig.ask(ULTRA)).status, 200);
+
+  // The reason goes with the rest: another failure of the same model is no "out of service".
+  rig.behave = () => ({ status: 500 });
+  assert.equal((await rig.ask(ULTRA)).error.code, "FREE_POOL_EXHAUSTED");
+});
+
+test("132. A ring goes on to the next model when one is DEGRADED, and does not ask that one again for 10 minutes", async (t) => {
+  for (const env of [{}, { GC_ROUTER_SPREAD: "0" }]) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, env, behave: (_p, model) => (model === ULTRA_ID ? { status: 400, text: DEGRADED_BODY } : { status: 500 }) });
+    const first = await rig.ask("gc-free-coding", { tokens: env.GC_ROUTER_SPREAD ? 5 : 300_000 }); // also above every context limit
+    assert.ok(first.error.failoverTrail.includes(`${ULTRA}:http-400-out-of-service`), first.error.failoverTrail.join());
+    assert.equal(first.error.code, "FREE_POOL_EXHAUSTED", "a ring is not one model");
+    const rest = rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID);
+    assert.ok(rest > 590 && rest <= 600, `rests ${rest} s`);
+
+    rig.behave = () => ({});
+    for (const [key, entry] of Object.entries(rig.ledger.state.modelCooldowns)) if (key !== ULTRA && key.startsWith("nvidia/")) entry.untilMs = 0;
+    rig.hits.length = 0;
+    for (let i = 0; i < 5; i += 1) assert.equal((await rig.ask("gc-free-coding", { agent: `a${i}` })).status, 200);
+    assert.ok(rig.hits.length === 5 && !rig.hits.includes(ULTRA), rig.hits.join());
+  }
+});
+
+test("133. Any other 400 is treated as before, also when it quotes a request that says DEGRADED", async (t) => {
+  const say = (content) => ({ body: { messages: [{ role: "user", content }] } });
+  const other = [
+    ['{"error":{"message":"max_tokens is too large"}}', "hello"],
+    ['{"error":{"message":"the service is degraded by long prompts"}}', "hello"],
+    [`{"error":{"message":"invalid message: 'Why is it DEGRADED?'"}}`, "Why is it DEGRADED?"],
+    [`{"error":{"message":"invalid message: ${DEGRADED_BODY.match(/Function[^"]*/)[0]}"}}`, DEGRADED_BODY],
+  ];
+  for (const [text, content] of other) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text }) });
+    const r = await rig.ask(ULTRA, say(content));
+    assert.deepEqual([r.status, r.error], [400, JSON.parse(text).error]);
+    assert.equal(rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID), 0);
+    const ring = await rig.ask("gc-free-coding", say(content));
+    assert.ok(ring.error.failoverTrail.includes(`${ULTRA}:http-400-compat-failover`), ring.error.failoverTrail.join());
+    assert.ok(rig.ledger.getCooldownRemainingSec("nvidia", ULTRA_ID) <= 45);
+  }
+  // NVIDIA's own sentence counts whatever the request says; its word in another sentence counts when it is NVIDIA's.
+  for (const [text, content] of [[DEGRADED_BODY, DEGRADED_BODY], ['{"detail":"The function is in state DEGRADED"}', "hello"]]) {
+    const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text }) });
+    assert.equal((await rig.ask(ULTRA, say(content))).error.code, "MODEL_OUT_OF_SERVICE");
+  }
+});
+
+test("134. /v1/status and the dashboard show which model is out of service, until it is asked again", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: degradedUltra });
+  await rig.ask(ULTRA);
+  const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
+  const nvidia = status.providers.find((p) => p.id === "nvidia");
+  assert.deepEqual(nvidia.models.filter((m) => m.outOfServiceUntilMs !== null).map((m) => m.compositeId), [ULTRA]);
+  const { outOfServiceUntilMs } = nvidia.models.find((m) => m.compositeId === ULTRA);
+  assert.ok(Math.abs(outOfServiceUntilMs - Date.now() - 600_000) < 10_000);
+
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const [countdown] = html.match(/function fmtCountdownMs\([\s\S]*?\n    }\n/);
+  const [render] = html.match(/function renderOutOfService\([\s\S]*?\n    }\n/);
+  const show = new Function("p", "nowMs", "esc", `${countdown} ${render} return renderOutOfService(p, nowMs);`);
+  assert.equal(html.split("+ renderOutOfService(p, nowMs) +").length, 2, "in the calm view");
+  assert.equal(html.split("modelCell += renderOutOfService(p, nowMs);").length, 2, "in the operator view");
+  const shown = show(nvidia, outOfServiceUntilMs - 125_000, String);
+  assert.match(shown, /OUT OF SERVICE<\/span> <code>nvidia\/nemotron-3-ultra-550b-a55b<\/code>.*asked again in 2m 05s/);
+  assert.equal(shown.split("OUT OF SERVICE").length, 2, "one model, one line");
+  assert.equal(show(nvidia, outOfServiceUntilMs, String), "");
+  assert.equal(show({ ...nvidia, configured: false }, outOfServiceUntilMs - 125_000, String), "");
+});
+
+test("135. An empty ring and a refused critical request keep their own reason when a model is out of service", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, behave: () => ({ status: 400, text: DEGRADED_BODY }) });
+  const [first] = resolveCandidates("gc-free-dgk").candidates;
+  assert.equal(first.provider.id, "nvidia");
+  assert.equal((await rig.ask("gc-free-dgk")).error.code, "FREE_POOL_EXHAUSTED");
+  assert.ok(rig.ledger.getOutOfServiceUntilMs("nvidia", first.model.id) > 0);
+
+  const light = PROVIDERS.nvidia.models.find((m) => !inferCriticalEligibility(m.id, m.criticalEligible));
+  const byName = `nvidia/${light.id}`;
+  assert.equal((await rig.ask(byName)).error.code, "MODEL_OUT_OF_SERVICE");
+  assert.equal((await rig.ask(byName, { headers: { "x-gc-tolerance": "critical" } })).error.code, "CRITICAL_QUALITY_GATE_EXHAUSTED");
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {

@@ -586,7 +586,8 @@
     if (told && (!document.activeElement || document.activeElement === document.body)) told.focus({ preventScroll: true });
   }
   async function call(url, options) {
-    const r = await fetch(url, options);
+    // The router takes changes only with this header, which another web site cannot send.
+    const r = await fetch(url, options && { ...options, headers: { ...options.headers, "x-gc-local-admin": "1" } });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error((body.error && body.error.message) || "HTTP " + r.status);
     return body;

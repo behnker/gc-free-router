@@ -61,6 +61,7 @@ async function open(hash, answer, { onPost } = {}) {
   const location = { hash, search: "" };
   const window = { addEventListener: on, scrollTo() {}, scrollBy() {} };
   const fetch = async (url, options = {}) => {
+    if (options.method) assert.equal(options.headers["x-gc-local-admin"], "1", `${options.method} ${url}: the router refuses a change without it`);
     const body = options.method ? await (async () => {
       sent.push({ method: options.method, url, body: options.body ? JSON.parse(options.body) : null });
       return onPost ? onPost(sent.at(-1)) : { ok: true };

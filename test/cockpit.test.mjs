@@ -29,7 +29,7 @@ import {
 import { QuotaLedger } from "../src/ledger.mjs";
 import { compareScores, jobScore, mergeScores } from "../src/model-scores.mjs";
 import { RoleChoiceStore, applyRoleChoice } from "../src/role-choices.mjs";
-import { createRouterServer, mayChangeRouting } from "../src/server.mjs";
+import { createRouterServer } from "../src/server.mjs";
 
 const NOW = Date.parse("2026-12-22T10:00:00Z");
 const catalogue = listAllAllowlistedModels();
@@ -399,6 +399,7 @@ test("cockpit: the size most requests stay under is the 90th percentile, and wha
 
 // ---------------------------------------------------------------- choosing a model for a role
 
+const LOCAL = { "x-gc-local-admin": "1" }; // what the page and local programs send with a change
 const listen = (server) => new Promise((r) => server.listen(0, "127.0.0.1", () => r(server.address().port)));
 
 async function rig(t, behave = () => 200) {
@@ -427,7 +428,7 @@ async function rig(t, behave = () => 200) {
   const base = `http://127.0.0.1:${port}`;
   return {
     hits, base,
-    choose: (role, model, headers = {}) => fetch(`${base}/v1/role-models`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ role, model }) }),
+    choose: (role, model, headers = {}) => fetch(`${base}/v1/role-models`, { method: "POST", headers: { "content-type": "application/json", ...LOCAL, ...headers }, body: JSON.stringify({ role, model }) }),
     ask: async (model, agent, headers = {}, content = "hi") => {
       const r = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json", "x-gc-agent": agent, ...headers }, body: JSON.stringify({ model, messages: [{ role: "user", content }] }) });
       await r.text();
@@ -446,7 +447,7 @@ test("role model: a choice goes first for that role only, and taking it back wor
   assert.notEqual((await r.ask("gc-free-patrol", "x/gastown.witness")).selection, "role-choice");
   assert.equal((await r.ask(LIGHTNING, "gastown.boot")).served, LIGHTNING, "an exact model stays as asked");
   assert.notEqual((await r.ask("gc-free-dgk", "gastown.boot")).served, INKLING, "a named model family stays as asked");
-  const del = await (await fetch(`${r.base}/v1/role-models?role=boot`, { method: "DELETE" })).json();
+  const del = await (await fetch(`${r.base}/v1/role-models?role=boot`, { method: "DELETE", headers: LOCAL })).json();
   assert.deepEqual([del.before, del.after], [INKLING, null]);
   assert.notEqual((await r.ask("gc-free-patrol", "gastown.boot")).served, INKLING);
 });
@@ -455,7 +456,7 @@ test("role model: a choice leaves no pin, so nothing holds the role to it afterw
   const r = await rig(t);
   await r.choose("boot", LIGHTNING); // first of its provider in the patrol ring: only such a model can be held by a pin
   assert.equal((await r.ask("gc-free-patrol", "gastown.boot")).selection, "role-choice");
-  await fetch(`${r.base}/v1/role-models?role=boot`, { method: "DELETE" });
+  await fetch(`${r.base}/v1/role-models?role=boot`, { method: "DELETE", headers: LOCAL });
   assert.notEqual((await r.ask("gc-free-patrol", "gastown.boot")).selection, "sticky");
   assert.equal((await r.ask("gc-free-patrol", "gastown.boot")).selection, "sticky", "the usual order does pin");
 });
@@ -478,7 +479,7 @@ test("role model: a choice never sends private work to a provider that may train
   const a = await r.ask("gc-free-private", "gastown.boot");
   assert.equal(a.status, 200);
   assert.ok(r.hits.every((h) => !h.startsWith("google/")), r.hits.join());
-  const policy = await fetch(`${r.base}/v1/policies`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project: "locked", mode: "free-only", requireNoDataTraining: true }) });
+  const policy = await fetch(`${r.base}/v1/policies`, { method: "POST", headers: { "content-type": "application/json", ...LOCAL }, body: JSON.stringify({ project: "locked", mode: "free-only", requireNoDataTraining: true }) });
   assert.equal(policy.status, 200);
   await r.ask("gc-free-patrol", "gastown.boot", { "x-gc-project": "locked" });
   assert.ok(r.hits.every((h) => !h.startsWith("google/")), r.hits.join());
@@ -524,33 +525,33 @@ test("role model: only known roles, free models and this machine's own page may 
 });
 
 test("role model: only this machine, under a loopback name, may change it", async (t) => {
-  const from = (remoteAddress, headers) => mayChangeRouting({ socket: { remoteAddress }, headers });
-  assert.equal(from("127.0.0.1", { host: "127.0.0.1:4010" }), true);
-  assert.equal(from("::1", { host: "[::1]:4010", origin: "http://[::1]:4010" }), true);
-  assert.equal(from("::ffff:127.0.0.1", { host: "localhost:4010", origin: "http://localhost:4010" }), true);
-  assert.equal(from("192.168.1.7", { host: "127.0.0.1:4010" }), false, "another machine");
-  assert.equal(from("127.0.0.1", { host: "evil.example:4010", origin: "http://evil.example:4010" }), false, "DNS rebinding");
-  assert.equal(from("127.0.0.1", { host: "evil.example:4010" }), false);
-  assert.equal(from("127.0.0.1", { host: "127.0.0.1.evil.example" }), false);
-  assert.equal(from("127.0.0.1", { host: "127.0.0.1:4010", origin: "http://localhost:4010" }), false);
-  assert.equal(from("127.0.0.1", { host: "127.0.0.1:4010", origin: "null" }), false);
-  assert.equal(from("127.0.0.1", {}), false);
   // Through the real endpoint: fetch() sets Host itself, so this goes over http.request.
   const r = await rig(t);
   const { port } = new URL(r.base);
-  const send = (method, url, host) => new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: url, headers: { host, origin: `http://${host}`, "content-type": "application/json" } }, (res) => { res.resume(); resolve(res.statusCode); });
+  const send = (method, url, headers) => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path: url, headers }, (res) => { res.resume(); resolve(res.statusCode); });
     req.on("error", reject);
     req.end(method === "POST" ? JSON.stringify({ role: "boot", model: INKLING }) : undefined);
   });
-  assert.equal(await send("POST", "/v1/role-models", `evil.example:${port}`), 403);
-  assert.equal(await send("DELETE", "/v1/role-models?role=boot", `evil.example:${port}`), 403);
-  assert.equal(await send("POST", "/v1/role-models", `localhost:${port}`), 200);
+  const own = `localhost:${port}`;
+  const refused = {
+    "no local header": { host: own, origin: `http://${own}` },
+    "DNS rebinding": { ...LOCAL, host: `evil.example:${port}`, origin: `http://evil.example:${port}` },
+    "another local page": { ...LOCAL, host: own, origin: `http://127.0.0.1:${port}` },
+    "a sandboxed frame": { ...LOCAL, host: own, origin: "null" },
+    "same site, other port": { ...LOCAL, host: own, "sec-fetch-site": "same-site" },
+  };
+  for (const [name, headers] of Object.entries(refused)) {
+    assert.equal(await send("POST", "/v1/role-models", headers), 403, name);
+    assert.equal(await send("DELETE", "/v1/role-models?role=boot", headers), 403, name);
+  }
+  assert.deepEqual(await (await fetch(`${r.base}/v1/role-models`)).json(), { roles: {} });
+  assert.equal(await send("POST", "/v1/role-models", { ...LOCAL, host: own, origin: `http://${own}`, "sec-fetch-site": "same-origin" }), 200);
 });
 
 test("role model: a request that is not a role and a model changes nothing and gets 400", async (t) => {
   const r = await rig(t);
-  const post = (body) => fetch(`${r.base}/v1/role-models`, { method: "POST", body }).then((x) => x.status);
+  const post = (body) => fetch(`${r.base}/v1/role-models`, { method: "POST", headers: LOCAL, body }).then((x) => x.status);
   for (const body of ["null", "[]", "3", "{broken", "", JSON.stringify({ role: "boot", model: [INKLING] }), JSON.stringify({ role: ["boot"], model: INKLING }), JSON.stringify({ role: "boot" })]) {
     assert.equal(await post(body), 400, body);
   }
@@ -606,6 +607,7 @@ test("cockpit: the page, its scripts and styles come with a strict policy and re
     assert.equal(csp["frame-ancestors"], "'none'", url);
   }
   assert.equal((await fetch(r.base)).headers.get("x-frame-options"), "DENY");
+  for (const name of ["..%2Fpackage.json", "%00.js", "gcds"]) assert.equal((await fetch(`${r.base}/cockpit/${name}`)).status, 404, `${name}: only files under public/ are served`);
 });
 
 test("cockpit: a request in flight names its crew role at once", async (t) => {

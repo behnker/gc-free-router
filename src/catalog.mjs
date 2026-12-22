@@ -6,6 +6,9 @@ import path from "node:path";
 export const CF_NEURON_DAILY_FREE_LIMIT = 10000;
 export const DEFAULT_CF_NEURON_WATERMARK = 9500; // 95% cutoff prevents Workers Paid overage billing
 
+// streamUsageOption: the provider's pages document stream_options.include_usage, so the router asks for the usage
+// figures of a stream (read 2026-12-22: Cloudflare's schema of glm-4.7-flash, Groq's API reference, Google's OpenAI
+// page). OpenRouter sends them without being asked. For the others no page was found.
 export const PROVIDERS = {
   cloudflare: {
     id: "cloudflare",
@@ -23,6 +26,7 @@ export const PROVIDERS = {
     resetPolicy: { type: "daily-utc", label: "Daily 00:00 UTC" },
     supportsCfGateway: true,
     cfGatewaySlug: "workers-ai",
+    streamUsageOption: true,
     buildDirectBaseUrl(env) {
       if (env.GC_MOCK_CLOUDFLARE_BASE_URL) return env.GC_MOCK_CLOUDFLARE_BASE_URL;
       const acct = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
@@ -95,6 +99,7 @@ export const PROVIDERS = {
     resetPolicy: { type: "headers-or-rolling", label: "60s TPM / 24h RPD (live headers)" },
     supportsCfGateway: true,
     cfGatewaySlug: "groq",
+    streamUsageOption: true,
     buildDirectBaseUrl(env) {
       return env.GC_MOCK_GROQ_BASE_URL || "https://api.groq.com/openai/v1";
     },
@@ -156,6 +161,7 @@ export const PROVIDERS = {
     resetPolicy: { type: "daily-pt", label: "Daily 00:00 PT (Midnight Pacific)" },
     supportsCfGateway: true,
     cfGatewaySlug: "google-ai-studio",
+    streamUsageOption: true,
     buildDirectBaseUrl(env) {
       return (
         env.GC_MOCK_GOOGLE_BASE_URL ||
@@ -640,7 +646,7 @@ export const PROVIDERS = {
 // Models a provider of the free rings bills for, with the published price, or gives only to accounts with a paid
 // billing method. They are never called: they are not in PROVIDERS, and add-model and the custom models file, which
 // count every model as $0, do not take them (gfr-8mq).
-// For Z.AI the rule is stricter, see FREE_ONLY_MODELS.
+// For providers that bill most of their models the rule is stricter, see FREE_ONLY_MODELS.
 // Another provider's free offer of the same model is not affected.
 export const BILLED_MODELS = [
   {
@@ -672,8 +678,34 @@ export const BILLED_MODELS = [
   })),
 ];
 
-// Providers that bill most of their models: only these ids, the ones the price page lists as Free, may be added.
+// Providers that also sell models: only a model with a confirmed free offer may be added, because every added model
+// is counted as $0 and enters a free ring (gfr-30a). Confirmed is an id in `ids`, or one with an ending in `endings`,
+// by which the provider marks its free models.
+// Not here: Groq (the Free plan refuses instead of billing), NVIDIA (no price per call), OVHcloud (called without a
+// key, so it cannot bill) and Cloudflare (free up to the Neuron stop; its paid-only models are in BILLED_MODELS).
 export const FREE_ONLY_MODELS = {
+  openrouter: { endings: [":free"], source: "https://openrouter.ai/z-ai/glm-5.3:free", checkedOn: "2026-12-22" },
+  kilo: {
+    endings: [":free", "/free"], // kilo/auto:free, kilo-auto/free
+    source: "https://kilo.ai/docs/gateway/models-and-providers",
+    checkedOn: "2026-12-22",
+  },
+  tokenrouter: { endings: ["-free"], source: "https://www.tokenrouter.com/models/", checkedOn: "2026-12-22" },
+  blockrun: { ids: [], source: "https://blockrun.ai/models", checkedOn: "2026-12-22" }, // no id we could confirm
+  opencode: { ids: ["big-pickle"], source: "https://opencode.ai/docs/zen/", checkedOn: "2026-12-22" },
+  google: {
+    // "Free of charge" on the price page, or routed to a model that is.
+    ids: [
+      "gemini-3.6-flash",
+      "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+    ],
+    source: "https://ai.google.dev/gemini-api/docs/pricing",
+    checkedOn: "2026-12-22",
+  },
   zai: {
     ids: ["glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"],
     source: "https://docs.z.ai/guides/overview/pricing",
@@ -697,15 +729,25 @@ export function billedModelReason(m) {
   return `${why} (${m.source}, ${m.checkedOn}).`;
 }
 
-// The id under which a model may be added as $0, or null when it may not. For a provider in FREE_ONLY_MODELS
-// that is the id as its price page writes it, whatever spelling was given.
+// The id under which a model may be added as $0, or null when it may not. For a model in the `ids` of
+// FREE_ONLY_MODELS that is the id as the price page writes it, whatever spelling was given.
 export function addableModelId(providerId, modelId) {
   const id = String(modelId || "").trim();
   if (!id || findBilledModel(providerId, id)) return null;
   const freeOnly = FREE_ONLY_MODELS[providerId];
   if (!freeOnly) return id;
-  return freeOnly.ids.find((free) => bareModelId(free) === bareModelId(id)) || null;
+  if (freeOnly.endings?.some((end) => id.endsWith(end) && id.length > end.length)) return id;
+  return freeOnly.ids?.find((free) => bareModelId(free) === bareModelId(id)) || null;
 }
+
+// What FREE_ONLY_MODELS takes from this provider, in words.
+export function freeOnlyRule(providerId) {
+  const { ids = [], endings = [], source, checkedOn } = FREE_ONLY_MODELS[providerId];
+  const free = [...ids, ...endings.map((end) => `ids that end in '${end}'`)].join(", ") || "none that we could confirm";
+  return `${free} (${source}, ${checkedOn})`;
+}
+
+const PRICE_FIELDS = ["inputCostUsd", "outputCostUsd", "inputCostPer1MUsd", "outputCostPer1MUsd"];
 
 // Opt-in paid OpenRouter models (ONLY unlocked when GC_PAID_DAILY_CAP_USD > 0)
 export const PAID_OPENROUTER_MODELS = [
@@ -871,7 +913,7 @@ export function syncCustomModelsIntoCatalog() {
     for (const entry of parsed.models) {
       const prov = PROVIDERS[entry?.providerId];
       const id = prov && addableModelId(prov.id, entry.id);
-      if (!id) continue;
+      if (!id || PRICE_FIELDS.some((f) => Number(entry[f]) > 0)) continue;
       const item = { ...entry, id };
       if (!prov.models.some((m) => m.id === item.id)) {
         prov.models.unshift({

@@ -92,7 +92,7 @@ Every number comes from the audit log, the quota ledger, the catalogue and this 
 The Models page calls a model better only when it beat the model used now on tests both took, even comparing its worst run with the other's best. It must also be free to try now, fit the job's requests and not train on your data. Results that differ between runs show their range. Provisional results, measured before a test's scoring was corrected, are shown but never count.
 
 - `GET /v1/cockpit`: the data behind the four pages.
-- `GET /v1/role-models`, `POST /v1/role-models` with `{"role":"boot","model":"<provider>/<model>"}`, `DELETE /v1/role-models?role=boot`: the free model to try first for a role (`mayor`, `builders`, `reviewers`, `watchers`, `deacon`, `boot`, `dogs`). Only this machine can change it, under a loopback name (`127.0.0.1`, `localhost` or `[::1]`) and not from a page of another site; anything else gets 403. It applies to `gc-free-coding`, `gc-free-patrol`, their private versions and `gc-critical`, not to `gc-free-dgk` or an exact model. Privacy, quality, cooldown and size checks still apply, and the usual order follows when the model cannot answer. Stored in `~/.config/kilo/freerouter-role-models.json`.
+- `GET /v1/role-models`, `POST /v1/role-models` with `{"role":"boot","model":"<provider>/<model>"}`, `DELETE /v1/role-models?role=boot`: the free model to try first for a role (`mayor`, `builders`, `reviewers`, `watchers`, `deacon`, `boot`, `dogs`). Changes need `X-GC-Local-Admin: 1` and come only from the router's own page or a program on this machine; anything else gets 403. It applies to `gc-free-coding`, `gc-free-patrol`, their private versions and `gc-critical`, not to `gc-free-dgk` or an exact model. Privacy, quality, cooldown and size checks still apply, and the usual order follows when the model cannot answer. Stored in `~/.config/kilo/freerouter-role-models.json`.
 
 ---
 
@@ -105,5 +105,6 @@ The Models page calls a model better only when it beat the model used now on tes
    - Each user populates *their own* local `~/.config/kilo/.env` (`chmod 600`) via `gc freerouter add-key <provider>` (which auto-discovers their own Cloudflare Account ID and provisions `gas-city-gw` on their own Cloudflare account).
 2. **Never Expose `127.0.0.1:4010` Publicly:**
    - Each user runs `gc freerouter serve --daemon` on their own loopback (`127.0.0.1:4010`) using their own local keys.
+   - Other web sites open in your browser cannot read the status, audit log or policies, nor change policies or settings. Changes need the router's own page, or a program on this machine that sends `X-GC-Local-Admin: 1`. Only `/v1/models` and `/v1/chat/completions` answer any origin, for OpenAI clients that run in a browser; so any page can still send a chat request, which uses your free quota.
 3. **Mechanical Secret-Leak Protection:**
    - Install the bundled pre-commit guard (`cp scripts/pre-commit-secret-guard.sh .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`), and `npm test` (`gc freerouter test`) scans all tracked files on every run to guarantee zero leaked keys.

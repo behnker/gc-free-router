@@ -1,0 +1,67 @@
+{
+  "id": "test-v1",
+  "revision": 4,
+  "stage": "test",
+  "note": "Stage 6 of the model test set. A small program with three planted faults. The model sees only given/ (the program and its README). hidden/ holds the reference version, one version per fault and the hidden tests; none of it is ever sent.",
+  "program": {
+    "folder": "test-v1",
+    "readme": "given/README.md",
+    "source": "given/src/allowance.mjs",
+    "module_path": "src/allowance.mjs",
+    "tests_path": "test/allowance.test.mjs",
+    "exports": ["createAllowance", "dayOf", "record", "usedOn", "canSpend", "left"]
+  },
+  "task": "The module src/allowance.mjs below has faults: it does not do everything its README says. Write tests with node:test that check the behaviour the README describes, and give the module with the faults fixed. Your tests must pass on a correct module and fail on a module with any of its faults.",
+  "faults": {
+    "fault1": { "variant": "hidden/fault1/allowance.mjs", "hidden_test": "hidden/tests/fault1.test.mjs", "what": "canSpend refuses units that reach stopAt exactly (< instead of <=)" },
+    "fault2": { "variant": "hidden/fault2/allowance.mjs", "hidden_test": "hidden/tests/fault2.test.mjs", "what": "dayOf applies the UTC offset in the wrong direction" },
+    "fault3": { "variant": "hidden/fault3/allowance.mjs", "hidden_test": "hidden/tests/fault3.test.mjs", "what": "record changes the allowance it was given" }
+  },
+  "reference": "hidden/reference/allowance.mjs",
+  "unchanged_test": "hidden/tests/general.test.mjs",
+  "hidden_test_counts": {
+    "hidden/tests/fault1.test.mjs": 1,
+    "hidden/tests/fault2.test.mjs": 2,
+    "hidden/tests/fault3.test.mjs": 1,
+    "hidden/tests/general.test.mjs": 4
+  },
+  "limits": { "seconds_per_test_run": 30, "minimum_tests": 3, "module_calls_per_test_run": 500 },
+  "test_rules": {
+    "imports_allowed": ["node:test", "node:assert", "node:assert/strict", "../src/allowance.mjs"],
+    "names_refused": ["process", "require", "getBuiltinModule", "globalThis", "global"],
+    "note": "The model's tests may import only node:test, node:assert and the module, and may not use process, require, getBuiltinModule, globalThis, global, import() or import.meta: they test behaviour, not the module's text. Tests that break this rule are not run."
+  },
+  "disguise": {
+    "note": "The model's tests run against the reference and the fault versions with the comments taken out and these names changed (never in a string, after a dot or as an object key), so that tests reading the module's text instead of its behaviour find nothing they can match. Behaviour and messages are the same.",
+    "rename": { "allowance": "a", "time": "t", "units": "n", "utcOffsetMinutes": "z", "ms": "v", "day": "k", "MINUTE": "M" }
+  },
+  "scoring": {
+    "points": {
+      "files_present": 5,
+      "tests_run": 10,
+      "tests_pass_on_reference": 10,
+      "tests_pass_on_own_fix": 5,
+      "fault1_caught": 10,
+      "fault2_caught": 10,
+      "fault3_caught": 10,
+      "fault1_fixed": 10,
+      "fault2_fixed": 10,
+      "fault3_fixed": 10,
+      "unchanged_behaviour_kept": 10
+    },
+    "notes": [
+      "Every run uses Node's permission model: the code may read its own folder only, may not write, and has no network, child processes, workers or addons. A run has 30 seconds.",
+      "files_present: the share of the two files (test/allowance.test.mjs and src/allowance.mjs) given in the asked form.",
+      "tests_run: the model's tests run against the reference version and report at least 3 tests. A test file that does not load, or reports fewer tests, gets 0.",
+      "tests_pass_on_reference: every test of the model passes on the reference version, and tests_run was met.",
+      "tests_pass_on_own_fix: every test of the model passes on the model's own fixed module, and tests_run was met.",
+      "faultN_caught: the model's tests fail on the version that has only fault N. Counts only if they pass on the reference version, so that tests that always fail catch nothing.",
+      "faultN_fixed: the hidden test of fault N passes on the model's fixed module.",
+      "unchanged_behaviour_kept: the hidden tests of the behaviour that was already right pass on the model's fixed module.",
+      "Without the model's tests, every item about them is 0; without its fixed module, every item about the fix is 0.",
+      "Revision 2: tests that import anything but node:test, node:assert and the module, or use process, require, getBuiltinModule, globalThis, import() or import.meta, are not run (every item about them is 0). They run against the reference and fault versions in a disguised form (comments out, names changed). Points unchanged.",
+      "Revision 3: the module runs in a process of its own, apart from the tests, and every version under the same path. A run counts as passed only with a complete test report: nothing failed or skipped, and at least the expected number of tests. Points and prompt unchanged.",
+      "Revision 4 (points unchanged): the model's tests run twice on every version, all versions mixed in a random order, and an item about them counts only if both runs agree. faultN_caught needs, in both runs, a complete report with a failed test and the same number of outermost tests as on the reference version. A run that is cut off (time limit, signal) or whose sandbox did not start, on a version that the tests do run on, gives no score: the answer is kept and checked again. Skipped and todo tests are left out of the count instead of failing the run; at least 3 others must pass. The name global is refused too, and the prompt says so and asks for at most 500 calls of the module."
+    ]
+  }
+}

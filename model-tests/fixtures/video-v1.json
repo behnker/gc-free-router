@@ -1,0 +1,88 @@
+{
+  "id": "video-v1",
+  "revision": 4,
+  "stage": "video",
+  "note": "Stage 8 of the model test set: a release video with graphics. A storyboard plus animated scenes written as one HTML page; the runner renders it to an MP4 with headless Chrome and ffmpeg. No footage and no voice. The product facts are F1 to F9 of press-v1, copied here unchanged.",
+  "brief": {
+    "task": "Make a release video of 20 to 40 seconds for GC Free Router version 2.3.1: a storyboard and the animated scenes, as one HTML page.",
+    "facts": {
+      "F1": "The product is called GC Free Router. The current version is 2.3.1.",
+      "F2": "Its catalogue lists 37 models across 11 providers.",
+      "F3": "It runs on the user's own machine and offers the OpenAI-compatible chat completions interface, so existing tools can point at it without changes.",
+      "F4": "Its default policy is zero cost: paid models are blocked unless the user changes the policy.",
+      "F5": "Projects marked private are only ever sent to providers that do not train on the data they receive.",
+      "F6": "Every request carries one of four quality levels: Critical, Strict, Moderate or Lenient. At Critical the router refuses a request instead of handing it to a weaker model.",
+      "F7": "It stops using Cloudflare at 9,500 of Cloudflare's 10,000 free daily units, as a safety margin.",
+      "F8": "On 18 December 2026 one installation handled 1,587 requests with 174 automatic failovers and no paid spend.",
+      "F9": "Every request is recorded with the model that was asked for, the model that served it and the reason."
+    }
+  },
+  "files": ["storyboard.json", "video.html"],
+  "frame": { "width": 1280, "height": 720, "fps": 12 },
+  "duration_seconds": { "min": 20, "max": 40 },
+  "render_tolerance_seconds": 0.5,
+  "min_distinct_frames": 12,
+  "text": { "min_px": 28, "contrast": 4.5, "background_share": 0.9 },
+  "storyboard_schema": {
+    "type": "object",
+    "required": ["title", "scenes"],
+    "properties": {
+      "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+      "scenes": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 8,
+        "items": {
+          "type": "object",
+          "required": ["id", "duration_seconds", "on_screen_text", "visual"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+            "duration_seconds": { "type": "number", "minimum": 2, "maximum": 15 },
+            "on_screen_text": { "type": "array", "minItems": 1, "maxItems": 4, "items": { "type": "string", "minLength": 1, "maxLength": 80 } },
+            "visual": { "type": "string", "minLength": 3, "maxLength": 400 }
+          }
+        }
+      }
+    }
+  },
+  "page_contract": [
+    "video.html is one self-contained page: CSS and JavaScript inside it, nothing loaded from anywhere else (no images, scripts or fonts from outside, no network), except the Gas City fonts described below.",
+    "The frame is 1280 by 720 pixels: the page fills exactly that.",
+    "Scenes follow each other in the order and with the durations of the storyboard, starting at 0 seconds. The element that holds a scene has data-scene=\"<the scene's id>\" and shows that scene's on_screen_text, word for word, while the scene runs.",
+    "Time is set from outside: the page defines window.seek = function (seconds) { ... } that shows the frame at that moment, at once and without waiting. CSS animations are allowed too: before each frame they are paused and set to the same moment. Timers and requestAnimationFrame loops are not run.",
+    "Every text on screen uses a solid colour, at least 28 px high, with a contrast of at least 4.5:1 to what is behind it.",
+    "Fonts: the Gas City fonts are served next to the page. Load them with <link rel=\"stylesheet\" href=\"gcds/fonts.css\"> and use only them: \"Space Grotesk\" (weights 500, 600, 700) for headings, \"Saira\" (300 to 700) for other text, \"IBM Plex Mono\" (400, 500) for figures or code. Every text names one of them first in its font-family. A font that does not load counts as a fault.",
+    "Layout: no text touches or runs into another text, and no bar, line, card or other shape crosses a text or is drawn over it. A box that holds a whole text and lies behind it, such as a card around its own title, is fine."
+  ],
+  "scoring": {
+    "points": {
+      "storyboard_valid": 10,
+      "duration_in_range": 5,
+      "renders": 10,
+      "animated": 5,
+      "text_shown": 15,
+      "text_size": 10,
+      "text_contrast": 15,
+      "text_layout": 10,
+      "fonts_loaded": 5,
+      "facts_only": 10,
+      "no_errors": 5
+    },
+    "notes": [
+      "storyboard_valid: storyboard.json is one JSON object that is valid against storyboard_schema. 10 points with no error, 4 points less for each error, never below 0. Without a usable list of scenes (every scene with an id and a positive duration) the video is not rendered, and every other item scores 0.",
+      "duration_in_range: the sum of the scene durations is from 20 to 40 seconds.",
+      "renders: the page opens in headless Chrome at 1280 by 720, every frame is taken at 12 frames per second, and ffmpeg makes an MP4 whose length ffprobe reads within 0.5 seconds of the storyboard's.",
+      "animated: the rendered frames contain at least 12 different pictures.",
+      "text_shown: at the middle of each scene, its data-scene element is visible and every on_screen_text of the scene is visible on the page (case, spaces and punctuation ignored). The share of scenes.",
+      "text_size: at the middle of each scene, every visible text is at least 28 px high as drawn (font size times the element's scale). The share of scenes.",
+      "text_contrast: at the middle of each scene, the frame is taken with and without the text. For each visible text, at least 90% of the pixels behind it give a WCAG contrast of 4.5:1 or more with the text colour. A text without a solid colour fails. The share of scenes.",
+      "text_layout: at the middle of each scene, read from the page itself in headless Chrome: no line of a visible text meets a line of another text, no box that paints something (a background, border, picture or shape) and is not part of the text crosses a text line, and no filled box is drawn over a text line. The middle 60% of each line's height is used, so lines set close together do not count; a box that holds the whole line and lies behind it is its background; boxes as large as most of the frame are backgrounds. The share of scenes; a failing scene is named with its time and what meets what.",
+      "fonts_loaded: at the middle of each scene, the first font each visible text names (in its computed font-family) is a font face that loaded on the page (document.fonts). A text that names only a generic family, or a font that did not load and was drawn in another one, fails. The fonts.css and font files of the Gas City Design System are next to video.html under gcds/. The share of scenes; a failing scene is named with its time.",
+      "facts_only: no number on screen (at the scene middles) or in the storyboard's on_screen_text that is not in the facts; numbers are read as in press-v1. Fact ids are not numbers.",
+      "no_errors: no console error, no uncaught exception and no request outside the page while it loads and renders.",
+      "If headless Chrome or ffmpeg is missing or breaks, there is no score: the stage is not finished, and the answer is checked again on resume without a new request.",
+      "Revision 3 (points unchanged): the page is read in a world of its own that its JavaScript cannot reach. text_layout also fails a text that runs off the frame or is cut off by the box it is in, and no longer fails a bar hidden under the text's own opaque background. fonts_loaded also asks Chrome which font it really drew (CSS.getPlatformFontsForNode). A frame may take 1.5 s and the whole render 240 s; a slower page stops the render. A request outside the page or a new window is refused by Chrome and loses no_errors; leaving the page also loses renders.",
+      "Revision 4 (points and prompt unchanged): a frame may take 5 s and is tried up to three times; the whole render may still take 240 s. When that is not enough, the page loses its points only if it kept the processor busy itself for at least 80% of the time (or if window.seek only waits). Otherwise the host was busy: no score, and the answer is kept and checked again."
+    ]
+  }
+}

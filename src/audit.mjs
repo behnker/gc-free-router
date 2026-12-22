@@ -19,6 +19,17 @@ function sanitizeTag(val, fallback) {
   return cleaned || fallback;
 }
 
+export function decodePathTag(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw Object.assign(new Error(`Malformed address: '${raw.slice(0, 96)}' is not valid percent-encoding`), {
+      statusCode: 400,
+      code: "malformed_address",
+    });
+  }
+}
+
 export function extractRequestRoutingPath(rawPathname) {
   // Supports optional scoped URL prefix: /p/<project>/j/<job>/v1/chat/completions or /p/<project>/v1/chat/completions
   let pathname = (rawPathname || "/").replace(/\/+$/, "") || "/";
@@ -27,13 +38,13 @@ export function extractRequestRoutingPath(rawPathname) {
 
   const fullMatch = pathname.match(/^\/p\/([^/]+)\/j\/([^/]+)(\/.*)$/);
   if (fullMatch) {
-    urlProject = decodeURIComponent(fullMatch[1]);
-    urlJob = decodeURIComponent(fullMatch[2]);
+    urlProject = decodePathTag(fullMatch[1]);
+    urlJob = decodePathTag(fullMatch[2]);
     pathname = fullMatch[3] || "/";
   } else {
     const projMatch = pathname.match(/^\/p\/([^/]+)(\/.*)$/);
     if (projMatch) {
-      urlProject = decodeURIComponent(projMatch[1]);
+      urlProject = decodePathTag(projMatch[1]);
       pathname = projMatch[2] || "/";
     }
   }
