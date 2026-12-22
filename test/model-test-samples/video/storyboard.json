@@ -1,0 +1,10 @@
+{
+  "title": "GC Free Router 2.3.1",
+  "scenes": [
+    { "id": "intro", "duration_seconds": 5, "on_screen_text": ["GC Free Router 2.3.1", "Free models, one local router"], "visual": "The name rises into the frame over a slow brass glow." },
+    { "id": "catalogue", "duration_seconds": 5, "on_screen_text": ["37 models", "11 providers"], "visual": "Two counters slide in from the left and right." },
+    { "id": "zero-cost", "duration_seconds": 5, "on_screen_text": ["Zero cost by default", "Paid models stay blocked"], "visual": "A gold seal stamps onto the frame." },
+    { "id": "private", "duration_seconds": 5, "on_screen_text": ["Private projects stay private"], "visual": "A lock closes around a folder outline." },
+    { "id": "outro", "duration_seconds": 5, "on_screen_text": ["GC Free Router", "Runs on your machine"], "visual": "The name returns and the glow fades out." }
+  ]
+}

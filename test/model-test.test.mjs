@@ -1,11 +1,12 @@
 import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { createRouterServer } from "../src/server.mjs";
 import { decideItem, extractFirstJsonObject, scoreAnalyse, scoreDecide, scorePress, scoreResearch, scoreSelfguide } from "../src/model-test/scoring.mjs";
@@ -14,7 +15,8 @@ import {
   bareJson, buildAnalysePrompt, buildDecidePrompt, buildPressPrompt, buildProbes, buildResearchPrompt, buildSelfguidePrompt,
   catalogueLabelWithoutBrackets, extractJsonFromAnswer, STAGE_LIMITS, stripHtmlToText,
 } from "../src/model-test/stages.mjs";
-import { STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
+// part 1 stays as it was; part 2 has its own tests in model-test.part2.test.mjs
+import { PART1_STAGES as STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
 import { RouterNotReachable, isInsideRepo, isValidRunId, readAnswer, stageResultPath } from "../src/model-test/runner.mjs";
 import { fetchSources, sourcePackText, writeSources } from "../src/model-test/sources.mjs";
 import { buildResultsJson, maskNames, mergeJudgeScores, namesLeft, writeJudgePacket, writeSummary } from "../src/model-test/report.mjs";
@@ -343,7 +345,16 @@ test("probes leave a thinking model room to think", () => {
 
 // ---------- a mock of the router ----------
 
-const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `gfr-mt-${name}-`));
+// every temporary folder of this file is removed when its tests are done
+const madeFolders = [];
+const tmp = (name) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gfr-mt-${name}-`));
+  madeFolders.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of madeFolders) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+});
 const M = "google/gemini-3.5-flash";
 const CF = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
 const NV = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
@@ -505,6 +516,66 @@ test("ten minutes of 503 is 'model unavailable', without a score", async () => {
     assert.equal(seen.length, 8);
     assert.ok(r.events.length);
   });
+});
+
+// The router's answer when the provider said HTTP 404 for the model behind it.
+const gone = (res) => {
+  res.writeHead(503, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { code: "FREE_POOL_EXHAUSTED", message: "busy", failoverTrail: [`${M}:http-404`] } }));
+};
+
+test("a model that stays unavailable is waited for once; the stages after it are not sent, and are asked again on resume", async () => {
+  const dir = tmp("stop-early");
+  await withRouter((res) => busy(res), async (seen) => {
+    await go(dir, ["probes", "analyse", "decide", "press"]);
+    assert.equal(seen.length, 8, "one wait of ten minutes, then nothing more");
+  });
+  assert.equal(resultOf(dir, "probes").status, "model unavailable");
+  for (const stage of ["analyse", "decide", "press"]) {
+    const r = resultOf(dir, stage);
+    assert.deepEqual([r.status, r.not_sent, r.requests, r.score], ["model unavailable", true, 0, undefined], stage);
+    assert.match(r.reason, /^not sent: the model stayed unavailable in the probes stage of this session \(.*HTTP 503/, stage);
+  }
+  const m = buildResultsJson(dir).models[0];
+  assert.deepEqual([m.requests, m.retries, m.first_requests], [8, 7, 1], "retries are counted apart from requests");
+  await withRouter((res, body) => answerRight(res, body), async (seen) => {
+    await go(dir, ["probes", "analyse", "decide", "press"]);
+    assert.ok(seen.length > 0);
+  });
+  for (const stage of ["analyse", "decide", "press"]) assert.equal(resultOf(dir, stage).score, 100, stage);
+});
+
+test("a lasting 429 is a rate limit, not a model that is gone: the next stage is still asked", async () => {
+  const dir = tmp("lasting-429");
+  await withRouter((res) => busy(res, 429), async (seen) => {
+    await go(dir, ["analyse", "decide"]);
+    assert.equal(seen.length, 16, "eight tries for each stage");
+  });
+  assert.equal(resultOf(dir, "decide").not_sent, undefined);
+});
+
+test("HTTP 404 from the provider is 'model not found at the provider', not 'unavailable', at once, and stops the stages after it", async () => {
+  const dir = tmp("not-found");
+  await withRouter((res, body, n) => (n === 1 ? busy(res) : gone(res)), async (seen) => {
+    await go(dir, ["analyse", "decide"]);
+    assert.equal(seen.length, 2, "no wait after the first 503 that holds the provider's 404");
+  });
+  const r = resultOf(dir, "analyse");
+  assert.equal(r.status, "model not found at the provider");
+  assert.match(r.reason, /the provider answered HTTP 404 for google\/gemini-3\.5-flash, and the router said HTTP 503 \(FREE_POOL_EXHAUSTED .*http-404\)/);
+  assert.deepEqual([resultOf(dir, "decide").status, resultOf(dir, "decide").not_sent], ["model not found at the provider", true]);
+  assert.match(resultOf(dir, "decide").reason, /^not sent: the model stayed not found in the analyse stage/);
+  const md = writeSummary(dir, buildResultsJson(dir));
+  assert.match(md, /failed: model not found at the provider/);
+  assert.doesNotMatch(md, /model unavailable/);
+  // a 404 without the router's 503 around it says the same
+  const direct = tmp("not-found-direct");
+  await withRouter((res) => { res.writeHead(404, served()); res.end('{"error":{"message":"Function not found for account"}}'); }, async (seen) => {
+    await go(direct, ["analyse", "decide"]);
+    assert.equal(seen.length, 1);
+  });
+  assert.equal(resultOf(direct, "analyse").status, "model not found at the provider");
+  assert.equal(resultOf(direct, "decide").not_sent, true);
 });
 
 test("refused tries and pauses do not count as speed", async () => {
@@ -721,7 +792,7 @@ test("probes: when even a plain question is refused, nothing is said about what 
       const dir = tmp("refused");
       await go(dir, ["probes"]);
       const r = resultOf(dir, "probes");
-      assert.deepEqual([r.status, seen.length], ["model unavailable", 1], String(code));
+      assert.deepEqual([r.status, seen.length], [code === 404 ? "model not found at the provider" : "model unavailable", 1], String(code));
       assert.ok(Object.values(r.capability).every((c) => c.supported === null));
     });
   }
@@ -835,7 +906,7 @@ test("run ids and output folders", () => {
 
 test("the plan names requests, tokens and the cap before anything is sent", () => {
   const dir = tmp("plan");
-  const plan = planRun({ dir, models: PILOT, maxRequests: 30 });
+  const plan = planRun({ dir, models: PILOT, stages: STAGES, maxRequests: 30 });
   for (const p of plan) assert.deepEqual([p.planned_requests, p.cap, p.left, p.already_sent], [11, 30, 30, 0]);
   const units = planRun({ dir, models: ROUTED, maxRequests: 30 }).map((p) => p.cloudflare_units_limit);
   assert.ok(units[0] > 1000 && units[1] === null);
@@ -843,7 +914,7 @@ test("the plan names requests, tokens and the cap before anything is sent", () =
   assert.match(text, /11 requests, and at most 30 with retries \(cap 30/);
   assert.match(text, /Total: 33 requests planned, at most 90 with retries/);
   assert.ok(text.includes(dir) && text.includes("pilot-1"));
-  assert.match(formatPlan({ runId: "x", dir, plan: planRun({ dir, models: [M], maxRequests: 4 }) }), /WARNING: the cap leaves 4/);
+  assert.match(formatPlan({ runId: "x", dir, plan: planRun({ dir, models: [M], stages: STAGES, maxRequests: 4 }) }), /WARNING: the cap leaves 4/);
 });
 
 // ---------- web sources ----------
@@ -1044,10 +1115,13 @@ test("summary: one row for each model, failures as failures, no total", async ()
   });
   const md = writeSummary(dir, buildResultsJson(dir));
   const row = (m) => md.split("\n").find((l) => l.startsWith(`| ${m} |`));
-  assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable \| not reported \| \d+ of 30 \|$/);
+  assert.match(row(CF), /\| failed: model unavailable \| not run \| failed: model unavailable( \| not run){4} \| not reported \| 1 \| 7 \| 8 of 30 \|$/);
   assert.match(row(M), /\| not run \| not run \| 100\/100 \| not run \| failed: cut off \|/);
   assert.doesNotMatch(md, /\b0\/100/);
-  assert.match(md, /deepseek-v4\.1-flash-1214: retries among its requests: \d+/);
+  assert.match(md, /\| Speed \| Requests \| Retries \| Sent, of the cap \|/);
+  assert.match(md, /Both count against the cap\./);
+  // the model that stayed busy was asked once, waited, and its later stages were not sent
+  assert.match(md, /deepseek-v4\.1-flash-1214, Press release: failed, not sent: the model stayed unavailable in the probes stage/);
   assert.match(md, /no result: model unavailable/);
   assert.match(md, /The router asks Google models for low reasoning and turns thinking off for Nemotron; DeepSeek runs as it is\./);
   // a result that says "ok" but was cut off is not shown as a score either
@@ -1059,7 +1133,9 @@ test("summary: one row for each model, failures as failures, no total", async ()
 
 // ---------- the command ----------
 
-const cli = (args, port = 9, cwd = os.tmpdir(), env = {}) => new Promise((resolve) => {
+// a port where nothing listens: on some machines low ports such as 9 are filtered, so a connection there waits instead of being refused
+const CLOSED = await new Promise((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
+const cli = (args, port = CLOSED, cwd = os.tmpdir(), env = {}) => new Promise((resolve) => {
   const child = spawn("bash", [path.join(ROOT, "commands", "model-test", "run.sh"), ...args], { cwd, env: { PATH: process.env.PATH, HOME: tmp("home"), GC_FREEROUTER_PORT: String(port), ...env } });
   let out = "";
   let err = "";
@@ -1092,7 +1168,7 @@ test("command: a model of the catalogue that costs money is refused", async () =
   for (const cost of ["inputCostUsd", "outputCostUsd"]) {
     const file = path.join(out, `${cost}.mjs`);
     fs.writeFileSync(file, `import { PROVIDERS } from ${JSON.stringify(new URL("../src/catalog.mjs", import.meta.url).href)};\nPROVIDERS.google.models.find((m) => m.id === "gemini-3.5-flash").${cost} = 0.01;\n`);
-    const r = await cli(["run", "--models", M, "--stages", "press", "--out", path.join(out, cost)], 9, os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
+    const r = await cli(["run", "--models", M, "--stages", "press", "--out", path.join(out, cost)], CLOSED, os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
     assert.equal(r.code, 2, r.err);
     assert.match(r.err, /is not free/);
     assert.ok(!fs.existsSync(path.join(out, cost)));
@@ -1132,7 +1208,8 @@ test("command: help, plan first, run, resume and report", async () => {
     assert.match(fs.readFileSync(path.join(dir, "summary.md"), "utf8"), /## Judge scores/);
     const results = JSON.parse(fs.readFileSync(path.join(dir, "results.json"), "utf8"));
     assert.equal(results.models.find((m) => m.model === A).judge.press.would_publish, "yes");
-    assert.deepEqual(new Set(Object.values(results.fixture_revision)), new Set([2]));
+    const part1 = ["selfguide-v1", "research-v1", "analyse-v1", "decide-v1", "press-v1"];
+    assert.deepEqual(new Set(part1.map((id) => results.fixture_revision[id])), new Set([2]));
   });
 });
 

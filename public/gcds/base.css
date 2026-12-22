@@ -1,0 +1,146 @@
+/* Gas City Design System v1.0.0 — base.css. Source: src/base.css. */
+/*
+ * Opt-in page base: canvas, body type, headings, links, focus, selection, scrollbars.
+ * Load it only when this system owns the whole page. components.css works without it.
+ * Needs tokens.css (and fonts.css for the real typefaces).
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  color-scheme: inherit;
+  background-color: var(--gc-surface-page);
+  color: var(--gc-text);
+  font-family: var(--gc-font-body);
+  font-size: 100%;
+  line-height: var(--gc-line-height-relaxed);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-size-adjust: 100%;
+  scrollbar-color: var(--gc-border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--gc-surface-page);
+  /* Warm brass and ice glows over a faint blueprint grid. */
+  background-image:
+    radial-gradient(circle at 15% 0%, color-mix(in srgb, var(--gc-accent) 8%, transparent), transparent 38%),
+    radial-gradient(circle at 86% 8%, color-mix(in srgb, var(--gc-blue-500) 9%, transparent), transparent 40%),
+    linear-gradient(var(--gc-alpha-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--gc-alpha-grid) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-family: var(--gc-font-display);
+  font-weight: var(--gc-font-weight-bold);
+  line-height: var(--gc-line-height-tight);
+  letter-spacing: var(--gc-letter-spacing-tight);
+  color: var(--gc-text-strong);
+}
+
+h1 { font-size: var(--gc-font-size-3xl); }
+h2 { font-size: var(--gc-font-size-xl); font-weight: var(--gc-font-weight-semibold); }
+h3 { font-size: var(--gc-font-size-lg); font-weight: var(--gc-font-weight-semibold); }
+h4 { font-size: var(--gc-font-size-base); font-weight: var(--gc-font-weight-semibold); }
+
+p {
+  margin: 0 0 var(--gc-space-3);
+}
+
+a {
+  color: var(--gc-text-link);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  transition: color var(--gc-duration-base) var(--gc-ease-standard);
+}
+
+a:hover {
+  color: var(--gc-accent);
+}
+
+:focus-visible {
+  outline: var(--gc-focus-ring-width) solid var(--gc-focus-ring-color);
+  outline-offset: var(--gc-focus-ring-offset);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--gc-accent) 32%, transparent);
+  color: var(--gc-text-strong);
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--gc-font-mono);
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--gc-border);
+  margin: var(--gc-space-6) 0;
+}
+
+img,
+svg,
+video {
+  max-width: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--gc-border-strong);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: var(--gc-radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--gc-text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

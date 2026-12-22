@@ -1,5 +1,6 @@
 // The report of a run: results.json, summary.md and the blind judge packet.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { listAllAllowlistedModels } from "../catalog.mjs";
@@ -8,10 +9,12 @@ import { FAILED, countPriorRequests, loadRunMeta, readJson, writeFileAtomic, wri
 import { decideItem } from "./scoring.mjs";
 import { readSources } from "./sources.mjs";
 import { catalogueLabelWithoutBrackets, loadFixture } from "./stages.mjs";
+import { CHAINED, SCORED_STAGES, STAGE_TITLES } from "./chain.mjs";
 
-const STAGE_ORDER = ["probes", "selfguide", "research", "analyse", "decide", "press"];
-const SCORED = STAGE_ORDER.slice(1);
-const STAGE_NAMES = { probes: "Capabilities", selfguide: "Self-guide", research: "Research", analyse: "Analyse", decide: "Decide", press: "Press release" };
+const SCORED = SCORED_STAGES;
+const STAGE_ORDER = ["probes", ...SCORED, ...CHAINED];
+const STAGE_NAMES = STAGE_TITLES;
+const FIXTURE_IDS = ["selfguide-v1", "research-v1", "analyse-v1", "decide-v1", "press-v1", "design-v1", "build-v1", "test-v1", "video-v1"];
 const PROBE_NAMES = { speed: "Short answer", json: "JSON", long_output: "Long output", tool_call: "Tool call", image_input: "Image input" };
 
 export const stageOrder = () => STAGE_ORDER;
@@ -47,14 +50,18 @@ export function buildResultsJson(runDir, opts = {}) {
       if (fs.existsSync(file)) stageResults[stage] = checked(stage, readJson(file));
     }
     const results = Object.values(stageResults);
+    const requests = countPriorRequests(runDir, model);
+    const retries = results.reduce((a, r) => a + (r.retries || 0), 0);
     return {
       model,
       label: info.label || model,
       modelFile: folder,
       capability: stageResults.probes?.capability || null,
-      requests: countPriorRequests(runDir, model),
+      requests,
       max_requests: info.max_requests ?? meta.maxRequests ?? null,
-      retries: results.reduce((a, r) => a + (r.retries || 0), 0),
+      retries,
+      // the questions themselves, without the tries again; both count against the cap
+      first_requests: Math.max(0, requests - retries),
       events: results.flatMap((r) => (r.events || []).map((e) => `${STAGE_NAMES[r.stage] || r.stage}: ${e}`)),
       stageResults,
     };
@@ -62,14 +69,27 @@ export function buildResultsJson(runDir, opts = {}) {
   const order = (m) => ((i) => (i < 0 ? 1e9 : i))((meta.models || []).indexOf(m.model));
   models.sort((a, b) => order(a) - order(b) || a.model.localeCompare(b.model));
   const sources = readSources(runDir);
-  return {
+  return withoutHome({
     run_id: opts.runId ?? meta.runId ?? null,
     generated_at: new Date().toISOString(),
     out_dir: runDir,
-    fixture_revision: Object.fromEntries(SCORED.map((s) => [`${s}-v1`, loadFixture(`${s}-v1`).revision ?? null])),
+    fixture_revision: Object.fromEntries(FIXTURE_IDS.map((id) => [id, loadFixture(id).revision ?? null])),
     sources: sources ? sources.map(({ id, kind, url, available, httpStatus, error, fetchedAt }) => ({ id, kind, url, available, httpStatus, error: error || null, fetchedAt })) : null,
     models,
+  }, opts.home);
+}
+
+// Every text of the results with the user's home folder written as "~" (tool output
+// names files under it), so that what is shown from a run does not hold the user name.
+export function withoutHome(value, home = os.homedir()) {
+  if (!home || home === "/") return value;
+  const walk = (v) => {
+    if (typeof v === "string") return v.split(home).join("~");
+    if (Array.isArray(v)) return v.map(walk);
+    if (isObject(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
   };
+  return walk(value);
 }
 
 // ---------- judge scores ----------
@@ -182,8 +202,14 @@ export function writeSummary(runDir, results) {
   const lines = [
     `# Model test ${results.run_id ?? ""}`.trim(), "",
     "Scores are points out of 100, given by machine. \"failed\" is not a score: the stage has no valid answer and is tried again when the run is resumed.", "",
-    ...table(["Model", ...SCORED.map((s) => STAGE_NAMES[s]), "Speed", "Requests"], models.map((m) => [
-      m.model, ...SCORED.map((s) => scoreCell(m.stageResults?.[s])), speedOf(m), `${m.requests ?? 0}${m.max_requests ? ` of ${m.max_requests}` : ""}`,
+    ...table(["Model", ...SCORED.map((s) => STAGE_NAMES[s]), "Speed", "Requests", "Retries", "Sent, of the cap"], models.map((m) => [
+      m.model, ...SCORED.map((s) => scoreCell(m.stageResults?.[s])), speedOf(m), String(m.first_requests ?? 0), String(m.retries ?? 0), `${m.requests ?? 0}${m.max_requests ? ` of ${m.max_requests}` : ""}`,
+    ])),
+    "", "Requests are the questions; retries are the same question sent again after a 503, a 429 or a cached answer. Both count against the cap.",
+    "", "## Made from its own answers (not scored)", "",
+    "The showcase page is the Build stage and the promo video the Video stage, each on the model's own Self-guide, press release and measured figures instead of the fixed inputs. The machine checks of those stages were run on them; their points are shown, but they are no score of the model.", "",
+    ...table(["Model", ...CHAINED.map((s) => STAGE_NAMES[s]), "Model card"], models.map((m) => [
+      m.model, ...CHAINED.map((s) => ((r) => (!r ? "not run" : r.status === "ok" ? `checks ${r.score}/100` : `failed: ${r.status}`))(m.stageResults?.[s])), `cards/${m.modelFile}/index.html`,
     ])),
     "", "## Capabilities", "",
     ...table(["Model", ...Object.values(PROBE_NAMES)], models.map((m) => [
@@ -202,7 +228,6 @@ export function writeSummary(runDir, results) {
       for (const e of r.remarks || []) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
       for (const e of new Set(r.events || [])) if (!String(r.reason || "").includes(e)) notes.push(`${m.model}, ${STAGE_NAMES[stage]}: ${e}`);
     }
-    if (m.retries) notes.push(`${m.model}: retries among its requests: ${m.retries}`);
   }
   if (results.sources) {
     const missing = results.sources.filter((s) => !s.available);

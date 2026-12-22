@@ -1,0 +1,138 @@
+/* Model card of the model test set. Built on the Gas City Design System (gcds/):
+   semantic tokens only, no colour of its own. */
+.card-page {
+  max-width: var(--gc-content-max-w);
+  margin: 0 auto;
+  padding: var(--gc-space-6) var(--gc-space-4) var(--gc-space-12);
+  display: grid;
+  gap: var(--gc-space-6);
+}
+
+.card-head {
+  display: grid;
+  gap: var(--gc-space-2);
+}
+
+.card-head h1 {
+  margin: 0;
+  color: var(--gc-text-strong);
+}
+
+.card-key {
+  margin: 0;
+  color: var(--gc-text-muted);
+  max-width: 70ch;
+}
+
+.card-part {
+  display: grid;
+  gap: var(--gc-space-4);
+  padding: var(--gc-space-4) var(--gc-space-5);
+  background: var(--gc-surface-1);
+  border: 1px solid var(--gc-border);
+  border-radius: var(--gc-radius-lg);
+}
+
+/* What the model says about itself is set apart by a border on the side as well as by its heading. */
+.card-part--self {
+  border-left: var(--gc-space-1) solid var(--gc-border-strong);
+  background: var(--gc-surface-sunken);
+}
+
+.card-part--measured {
+  border-left: var(--gc-space-1) solid var(--gc-accent-border);
+}
+
+.card-part h2 {
+  margin: 0;
+}
+
+.card-part h3 {
+  margin: var(--gc-space-2) 0 0;
+  font-size: var(--gc-font-size-lg);
+}
+
+.card-note {
+  margin: 0;
+  color: var(--gc-text-muted);
+  font-size: var(--gc-font-size-sm);
+}
+
+.card-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: var(--gc-space-3);
+  margin: 0;
+}
+
+.card-figures div {
+  padding: var(--gc-space-3);
+  background: var(--gc-surface-raised);
+  border: 1px solid var(--gc-border);
+  border-radius: var(--gc-radius-md);
+}
+
+.card-figures dt {
+  color: var(--gc-text-muted);
+  font-size: var(--gc-font-size-sm);
+}
+
+.card-figures dd {
+  margin: var(--gc-space-1) 0 0;
+  color: var(--gc-text-strong);
+  font-family: var(--gc-font-display);
+  font-size: var(--gc-font-size-xl);
+}
+
+.card-prose {
+  max-width: 75ch;
+  line-height: var(--gc-line-height-relaxed);
+}
+
+.card-prose h3,
+.card-prose h4,
+.card-prose h5,
+.card-prose h6 {
+  color: var(--gc-text-strong);
+}
+
+.card-prose p,
+.card-prose ul,
+.card-prose ol {
+  margin: 0 0 var(--gc-space-3);
+}
+
+.card-prose .gc-table-wrap {
+  margin: 0 0 var(--gc-space-3);
+}
+
+.card-made {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: var(--gc-space-4);
+}
+
+.card-made figure {
+  margin: 0;
+  display: grid;
+  gap: var(--gc-space-2);
+}
+
+.card-made img,
+.card-made video {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--gc-border);
+  border-radius: var(--gc-radius-md);
+  background: var(--gc-surface-sunken);
+}
+
+.card-made figcaption {
+  color: var(--gc-text-muted);
+  font-size: var(--gc-font-size-sm);
+}
+
+.card-foot {
+  color: var(--gc-text-muted);
+  font-size: var(--gc-font-size-sm);
+}

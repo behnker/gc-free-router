@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GC Free Router 2.3.1</title>
+<link rel="stylesheet" href="gcds/fonts.css">
+<style>
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; background: #050912; font-family: "Saira", sans-serif; }
+  .scene { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 24px; }
+  .scene.on { display: flex; }
+  .big { font-family: "Space Grotesk", sans-serif; font-size: 72px; font-weight: 700; color: #f8fbff; }
+  .mid { font-size: 40px; color: #e8eef7; }
+  .gold { color: #d7b35d; }
+  .glow { position: absolute; width: 600px; height: 600px; border-radius: 50%; background: #162233; left: 340px; top: 60px; }
+</style>
+</head>
+<body>
+<div class="glow" id="glow"></div>
+<section class="scene" data-scene="intro"><div class="big">GC Free Router 2.3.1</div><div class="mid">Free models, one local router</div></section>
+<section class="scene" data-scene="catalogue"><div class="big gold">37 models</div><div class="big">11 providers</div></section>
+<section class="scene" data-scene="zero-cost"><div class="big gold">Zero cost by default</div><div class="mid">Paid models stay blocked</div></section>
+<section class="scene" data-scene="private"><div class="big">Private projects stay private</div></section>
+<section class="scene" data-scene="outro"><div class="big gold">GC Free Router</div><div class="mid">Runs on your machine</div></section>
+<script>
+  const scenes = [["intro", 0, 5], ["catalogue", 5, 5], ["zero-cost", 10, 5], ["private", 15, 5], ["outro", 20, 5]];
+  window.seek = function (t) {
+    for (const [id, start, d] of scenes) {
+      const el = document.querySelector('[data-scene="' + id + '"]');
+      const on = t >= start && t < start + d;
+      el.classList.toggle("on", on);
+      if (on) {
+        const p = Math.min(1, (t - start) / 0.8);
+        el.style.transform = "translateY(" + Math.round((1 - p) * 40) + "px)";
+      }
+    }
+    const g = document.getElementById("glow");
+    g.style.transform = "scale(" + (0.8 + 0.2 * Math.sin(t / 2)).toFixed(3) + ")";
+  };
+  window.seek(0);
+</script>
+</body>
+</html>
