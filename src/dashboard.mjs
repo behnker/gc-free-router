@@ -1059,6 +1059,21 @@ let latestData = null;
       }
     }
 
+    // One line per resting model: its own wait, never the provider's.
+    function renderModelWaits(p, nowMs) {
+      if (!p.configured || p.quotaExhaustedUntilReset) return "";
+      const line = (text) => '<div class="reset-sub">' + text + '</div>';
+      const resting = (p.models || []).filter((m) => m.cooldown);
+      let html = resting.map((m) =>
+        line('<code>' + esc(m.id) + '</code> rests ' + esc(fmtCountdownMs(m.cooldown.untilMs, nowMs)) + " (" + esc(m.cooldown.why) + ")")
+      ).join("");
+      const h = p.headerReset;
+      if (h && h.modelId && p.models.length > 1 && !resting.some((m) => m.id === h.modelId)) {
+        html += line('Limit of <code>' + esc(h.modelId) + '</code> resets in ' + esc(fmtCountdownMs(h.atMs, nowMs)) + " (" + esc(h.header) + ")");
+      }
+      return html;
+    }
+
     function renderInflight(inflight, nowMs) {
       const panel = document.getElementById("inflight-panel");
       const dot = document.getElementById("inflight-dot");
@@ -1594,6 +1609,7 @@ let latestData = null;
             badge = '<span class="badge">READY</span>';
           }
         }
+        badge += renderModelWaits(p, nowMs);
         const trainBadge = p.trainsOnData
           ? '<span class="badge copper">' + esc(p.trainsOnDataBadge || "YES (Free Tier)") + '</span>'
           : '<span class="badge">' + esc(p.trainsOnDataBadge || "NO (Zero-Train)") + '</span>';

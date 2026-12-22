@@ -26,6 +26,7 @@ import {
   nextUtcMidnightMs,
   parseResetHeaderToMs,
   QuotaLedger,
+  readRetryAfter,
 } from "../src/ledger.mjs";
 import { FREE_MODEL_SCORES, recommendModels } from "../src/recommender.mjs";
 import { ACTIVITY_PACKS } from "../src/collections.mjs";
@@ -5001,6 +5002,183 @@ test("98. add-key ovhcloud explains why and saves nothing", async (t) => {
 
   const help = fs.readFileSync("commands/add-key/help.md", "utf8");
   assert.match(help, /ovhcloud .*free only without a key and bills requests made with one/);
+});
+
+// ---- The wait that is really in force, per model (gfr-37u) ----
+
+const OVH_DS = "DeepSeek-V4.1-Flash-1017";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const FIXED_NOW = Date.UTC(2026, 11, 18, 18, 48); // the day of the report, 5 h 12 min before 00:00 UTC
+const JAN_1 = String(Date.UTC(2027, 0, 1) / 1000);
+const providerRow = (ledger, id, nowMs, env = {}) => buildStatusPayload(env, ledger, nowMs).providers.find((p) => p.id === id);
+const testLedger = (t, nowMs = FIXED_NOW) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-37u-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = new QuotaLedger(path.join(dir, "ledger.json"));
+  ledger.state = ledger._emptyState(nowMs);
+  return ledger;
+};
+// What the router does with a 429, at a fixed time.
+const answer429 = (ledger, providerId, modelId, headers, nowMs = FIXED_NOW) => {
+  const h = new Headers(headers);
+  ledger.updateRateLimitHeaders(providerId, h, nowMs, modelId);
+  const retry = readRetryAfter(h, 60, nowMs);
+  ledger.markCooldown(providerId, modelId, retry.seconds, `http-429(retry-${retry.seconds}s)`, nowMs, retry);
+};
+
+test("137. One OVHcloud 429 with a reset in 13 days: only that model waits, until 00:00 UTC, and the source is kept", (t) => {
+  const ledger = testLedger(t);
+  answer429(ledger, "ovhcloud", OVH_DS, { "x-ratelimit-reset": JAN_1 });
+  const row = providerRow(ledger, "ovhcloud", FIXED_NOW);
+  assert.equal(row.cooldownRemainingSec, 0);
+  assert.equal(row.nextResetAtMs, null);
+  assert.equal(row.resetSource, "rolling-window");
+  assert.equal(row.headerReset, null);
+  assert.doesNotMatch(JSON.stringify(row), /317h/);
+  assert.deepEqual(row.models.filter((m) => m.cooldownSec > 0).map((m) => m.id), [OVH_DS]);
+  assert.deepEqual(row.models.find((m) => m.id === OVH_DS).cooldown, {
+    untilMs: Date.UTC(2026, 11, 19),
+    untilIso: "2026-12-19T00:00:00.000Z",
+    remainingSec: 5 * 3600 + 12 * 60,
+    reason: "http-429",
+    header: "x-ratelimit-reset",
+    namedResetAtIso: "2027-01-01T00:00:00.000Z",
+    why: "http-429, x-ratelimit-reset says 2027-01-01 00:00 UTC; tried again sooner",
+  });
+  // The wait shown is the one in force: the model is ready again at that moment, not before.
+  const midnight = Date.UTC(2026, 11, 19);
+  assert.ok(ledger.getCooldownRemainingSec("ovhcloud", OVH_DS, midnight - 1) > 0);
+  assert.equal(ledger.getCooldownRemainingSec("ovhcloud", OVH_DS, midnight), 0);
+});
+
+test("138. A provider waits only when all its models do, and then for the first one", (t) => {
+  const ledger = testLedger(t);
+  const [a, b, c] = PROVIDERS.ovhcloud.models.map((m) => m.id);
+  answer429(ledger, "ovhcloud", a, { "retry-after": "7200" });
+  answer429(ledger, "ovhcloud", b, { "retry-after": "600" });
+  let row = providerRow(ledger, "ovhcloud", FIXED_NOW);
+  assert.equal(row.cooldownRemainingSec, 0);
+  assert.equal(row.nextResetAtMs, null);
+  assert.deepEqual(row.models.map((m) => m.cooldown?.why ?? null), ["http-429, time from retry-after", "http-429, time from retry-after", null]);
+  answer429(ledger, "ovhcloud", c, {});
+  row = providerRow(ledger, "ovhcloud", FIXED_NOW);
+  assert.equal(row.cooldownRemainingSec, 60);
+  assert.equal(row.nextResetAtMs, FIXED_NOW + 60000);
+  assert.equal(row.resetSource, "cooldown-timer");
+  assert.equal(row.models.find((m) => m.id === c).cooldown.why, "http-429");
+});
+
+test("139. A reset time is kept with its header and model, up to 24 hours ahead; no odd value breaks the status", (t) => {
+  const kept = (headers) => {
+    const ledger = testLedger(t);
+    ledger.updateRateLimitHeaders("groq", new Headers(headers), FIXED_NOW, "m1");
+    const s = ledger.state.providers.groq;
+    return [s.resetRequestsAtMs && s.resetRequestsAtMs - FIXED_NOW, s.resetRequestsFrom?.header ?? null, s.resetTokensAtMs && s.resetTokensAtMs - FIXED_NOW, s.resetTokensFrom?.header ?? null];
+  };
+  assert.deepEqual(kept({ "x-ratelimit-reset-requests": "2m", "x-ratelimit-reset-tokens": "7s" }), [120000, "x-ratelimit-reset-requests", 7000, "x-ratelimit-reset-tokens"]);
+  assert.deepEqual(kept({ "x-ratelimit-reset": "30", "retry-after": "9" }), [30000, "x-ratelimit-reset", null, null]);
+  assert.deepEqual(kept({ "retry-after": "86400" }), [DAY_MS, "retry-after", null, null]);
+  assert.deepEqual(kept({ "retry-after": "86401", "x-ratelimit-reset-tokens": "25h" }), [null, null, null, null]);
+
+  // An implausible time replaces an earlier plausible one: the newest answer counts.
+  const ledger = testLedger(t);
+  const groq = ledger.state.providers.groq;
+  ledger.updateRateLimitHeaders("groq", new Headers({ "retry-after": "60" }), FIXED_NOW, "m1");
+  ledger.updateRateLimitHeaders("groq", new Headers({ "retry-after": "900000" }), FIXED_NOW, "m1");
+  assert.deepEqual([groq.resetRequestsAtMs, groq.resetRequestsFrom], [null, null]);
+
+  // Microseconds or a number no date can hold: the model still rests, and the status can be read.
+  for (const value of ["1797552000000000", "1e300"]) {
+    const odd = testLedger(t);
+    answer429(odd, "ovhcloud", OVH_DS, { "x-ratelimit-reset": value });
+    const row = providerRow(odd, "ovhcloud", FIXED_NOW);
+    const { cooldown } = row.models.find((m) => m.id === OVH_DS);
+    assert.equal(cooldown.namedResetAtIso, null);
+    assert.equal(cooldown.why, "http-429, no plausible time in x-ratelimit-reset");
+    assert.equal(row.nextResetAtMs, null);
+  }
+
+  // A ledger written by the version before this one still holds such a time, without its source.
+  const old = testLedger(t);
+  const single = Object.values(PROVIDERS).find((p) => p.models.length === 1).id;
+  for (const id of ["ovhcloud", single]) {
+    old.state.providers[id].resetRequestsAtMs = Number(JAN_1) * 1000;
+    const row = providerRow(old, id, FIXED_NOW);
+    assert.equal(row.headerReset, null);
+    assert.notEqual(row.resetSource, "upstream-header");
+  }
+});
+
+test("140. A header's reset time is shown for its model, and for the provider only when it has one model", (t) => {
+  const single = Object.values(PROVIDERS).find((p) => p.models.length === 1);
+  assert.ok(single && PROVIDERS.groq.models.length > 1);
+  for (const [p, scope] of [[single, "provider"], [PROVIDERS.groq, "model"]]) {
+    const ledger = testLedger(t);
+    const modelId = p.models[0].id;
+    ledger.updateRateLimitHeaders(p.id, new Headers({ "x-ratelimit-reset-requests": "2m", "x-ratelimit-reset-tokens": "7s" }), FIXED_NOW, modelId);
+    const row = providerRow(ledger, p.id, FIXED_NOW);
+    assert.equal(row.headerReset.atMs, FIXED_NOW + 120000);
+    assert.equal(row.headerReset.header, "x-ratelimit-reset-requests");
+    assert.equal(row.headerReset.modelId, modelId);
+    assert.equal(row.resetSource === "upstream-header", scope === "provider", p.id);
+    assert.equal(row.nextResetAtMs === FIXED_NOW + 120000, scope === "provider", p.id);
+  }
+});
+
+test("141. Through the router: a far reset rests one model, the others answer, and CLI and page say which one waits", async (t) => {
+  const far = Date.now() + 13 * DAY_MS;
+  const rig = await spreadRig(t, {
+    behave: (_provider, model) => (model === OVH_DS ? { status: 429, headers: { "x-ratelimit-reset": String(Math.floor(far / 1000)) } } : {}),
+  });
+  await rig.ask(`ovhcloud/${OVH_DS}`);
+  // The router names the model whose answer carried a reset time.
+  const near = await spreadRig(t, { behave: () => ({ headers: { "x-ratelimit-reset": "60" } }) });
+  await near.ask(`ovhcloud/${OVH_DS}`);
+  assert.deepEqual(near.ledger.state.providers.ovhcloud.resetRequestsFrom, { header: "x-ratelimit-reset", modelId: OVH_DS });
+  const other = PROVIDERS.ovhcloud.models.find((m) => m.id !== OVH_DS).id;
+  assert.equal((await rig.ask(`ovhcloud/${other}`)).status, 200);
+  const status = await (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();
+  const row = status.providers.find((p) => p.id === "ovhcloud");
+  assert.equal(row.nextResetAtMs, null);
+  assert.equal(row.cooldownRemainingSec, 0);
+  const waiting = row.models.filter((m) => m.cooldown);
+  assert.deepEqual(waiting.map((m) => [m.id, m.cooldown.header]), [[OVH_DS, "x-ratelimit-reset"]]);
+  assert.ok(waiting[0].cooldown.untilMs <= nextUtcMidnightMs());
+
+  const daemon = http.createServer((req, res) => res.end(JSON.stringify({ ...status, accounts: {} })));
+  const port = await startServer(daemon);
+  t.after(() => stopServer(daemon));
+  const { code, out } = await runCommand(process.execPath, ["src/cli.mjs", "status"], { dir: path.dirname(rig.ledgerFile), port });
+  assert.equal(code, 0, out);
+  const lines = out.split("\n");
+  const at = lines.findIndex((l) => l.startsWith("OVHcloud"));
+  assert.match(lines[at], / READY +60s RPM/);
+  const wait = lines.slice(at + 1).find((l) => l.startsWith("  resting: "));
+  assert.match(wait, /^ {2}resting: DeepSeek-V4\.1-Flash-1017 for .+ \(http-429, x-ratelimit-reset says \d{4}-\d\d-\d\d \d\d:\d\d UTC; tried again sooner\)$/);
+  assert.equal(lines.filter((l) => l.startsWith("  resting: ")).length, 1);
+
+  // The page's own function, on the same data.
+  const { renderDashboardHtml } = await import("../src/dashboard.mjs");
+  const html = renderDashboardHtml();
+  const [source] = html.match(/function renderModelWaits\(p, nowMs\) \{[\s\S]*?\n {4}\}\n/);
+  const render = new Function("esc", "fmtCountdownMs", `${source} return renderModelWaits;`)((s) => String(s).replace(/</g, "&lt;"), () => "5h");
+  assert.equal(
+    render(row, Date.now()),
+    `<div class="reset-sub"><code>${OVH_DS}</code> rests 5h (${waiting[0].cooldown.why})</div>`
+  );
+  assert.match(html, /badge \+= renderModelWaits\(p, nowMs\);/);
+  const limit = { configured: true, models: [{ id: "m1" }, { id: "m2" }], headerReset: { modelId: "m<1", header: "x-ratelimit-reset", atMs: 1 } };
+  assert.equal(render(limit, 0), '<div class="reset-sub">Limit of <code>m&lt;1</code> resets in 5h (x-ratelimit-reset)</div>');
+  assert.equal(render({ ...limit, models: [{ id: "m1" }] }, 0), "");
+  assert.equal(render({ ...row, quotaExhaustedUntilReset: true }, 0), "");
+});
+
+test("142. Routing is unchanged: no requests left and a far reset still block a provider for the day", async (t) => {
+  assert.equal(readRetryAfter(new Headers({ "x-ratelimit-reset": JAN_1 }), 60, FIXED_NOW).seconds, 86400);
+  const rig = await spreadRig(t, { keys: ["groq"], ovh: true });
+  const groqModel = PROVIDERS.groq.models[0].id;
+  rig.ledger.updateRateLimitHeaders("groq", new Headers({ "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "300h" }), Date.now(), groqModel);
+  assert.equal((await rig.ask("gc-free-private")).served.split("/")[0], "ovhcloud");
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
