@@ -1,24 +1,16 @@
-// src/request-guard.mjs — Which callers may read and change what on the router (gfr-1cc)
+// src/request-guard.mjs — Which callers may read and change what on the router (gfr-1cc, gfr-9c6)
 //
 // The router listens on loopback, but every page open in the operator's browser can send requests there too.
-// A route is closed to other web sites unless it is in CLIENT_ROUTES, so a new route starts out protected.
+// Every route is closed to other web sites, so a new route starts out protected. No answer carries a CORS header.
 import net from "node:net";
 
-// What an OpenAI-compatible client calls. Only these answer any origin: a client that runs in a browser needs it.
+// What an OpenAI-compatible client calls. Programs may also use a host name here, such as host.docker.internal.
 const CLIENT_ROUTES = new Set(["/v1/chat/completions", "/chat/completions", "/v1/models", "/models"]);
 
+// A link on another site may open the router's page. Opening any other address could start a costly read.
+const PAGE_ROUTES = new Set(["/", "/v1"]);
+
 export const LOCAL_CALLER_HEADER = "x-gc-local-admin";
-
-const CLIENT_CORS_HEADERS = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-headers":
-    "authorization, content-type, x-gc-privacy, x-gc-ring, x-gc-tolerance, x-gc-project, x-gc-rig, x-gc-job, x-gc-bead, x-gc-agent, x-gc-role, x-gc-task",
-  "access-control-allow-methods": "GET, POST, OPTIONS",
-};
-
-export function corsHeadersFor(pathname) {
-  return CLIENT_ROUTES.has(pathname) ? CLIENT_CORS_HEADERS : null;
-}
 
 export function isLoopbackCaller(req) {
   return ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket?.remoteAddress);
@@ -43,17 +35,34 @@ function isOwnPageOrProgram(req) {
   );
 }
 
+// Browsers send Origin with every POST, and Sec-Fetch-Site with every request to 127.0.0.1 or localhost; programs send neither.
+// A site that points its own name at this machine matches its own Origin, so the host has to be safe as well.
+function isFromOtherSite({ headers }) {
+  const { host, origin } = headers;
+  const site = headers["sec-fetch-site"];
+  if (origin !== undefined && !(isSafeHost(host) && origin === `http://${host.toLowerCase()}`)) return true;
+  return site !== undefined && site !== "same-origin" && site !== "none"; // "none": typed in or a bookmark
+}
+
 // Why this request is refused, or null. `ownCheck` is for a route that applies a stricter check of its own to changes.
 export function refuseRequest(req, pathname, { ownCheck = false } = {}) {
-  if (CLIENT_ROUTES.has(pathname)) return null;
-  if (!isSafeHost(req.headers.host)) {
+  const isClientRoute = CLIENT_ROUTES.has(pathname);
+  if (!isClientRoute && !isSafeHost(req.headers.host)) {
     return {
       code: "forbidden_host",
       message: "Open the router as http://127.0.0.1:<port> or http://localhost:<port>. Other host names are refused, because a web site can point its own name at this machine.",
     };
   }
   const reads = req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS";
-  if (reads || ownCheck || isOwnPageOrProgram(req)) return null;
+  if (reads || isClientRoute) {
+    const opensPage = PAGE_ROUTES.has(pathname) && req.headers["sec-fetch-mode"] === "navigate";
+    if (opensPage || !isFromOtherSite(req)) return null;
+    return {
+      code: "forbidden_origin",
+      message: "Web pages of other sites cannot use the router. Call it from a program, or open its own page.",
+    };
+  }
+  if (ownCheck || isOwnPageOrProgram(req)) return null;
   return {
     code: "forbidden_admin_origin",
     message: "Changes are accepted only from the router's own page or from a program on this machine that sends X-GC-Local-Admin: 1.",

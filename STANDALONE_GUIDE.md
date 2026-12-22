@@ -267,3 +267,7 @@ top of the same standalone proxy.
 - **HTTP 403 `forbidden_admin_origin`:** a script that changes something (policies,
   model sync, calibration) must run on this machine and send
   `X-GC-Local-Admin: 1`. If the router's own page shows this, reload the page.
+- **HTTP 403 `forbidden_origin`:** the request came from a web page of another site.
+  An OpenAI client that runs inside a web page cannot use the router; use one that
+  runs as a program (Kilo, an SDK in Node or Python, `curl`). To see the status,
+  audit log or accounts, open the router's own page.

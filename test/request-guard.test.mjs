@@ -1,4 +1,4 @@
-// test/request-guard.test.mjs — A bad address never stops the router, and other web sites cannot read or change it (gfr-1cc)
+// test/request-guard.test.mjs — A bad address never stops the router, and other web sites cannot use, read or change it (gfr-1cc, gfr-9c6)
 import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -14,6 +14,7 @@ import { createRouterServer } from "../src/server.mjs";
 
 const LOCAL = { "x-gc-local-admin": "1" };
 const BAD_ADDRESSES = ["/p/%E0%A4%A/v1/status", "/p/ok/j/%E0%A4%A/v1/status", "/p/%/j/ok/v1/chat/completions", "//", "http://["];
+const CHAT = ["/v1/chat/completions", "/chat/completions", "/p/shop/j/a1/v1/chat/completions"];
 const PRIVATE_READS = ["/v1/status", "/status", "/v1", "/v1/audit", "/v1/inflight", "/v1/accounts", "/v1/policies", "/v1/recommend", "/health", "/p/shop/v1/audit"];
 
 async function startRouter(t, options = {}) {
@@ -45,6 +46,49 @@ function send(port, target, { method = "GET", headers = {}, body } = {}) {
     req.on("error", reject);
     req.end(body);
   });
+}
+
+// No test may leave this machine: any other call is refused here and reported by the last test.
+const outsideCalls = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const { hostname } = new URL(input instanceof Request ? input.url : input);
+  if (hostname === "127.0.0.1") return realFetch(input, init);
+  outsideCalls.push(hostname);
+  return Promise.reject(new TypeError(`test blocked a call to ${hostname}`));
+};
+const KEYS = "CLOUDFLARE_API_TOKEN GROQ_API_KEY GEMINI_API_KEY NVIDIA_API_KEY ZAI_API_KEY KILO_API_KEY OPENCODE_API_KEY TOKENROUTER_API_KEY BLOCKRUN_API_KEY OPENROUTER_API_KEY OVHCLOUD_API_KEY".split(" ");
+const NO_KEYS = Object.fromEntries(KEYS.map((name) => [name, ""]));
+
+// A provider on this machine: OVHcloud needs no key. Every other provider has none here.
+async function startProvider(t) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (c) => (text += c)).on("end", () => {
+      seen.push(req.url);
+      const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "1", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }], usage }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const envOverrides = { ...NO_KEYS, GC_MOCK_OVHCLOUD_BASE_URL: `http://127.0.0.1:${server.address().port}/v1` };
+  return { seen, envOverrides };
+}
+
+const ask = (port, target, headers) =>
+  send(port, target, { method: "POST", headers, body: JSON.stringify({ model: "ovhcloud/Meta-Llama-3_3-70B-Instruct", messages: [{ role: "user", content: "hi" }] }) });
+
+// What the router writes to the error log while the test runs.
+function captureErrors(t) {
+  const lines = [];
+  t.mock.method(console, "error", (...args) => lines.push(args.join(" ")));
+  return lines;
 }
 
 test("1. A malformed address gets 400 and the router process goes on", async (t) => {
@@ -82,33 +126,28 @@ test("2. An error while an error is being answered closes that connection only",
   // JSON.stringify cannot write a BigInt, so answering this error fails too.
   const accountsCache = { getSnapshot: () => Promise.reject(Object.assign(new Error("x"), { message: 1n })) };
   const { port } = await startRouter(t, { accountsCache });
-  await assert.rejects(send(port, "/v1/status"), { code: "ECONNRESET" });
+  const errors = captureErrors(t);
+  await assert.rejects(send(port, "/v1/status?project=secret"), { code: "ECONNRESET" });
   assert.equal((await send(port, "/v1/models")).status, 200);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /^\[gc-free-router\] GET \/v1\/status failed: TypeError\n\s+at .*\n/);
 });
 
-test("3. Only the addresses an OpenAI client uses may be read by other web sites", async (t) => {
+test("3. No address answers another web site, and no answer lets one read it", async (t) => {
   const { port } = await startRouter(t);
   const origin = "https://evil.example";
-  for (const target of PRIVATE_READS) {
-    assert.equal((await send(port, target, { headers: { origin } })).headers["access-control-allow-origin"], undefined, target);
-    const preflight = await send(port, target, { method: "OPTIONS", headers: { origin, "access-control-request-method": "DELETE" } });
-    assert.equal(preflight.status, 403, target);
-    assert.equal(preflight.headers["access-control-allow-origin"], undefined, target);
+  for (const target of [...PRIVATE_READS, "/v1/models", "/models", ...CHAT]) {
+    const preflight = { origin, "access-control-request-method": "POST", "access-control-request-headers": "content-type" };
+    for (const [method, headers] of [["GET", { origin }], ["OPTIONS", preflight]]) {
+      const r = await send(port, target, { method, headers });
+      assert.equal(r.status, 403, `${method} ${target}`);
+      assert.deepEqual(Object.keys(r.headers).filter((name) => name.startsWith("access-control-")), [], `${method} ${target}`);
+      assert.equal(JSON.parse(r.text).error.code, "forbidden_origin");
+    }
   }
-  for (const target of ["/v1/models", "/models", "/v1/chat/completions", "/chat/completions", "/p/shop/j/a1/v1/chat/completions"]) {
-    const preflight = await send(port, target, { method: "OPTIONS", headers: { origin } });
-    assert.equal(preflight.status, 204, target);
-    assert.equal(preflight.headers["access-control-allow-origin"], "*", target);
-    assert.match(preflight.headers["access-control-allow-headers"], /authorization.*x-gc-project/);
-  }
-  assert.equal((await send(port, "/v1/models", { headers: { origin } })).headers["access-control-allow-origin"], "*");
-  const chat = await send(port, "/v1/chat/completions", {
-    method: "POST",
-    headers: { origin, "content-type": "application/json" },
-    body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
-  });
-  assert.equal(chat.headers["access-control-allow-origin"], "*");
-  assert.equal(JSON.parse(chat.text).error.code, "PAID_MODEL_BLOCKED", "the request reached the router");
+  const own = await send(port, "/v1/models");
+  assert.equal(own.status, 200);
+  assert.equal(own.headers["access-control-allow-origin"], undefined);
 });
 
 test("4. Another web site cannot change a project policy; the router's own page and a local program can", async (t) => {
@@ -258,6 +297,116 @@ test("9. gc freerouter calibrate still reaches the running router", async (t) =>
   assert.deepEqual(seen, [["/v1/accounts/calibrate", "1"]]);
 });
 
-test("10. No test tried to reach the router in use on port 4010", () => {
+test("10. A chat request from another web site is refused before a provider is called", async (t) => {
+  const { seen, envOverrides } = await startProvider(t);
+  const { port, policyStore, auditStore } = await startRouter(t, { envOverrides });
+  policyStore.setPolicy("secretproj", { mode: "subscription-only" });
+  const evil = `evil.example:${port}`;
+  const foreign = {
+    "without a preflight": { origin: "https://evil.example", "content-type": "text/plain" },
+    "JSON": { origin: "https://evil.example", "content-type": "application/json" },
+    "a sandboxed frame": { origin: "null" },
+    "another local port": { origin: "http://127.0.0.1:3000" },
+    "a site that points its own name here": { host: evil, origin: `http://${evil}` },
+    "no Origin, cross-site": { "sec-fetch-site": "cross-site" },
+    "no Origin, same-site": { "sec-fetch-site": "same-site" },
+    "a form that opens the answer": { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate" },
+    "with the local header": { ...LOCAL, origin: "https://evil.example" },
+    "a guessed project": { origin: "https://evil.example", "x-gc-project": "secretproj" },
+  };
+  for (const [name, headers] of Object.entries(foreign)) {
+    for (const target of CHAT) {
+      const r = await ask(port, target, headers);
+      assert.equal(r.status, 403, name);
+      // The same text each time: no provider without a key, no policy of a project.
+      assert.deepEqual(JSON.parse(r.text), {
+        error: { code: "forbidden_origin", message: "Web pages of other sites cannot use the router. Call it from a program, or open its own page." },
+      }, name);
+      assert.equal(r.headers["access-control-allow-origin"], undefined, name);
+    }
+  }
+  assert.deepEqual(seen, []);
+  assert.equal(auditStore.query({ limit: 5 }).entries.length, 0);
+});
+
+test("11. Programs and the router's own page can still chat, by IP address or host name", async (t) => {
+  const { seen, envOverrides } = await startProvider(t);
+  const { port } = await startRouter(t, { envOverrides });
+  const callers = {
+    "a program": {},
+    "Node's fetch": { "sec-fetch-mode": "cors" },
+    "from a container": { host: `host.docker.internal:${port}` },
+    "by LAN name": { host: "box.lan" },
+    "by LAN address": { host: "192.168.1.20:4010" },
+    "own page": { origin: `http://127.0.0.1:${port}`, "sec-fetch-site": "same-origin" },
+    "own page as localhost": { host: `localhost:${port}`, origin: `http://localhost:${port}`, "sec-fetch-site": "same-origin" },
+  };
+  for (const [name, headers] of Object.entries(callers)) {
+    const r = await ask(port, "/v1/chat/completions", { authorization: "Bearer gcctx|project=shop", "content-type": "application/json", ...headers });
+    assert.equal(r.status, 200, `${name}: ${r.text}`);
+  }
+  assert.equal(seen.length, Object.keys(callers).length);
+});
+
+test("12. Another web site cannot start a costly read, but it can link to the router's page", async (t) => {
+  const looks = [];
+  const accountsCache = { getSnapshot: async (env, refresh) => (looks.push(refresh), {}) };
+  const { port } = await startRouter(t, { accountsCache });
+  const opens = { "sec-fetch-mode": "navigate", accept: "text/html" };
+  for (const site of ["cross-site", "same-site"]) {
+    for (const target of ["/v1/accounts?refresh=1", "/v1/status?refresh=1", "/v1/benchmark-selector", "/v1/models", "/p/shop/v1/accounts?refresh=1"]) {
+      for (const headers of [{}, opens, { "sec-fetch-mode": "no-cors" }]) {
+        const r = await send(port, target, { headers: { ...headers, "sec-fetch-site": site } });
+        assert.equal(r.status, 403, `${site} ${target}`);
+        assert.equal(JSON.parse(r.text).error.code, "forbidden_origin");
+      }
+    }
+    for (const target of ["/", "/v1"]) {
+      const page = await send(port, target, { headers: { ...opens, "sec-fetch-site": site } });
+      assert.equal(page.status, 200, target);
+      assert.match(page.headers["content-type"], /^text\/html/);
+      assert.equal((await send(port, target, { headers: { "sec-fetch-site": site, "sec-fetch-mode": "no-cors" } })).status, 403);
+    }
+  }
+  assert.deepEqual(looks, []);
+
+  // City Hall and scripts send neither header; the page itself is same-origin; "none" is an address typed in.
+  for (const headers of [{}, { "sec-fetch-site": "same-origin" }, { "sec-fetch-site": "none", ...opens }]) {
+    assert.equal((await send(port, "/v1/accounts?refresh=1", { headers })).status, 200);
+  }
+  assert.deepEqual(looks, [true, true, true]);
+});
+
+test("13. A fault after the answer has begun is logged, without the message, the query or the prompt", async (t) => {
+  const secret = "sk-or-secret";
+  const policyStore = {
+    setPolicy: () => ({ project: "shop" }),
+    buildCityTomlSnippet: () => {
+      throw Object.assign(new TypeError(`"Bearer ${secret}" is not valid\n    at ${secret} (x.mjs:1:1)`), { code: "ERR_X" });
+    },
+  };
+  const { port } = await startRouter(t, { policyStore });
+  const errors = captureErrors(t);
+  const body = JSON.stringify({ project: "shop", notes: "the prompt" });
+  await assert.rejects(send(port, `/v1/policies?key=${secret}`, { method: "POST", headers: LOCAL, body }), { code: "ECONNRESET" });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /^\[gc-free-router\] POST \/v1\/policies failed: TypeError ERR_X\n\s+at .*request-guard\.test\.mjs/);
+  assert.doesNotMatch(errors[0], /secret|the prompt|key=/);
+});
+
+test("14. A project or job name in any script gets the provider's answer", async (t) => {
+  const { seen, envOverrides } = await startProvider(t);
+  const { port, auditStore } = await startRouter(t, { envOverrides });
+  const r = await ask(port, `/p/${encodeURIComponent("shop-€")}/j/${encodeURIComponent("仕事-7")}/v1/chat/completions`, {});
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.headers["x-gc-project"], "shop-");
+  assert.equal(r.headers["x-gc-job"], "-7");
+  assert.equal(seen.length, 1);
+  const [record] = auditStore.query({ limit: 5 }).entries;
+  assert.deepEqual([record.project, record.job], ["shop-€", "仕事-7"], "the audit log keeps the whole name");
+});
+
+test("15. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {
+  assert.deepEqual(outsideCalls, []);
   assert.deepEqual(liveRouterCalls(), []);
 });
