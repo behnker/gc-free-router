@@ -102,6 +102,37 @@ function estimateInputTokens(messages) {
   return Math.max(16, Math.ceil(chars / 4));
 }
 
+// Sent to Cloudflare when the client sets no output limit: without one, no reservation could cover the answer.
+export const CF_DEFAULT_MAX_TOKENS = 4096;
+const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
+const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
+
+// The most a request can use at Cloudflare. The 9,500 stop holds only if this much is reserved before the call,
+// so it counts everything that is sent (not just the messages) and the whole output limit, once per choice (gfr-8mq).
+function cloudflareTokenBudget(body) {
+  const { tools, functions, response_format } = body;
+  const extras = JSON.stringify({ tools, functions, response_format });
+  const extraTokens = extras === "{}" ? 0 : Math.ceil(Buffer.byteLength(extras) / 4);
+  const messageBytes = Array.isArray(body.messages) ? Buffer.byteLength(JSON.stringify(body.messages)) : 256;
+  const limits = OUTPUT_LIMIT_FIELDS.map((f) => body[f]).filter(isOutputLimit).map(Number);
+  const choices = isOutputLimit(body.n) ? Math.max(1, Number(body.n)) : 1;
+  return {
+    tokensIn: Math.max(16, Math.ceil(messageBytes / 4)) + extraTokens,
+    tokensOut: (limits.length > 0 ? Math.max(...limits) : CF_DEFAULT_MAX_TOKENS) * choices,
+  };
+}
+
+// Makes sure that the output limit that was reserved is also the one Cloudflare gets.
+function withCloudflareOutputLimit(payload) {
+  const out = { ...payload };
+  for (const f of OUTPUT_LIMIT_FIELDS) {
+    if (isOutputLimit(out[f])) out[f] = Number(out[f]);
+    else delete out[f];
+  }
+  if (!OUTPUT_LIMIT_FIELDS.some((f) => f in out)) out.max_tokens = CF_DEFAULT_MAX_TOKENS;
+  return out;
+}
+
 function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
   if (!provider.supportsCfGateway || typeof provider.buildGatewayBaseUrl !== "function") {
     return false;
@@ -559,6 +590,8 @@ export async function handleChatCompletions({
 
   const estInTokens = estimateInputTokens(body.messages);
   const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
+  const cfBudget = cloudflareTokenBudget(body);
+  const cfNeuronsToReserve = (model) => estimateCloudflareNeurons(model, cfBudget.tokensIn, cfBudget.tokensOut);
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
   let networkAttempts = 0;
@@ -659,7 +692,7 @@ export async function handleChatCompletions({
       return `skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`;
     }
     if (provider.id === "cloudflare") {
-      const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const estNeurons = cfNeuronsToReserve(model);
       const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, Date.now());
       if (!budget.allowed) {
         return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
@@ -718,7 +751,7 @@ export async function handleChatCompletions({
     const nowMs = Date.now();
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
-        const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+        const estNeurons = cfNeuronsToReserve(model);
         const budget = ledger.canSpendCloudflareNeurons(estNeurons * 2, env, nowMs);
         if (!budget.allowed) return false;
       }
@@ -824,7 +857,7 @@ export async function handleChatCompletions({
 
     let cfReservation = 0;
     if (provider.id === "cloudflare" && !isPaid) {
-      const estCfNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const estCfNeurons = cfNeuronsToReserve(model);
       const res = ledger.reserveCloudflareNeurons(estCfNeurons, env, nowMs);
       if (!res.allowed) {
         ledger.releaseInflight(provider.id);
@@ -848,7 +881,7 @@ export async function handleChatCompletions({
       const tokensOut = Math.ceil(streamedBytes / 16);
       const neuronsDelta =
         provider.id === "cloudflare" && !cacheHit
-          ? estimateCloudflareNeurons(model, estInTokens, tokensOut)
+          ? estimateCloudflareNeurons(model, cfBudget.tokensIn, tokensOut)
           : 0;
       const costUsd = isPaid ? estimatePaidCostUsd(model, estInTokens, tokensOut) : 0;
       ledger.recordPartialUse({ neurons: neuronsDelta, costUsd });
@@ -970,7 +1003,9 @@ export async function handleChatCompletions({
         ) {
           payloadObj.chat_template_kwargs = { enable_thinking: false };
         }
-        const upstreamBody = JSON.stringify(payloadObj);
+        const upstreamBody = JSON.stringify(
+          provider.id === "cloudflare" ? withCloudflareOutputLimit(payloadObj) : payloadObj
+        );
 
         const controller = new AbortController();
         upstreamAbort = controller;
@@ -1226,7 +1261,7 @@ export async function handleChatCompletions({
           const approxOutTokens = Math.max(8, Math.ceil(streamedBytes / 16));
           const actualNeurons =
             provider.id === "cloudflare"
-              ? estimateCloudflareNeurons(model, estInTokens, approxOutTokens)
+              ? estimateCloudflareNeurons(model, cfBudget.tokensIn, approxOutTokens)
               : 0;
           const streamCostUsd = isPaid
             ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
@@ -1287,8 +1322,9 @@ export async function handleChatCompletions({
           return;
         }
         bodyArrived = true;
-        let tokensIn = estInTokens;
-        let tokensOut = estOutTokens;
+        // Without usage figures Cloudflare is booked at what was reserved.
+        let tokensIn = provider.id === "cloudflare" ? cfBudget.tokensIn : estInTokens;
+        let tokensOut = provider.id === "cloudflare" ? cfBudget.tokensOut : estOutTokens;
         let reportedCostUsd = null;
         try {
           const parsed = JSON.parse(rawText);

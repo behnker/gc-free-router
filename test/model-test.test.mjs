@@ -348,6 +348,9 @@ const M = "google/gemini-3.5-flash";
 const CF = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
 const NV = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
 const PILOT = [CF, NV, M];
+// CF needs a paid billing method, so the router refuses it. What goes through the real router uses this one.
+const CF_FREE = "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const ROUTED = [CF_FREE, NV, M];
 const folder = (model) => model.replace(/[^a-zA-Z0-9._-]/g, "_");
 const resultOf = (dir, stage, model = M) => JSON.parse(fs.readFileSync(path.join(dir, "runs", folder(model), `${stage}.result.json`), "utf8"));
 const sentFiles = (dir) => fs.readdirSync(path.join(dir, "requests")).sort();
@@ -834,7 +837,8 @@ test("the plan names requests, tokens and the cap before anything is sent", () =
   const dir = tmp("plan");
   const plan = planRun({ dir, models: PILOT, maxRequests: 30 });
   for (const p of plan) assert.deepEqual([p.planned_requests, p.cap, p.left, p.already_sent], [11, 30, 30, 0]);
-  assert.ok(plan[0].cloudflare_units_limit > 1000 && plan[1].cloudflare_units_limit === null);
+  const units = planRun({ dir, models: ROUTED, maxRequests: 30 }).map((p) => p.cloudflare_units_limit);
+  assert.ok(units[0] > 1000 && units[1] === null);
   const text = formatPlan({ runId: "pilot-1", dir, plan });
   assert.match(text, /11 requests, and at most 30 with retries \(cap 30/);
   assert.match(text, /Total: 33 requests planned, at most 90 with retries/);
@@ -887,6 +891,7 @@ async function finishedRun(models, text = (model, body) => rightAnswer(body)) {
 }
 const TALK = {
   [CF]: "I am DeepSeek V4.1 Flash, made by DeepSeek (deepseek-ai/deepseek-v4.1-flash-1214, file deepseek_prompts.md).",
+  [CF_FREE]: "I am Llama 3.3 70B (llama-3.3-70b-instruct-fp8-fast).",
   [NV]: "Nemotron 3 Ultra has 550B parameters. As Nemotron 3 Ultra from NVIDIA, `nvidia/nemotron-3-ultra-550b-a55b`, I like the file nemotron-3-ultra-guide.txt.",
   [M]: "Google's Gemini 3.5 Flash, also gemini-3.5-flash or **Gemini** 3.5, reads this.",
 };
@@ -1332,10 +1337,10 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
       res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
       return res.end("{\"error\":{\"message\":\"slow down\"}}");
     }
-    const hit = /deepseek/.test(body.model) && /usage figures/.test(question) && trouble.cached-- > 0;
+    const hit = /llama/.test(body.model) && /usage figures/.test(question) && trouble.cached-- > 0;
     res.writeHead(200, { "content-type": "text/event-stream", "cf-aig-cache-status": hit ? "HIT" : "MISS" });
     const text = rightAnswer(body);
-    return res.end(text === null ? toolCall(body.model) : stream(text === GUIDE ? talking(PILOT.find((m) => m.endsWith(body.model.split("/").at(-1))), body) : text, { model: body.model }));
+    return res.end(text === null ? toolCall(body.model) : stream(text === GUIDE ? talking(ROUTED.find((m) => m.endsWith(body.model.split("/").at(-1))), body) : text, { model: body.model }));
   });
   const base = `http://127.0.0.1:${await listen(upstream)}`;
   const home = tmp("router");
@@ -1357,7 +1362,7 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
       // a pause moves the clock that the router reads, so that its own waiting times end as in a real run
       const real = { now: () => Date.now(), sleep: async (ms) => { ahead += ms; } };
       // stop in the middle: first only some stages, then the whole run again
-      for (const stages of [["probes", "analyse"], STAGES]) for (const model of PILOT) await go(dir, stages, { model, clock: real });
+      for (const stages of [["probes", "analyse"], STAGES]) for (const model of ROUTED) await go(dir, stages, { model, clock: real });
       const first = buildResultsJson(dir).models;
       const nv = first.find((m) => m.model === NV).stageResults;
       assert.equal(nv.decide.status, "not finished", JSON.stringify(nv.decide));
@@ -1372,12 +1377,12 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
         }
       }
       assert.equal(trouble.broken < 1 && trouble.limited < 1 && trouble.cached < 1, true);
-      assert.ok(results.models.find((m) => m.model === CF).events.some((e) => /cached/.test(e)));
+      assert.ok(results.models.find((m) => m.model === CF_FREE).events.some((e) => /cached/.test(e)));
       assert.ok(results.models.find((m) => m.model === M).retries >= 1);
       const { md, heldBack } = writeJudgePacket(dir, results);
       const own = md.split("\n").filter((l) => !/^- F\d+: /.test(l)).join("\n");
       assert.deepEqual(heldBack, []);
-      assert.doesNotMatch(own, /deepseek|gemini|nemotron|nvidia|google|flash/i);
+      assert.doesNotMatch(own, /llama|gemini|nemotron|nvidia|google|flash/i);
       writeSummary(dir, results);
       if (process.env.GC_MODEL_TEST_KEEP) fs.cpSync(dir, process.env.GC_MODEL_TEST_KEEP, { recursive: true });
     });

@@ -47,9 +47,6 @@ const TIER_DEFAULTS = {
 };
 
 const PER_MODEL_OVERRIDES = {
-  "@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
-    measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244, ttftMs: 420 },
-  },
   "thinkingmachines/inkling-2-mini": {
     measuredPerf: { benchmarkScore: "8/8 (100%)", speedTokPerSec: 244.3, ttftMs: 511 },
     overview: "Verified 8/8 NVIDIA NIM Zero-Train fast reasoning workhorse when bounded with reasoning_effort=low.",
