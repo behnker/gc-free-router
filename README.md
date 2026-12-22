@@ -13,7 +13,7 @@ Multi-agent orchestration in Gas City runs background patrols (**Witness, Deacon
 `gc-free-router` sits locally at `http://127.0.0.1:4010/v1` (optionally routing through your free **Cloudflare AI Gateway** `gas-city-gw` for 1-hour edge prompt caching) and provides:
 
 1. **Strict `$0.00` Model Policy Guard:** Any request for an unverified or paid model ID returns `403 PAID_MODEL_BLOCKED` before a network call can occur.
-2. **Cloudflare 9,500-Neuron Watermark:** Workers Free hard-stops at 10,000 Neurons/day, whereas Workers Paid ($5/mo) auto-bills `$0.011 / 1k Neurons` past 10k. `gc-free-router` tracks daily Neurons locally (auto-resetting at `00:00 UTC`) and cuts off Cloudflare Workers AI at **9,500 Neurons/day** (95% watermark).
+2. **Cloudflare 9,500-Neuron Watermark:** Workers Free hard-stops at 10,000 Neurons/day, whereas Workers Paid ($5/mo) auto-bills `$0.011 / 1k Neurons` past 10k. `gc-free-router` tracks daily Neurons locally (auto-resetting at `00:00 UTC`) and cuts off Cloudflare Workers AI at **9,500 Neurons/day** (95% watermark). Before each request it reserves the most the request can use (messages, tools and the full `max_tokens`); a request without an output limit is sent to Cloudflare with `max_tokens: 4096`.
 3. **Cloudflare AI Gateway Two-Header Separation:** Cleanly separates `cf-aig-authorization: Bearer <CLOUDFLARE_API_TOKEN>` (gateway auth) from `Authorization: Bearer <PROVIDER_KEY>` (upstream auth).
 4. **Instant `429` + `Retry-After` Cooldown Failover (JSON & SSE `stream: true`):** Inspects upstream status before committing response headers so rate-limited providers cool down automatically while the caller receives a seamless stream from the next healthy free provider.
 5. **Privacy & Concurrency Guardrails:** `gc-free-private` restricts traffic to `private-safe` endpoints (blocking free tiers that train on prompts), and Z.AI's `maxConcurrency: 1` cap overflows simultaneous requests automatically.
@@ -40,6 +40,9 @@ gc freerouter add-key cloudflare   # Verifies Workers AI + AI Gateway & creates 
 gc freerouter add-key groq
 gc freerouter add-key google
 gc freerouter add-key nvidia
+
+# 'status' lists refused models under PROBLEMS TO SOLVE. After you solve one (add-key does this by itself):
+gc freerouter clear-refusals cloudflare
 ```
 
 ---
@@ -48,16 +51,16 @@ gc freerouter add-key nvidia
 
 | # | Provider | Env Var | Privacy Tier | Capability Rings | Key Guardrail |
 |---|---|---|---|---|---|
-| 1 | **Cloudflare Workers AI** | `CLOUDFLARE_API_TOKEN` | `private-safe` | `patrol`, `coding` | 9,500 / 10,000 daily Neuron cap |
+| 1 | **Cloudflare Workers AI** | `CLOUDFLARE_API_TOKEN` | `private-safe` | `patrol`, `coding` | 9,500 / 10,000 daily Neuron cap; models that need a paid Cloudflare billing method (`glm-5.3`, `deepseek-v4.1-flash-1214` and others) are refused |
 | 2 | **Groq** | `GROQ_API_KEY` | `private-safe` | `coding`, `patrol` | `x-ratelimit-remaining-*` & `Retry-After` |
 | 3 | **Google AI Studio** | `GEMINI_API_KEY` | `oss-only` | `coding`, `patrol` | Skipped automatically on `gc-free-private` |
 | 4 | **NVIDIA NIM** | `NVIDIA_API_KEY` | `private-safe` | `coding`, `patrol` | ~40 RPM developer pacing |
-| 5 | **Z.AI (Zhipu GLM)** | `ZAI_API_KEY` | `oss-only` | `coding`, `patrol` | `maxConcurrency = 1` overflow lock |
+| 5 | **Z.AI (Zhipu GLM)** | `ZAI_API_KEY` | `oss-only` | `coding`, `patrol` | `maxConcurrency = 1` overflow lock; only the free `glm-4.7-flash` (Z.AI bills `glm-5.3-flash`) |
 | 6 | **Kilo AI** | `KILO_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `:free` `$0` allowlist |
 | 7 | **OpenCode Console** | `OPENCODE_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `$0` catalog models |
 | 8 | **TokenRouter** | `TOKENROUTER_API_KEY` | `oss-only` | `coding`, `patrol` | Locked to `-free` `$0` models |
 | 9 | **BlockRun** | `BLOCKRUN_API_KEY` | `oss-only` | `coding`, `patrol` | Paid `x402` routes disabled |
-| 10 | **OVHcloud AI Endpoints** | `OVHCLOUD_API_KEY` *(optional)* | `private-safe` | `coding`, `patrol` | Works keyless (`""`) as universal fallback |
+| 10 | **OVHcloud AI Endpoints** | none *(a key is never used)* | `private-safe` | `coding`, `patrol` | Always called without a key: OVHcloud bills requests made with one |
 
 ---
 

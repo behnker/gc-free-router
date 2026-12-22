@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import net from "node:net";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -12,6 +13,7 @@ const DEFAULT_PORT = 4010;
 const PACK_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PAUSES_MS = [15000, 30000, 60000, 120000];
 const MAX_WAIT_MS = 10 * 60 * 1000;
+const CONNECT_TIMEOUT_MS = 10 * 1000;
 const IDLE_TIMEOUT_MS = 3 * 60 * 1000;
 const TOTAL_TIMEOUT_MS = 20 * 60 * 1000;
 
@@ -198,10 +200,12 @@ function post(body, headers) {
     const chunks = [];
     let done = false;
     let timer = null;
+    let connectTimer = null;
     const finish = (fn, value) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      clearTimeout(connectTimer);
       fn(value);
     };
     const fail = (err) => {
@@ -219,9 +223,30 @@ function post(body, headers) {
       res.on("close", () => fail(new Error("connection closed before the answer was complete")));
     });
     timer = setTimeout(() => req.destroy(new Error("no complete answer within 20 minutes")), TOTAL_TIMEOUT_MS);
+    // Nothing leaves before there is a connection, so this limit ends like a refused connection.
+    req.on("socket", (socket) => {
+      if (!socket.connecting) return;
+      connectTimer = setTimeout(() => req.destroy(Object.assign(new Error("no connection within 10 seconds"), { syscall: "connect" })), CONNECT_TIMEOUT_MS);
+      socket.once("connect", () => clearTimeout(connectTimer));
+    });
     req.on("timeout", () => req.destroy(new Error("no data for 3 minutes")));
     req.on("error", fail);
     req.end(data);
+  });
+}
+
+// Is the router still there? One plain connection, on which nothing is sent.
+function routerConnects() {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port: resolveRouter().port });
+    const end = (ok) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => end(false), CONNECT_TIMEOUT_MS);
+    socket.on("connect", () => end(true));
+    socket.on("error", () => end(false));
   });
 }
 
@@ -259,9 +284,10 @@ function routerError(raw) {
   }
 }
 
+// `broke` says how the last connection ended, when there was one.
 export class RouterNotReachable extends StageFailure {
-  constructor() {
-    super(FAILED.notFinished, `the router does not answer on ${resolveRouter().baseUrl}`);
+  constructor(broke) {
+    super(FAILED.notFinished, `${broke ? `the connection broke off: ${broke}, and ` : ""}the router does not answer on ${resolveRouter().baseUrl}`);
   }
 }
 
@@ -273,6 +299,9 @@ export class Runner {
     this.clock = clock || { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
     this.used = { requests: 0, retries: 0, waitedSeconds: 0, seconds: 0, usage: [] };
     this.events = [];
+    // sent requests of this session, by whether the router gave a complete reply of any kind
+    this.answered = 0;
+    this.unanswered = 0;
   }
 
   get requestsUsed() {
@@ -337,14 +366,25 @@ export class Runner {
       try {
         resp = await post(sent, { "x-gc-project": "gc-free-router", "x-gc-job": "model-test" });
       } catch (err) {
-        if (err.code === "ECONNREFUSED") {
+        // No connection was made: refused, or no reply at all (a firewall drops it, ETIMEDOUT).
+        // After a connection the system call is another one, and the request counts as sent.
+        if (err.syscall === "connect") {
           fs.unlinkSync(file); // nothing was sent
           this.used.requests -= 1;
           throw new RouterNotReachable();
         }
+        this.unanswered += 1;
         save({ response_raw: err.partial });
+        // the request stays counted, but without a router the next ones would be wasted
+        if (!(await routerConnects())) {
+          const gone = new RouterNotReachable(err.message);
+          save({ outcome: `${gone.status}: ${gone.reason}` });
+          this.events.push(gone.reason);
+          throw gone;
+        }
         fail(FAILED.notFinished, `the connection broke off: ${err.message}`);
       }
+      this.answered += 1;
       const { status, headers, raw, seconds } = resp;
       save({
         outcome: `HTTP ${status}`,

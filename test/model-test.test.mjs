@@ -1,3 +1,4 @@
+import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -358,6 +359,9 @@ const M = "google/gemini-3.5-flash";
 const CF = "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214";
 const NV = "nvidia/nvidia/nemotron-3-ultra-550b-a55b";
 const PILOT = [CF, NV, M];
+// CF needs a paid billing method, so the router refuses it. What goes through the real router uses this one.
+const CF_FREE = "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const ROUTED = [CF_FREE, NV, M];
 const folder = (model) => model.replace(/[^a-zA-Z0-9._-]/g, "_");
 const resultOf = (dir, stage, model = M) => JSON.parse(fs.readFileSync(path.join(dir, "runs", folder(model), `${stage}.result.json`), "utf8"));
 const sentFiles = (dir) => fs.readdirSync(path.join(dir, "requests")).sort();
@@ -412,6 +416,13 @@ const answerRight = (res, body, opts = {}) => {
 };
 
 const listen = (server) => new Promise((resolve) => { server.listen(0, "127.0.0.1", () => resolve(server.address().port)); });
+// A port that refuses at once. A fixed one, such as 9, may drop the connection without a reply (WSL2).
+const closedPort = async () => {
+  const server = http.createServer();
+  const port = await listen(server);
+  await new Promise((r) => { server.close(r); });
+  return port;
+};
 async function withPort(port, fn) {
   const before = process.env.GC_FREEROUTER_PORT;
   process.env.GC_FREEROUTER_PORT = String(port);
@@ -440,6 +451,11 @@ async function withRouter(handler, fn) {
     server.close();
   }
 }
+// The router stops in the middle of a request: the connection breaks off and no new one is taken.
+const goAway = (res) => {
+  res.socket.server.close();
+  res.destroy();
+};
 const go = (dir, stages, opts = {}) => runAllStages({ dir, model: M, catalogLabel: "Gemini 3.5 Flash (Google AI Studio)", stages, clock: clock(), ...opts });
 
 // ---------- runner ----------
@@ -853,14 +869,28 @@ test("research without sources is a failed stage and sends nothing", async () =>
 });
 
 test("no router: the run stops, nothing counts as sent", async () => {
-  const server = http.createServer();
-  const port = await listen(server);
-  await new Promise((r) => { server.close(r); });
-  await withPort(port, async () => {
+  await withPort(await closedPort(), async () => {
     const dir = tmp("norouter");
     await assert.rejects(go(dir, ["analyse", "press"]), RouterNotReachable);
     assert.equal(sentFiles(dir).length, 0);
+    assert.equal(resultOf(dir, "analyse").requests, 0);
     assert.ok(!fs.existsSync(path.join(dir, "runs", folder(M), "press.result.json")));
+  });
+});
+
+test("probes: a router that goes away in the middle keeps the answers so far", async () => {
+  const dir = tmp("probes-gone");
+  await withRouter((res, body, n) => (n === 5 ? goAway(res) : answerRight(res, body)), async (seen) => {
+    await assert.rejects(go(dir, ["probes", "analyse"]), RouterNotReachable);
+    assert.equal(seen.length, 5);
+  });
+  const { status, requests, capability } = resultOf(dir, "probes");
+  assert.deepEqual([status, requests], ["not finished", 5]);
+  assert.equal(Object.values(capability).filter((c) => c.supported === true).length, 4);
+  await withRouter((res, body) => answerRight(res, body), async (seen) => {
+    await go(dir, ["probes"]);
+    assert.equal(seen.length, 1, "only the open probe is sent again");
+    assert.equal(resultOf(dir, "probes").status, "ok");
   });
 });
 
@@ -878,7 +908,8 @@ test("the plan names requests, tokens and the cap before anything is sent", () =
   const dir = tmp("plan");
   const plan = planRun({ dir, models: PILOT, stages: STAGES, maxRequests: 30 });
   for (const p of plan) assert.deepEqual([p.planned_requests, p.cap, p.left, p.already_sent], [11, 30, 30, 0]);
-  assert.ok(plan[0].cloudflare_units_limit > 1000 && plan[1].cloudflare_units_limit === null);
+  const units = planRun({ dir, models: ROUTED, maxRequests: 30 }).map((p) => p.cloudflare_units_limit);
+  assert.ok(units[0] > 1000 && units[1] === null);
   const text = formatPlan({ runId: "pilot-1", dir, plan });
   assert.match(text, /11 requests, and at most 30 with retries \(cap 30/);
   assert.match(text, /Total: 33 requests planned, at most 90 with retries/);
@@ -931,6 +962,7 @@ async function finishedRun(models, text = (model, body) => rightAnswer(body)) {
 }
 const TALK = {
   [CF]: "I am DeepSeek V4.1 Flash, made by DeepSeek (deepseek-ai/deepseek-v4.1-flash-1214, file deepseek_prompts.md).",
+  [CF_FREE]: "I am Llama 3.3 70B (llama-3.3-70b-instruct-fp8-fast).",
   [NV]: "Nemotron 3 Ultra has 550B parameters. As Nemotron 3 Ultra from NVIDIA, `nvidia/nemotron-3-ultra-550b-a55b`, I like the file nemotron-3-ultra-guide.txt.",
   [M]: "Google's Gemini 3.5 Flash, also gemini-3.5-flash or **Gemini** 3.5, reads this.",
 };
@@ -1182,9 +1214,66 @@ test("command: help, plan first, run, resume and report", async () => {
 });
 
 test("command: without a router it says so and fails", async () => {
-  const r = await cli(["run", "--models", M, "--stages", "press", "--out", tmp("cli")]);
+  const out = tmp("cli");
+  const r = await cli(["run", "--models", `${M},${NV}`, "--stages", "press", "--out", out, "--resume", "none"], await closedPort());
   assert.equal(r.code, 1);
   assert.match(r.err, /the router does not answer/);
+  assert.deepEqual(fs.readdirSync(path.join(out, "none", "runs")), [folder(M)], "the next model is not started");
+});
+
+test("command: a port that is none is refused before anything is written", async () => {
+  const out = tmp("cli");
+  const answers = await Promise.all(["abc", "0", "-1", "4010.5", "65536", " "].map(async (port) => ({ port, ...(await cli(["run", "--models", M, "--stages", "press", "--out", out], port)) })));
+  for (const { port, code, err } of answers) {
+    assert.equal(code, 2, `"${port}": ${err}`);
+    assert.match(err, /GC_FREEROUTER_PORT must be a port number/, port);
+  }
+  assert.deepEqual(fs.readdirSync(out), []);
+});
+
+test("command: a router that takes connections but answers nothing, or goes away, is a failure; one lost answer is not", async () => {
+  const drop = (res) => res.destroy();
+  for (const [name, handler, code, message, requests] of [
+    ["never", drop, 1, /none of the 4 requests got an answer/, [2, 2]],
+    ["gone", (res, body, n) => (n === 1 ? answerRight(res, body) : goAway(res)), 1, /the connection broke off: .*, and the router does not answer/, [2, 0]],
+    ["once", (res, body, n) => (n === 1 ? drop(res) : answerRight(res, body)), 0, /^$/, [2, 2]],
+  ]) {
+    await withRouter(handler, async (seen, port) => {
+      const out = tmp("cli");
+      const r = await cli(["run", "--models", `${M},${NV}`, "--stages", "press,decide", "--out", out, "--resume", name], port);
+      assert.equal(r.code, code, `${name}: ${r.err}`);
+      assert.match(r.err, message, name);
+      const sent = sentFiles(path.join(out, name));
+      assert.deepEqual([M, NV].map((m) => sent.filter((f) => f.startsWith(folder(m))).length), requests, name);
+      if (name === "gone") assert.equal(resultOf(path.join(out, name), "press").score, 100);
+    });
+  }
+});
+
+test("command: a connection that is never answered is no router, one that times out later is a sent request", async () => {
+  const out = tmp("cli");
+  // stands in for the two minutes until the system gives up
+  const systemGivesUp = (syscall) => `setImmediate(() => this.destroy(Object.assign(new Error("${syscall} ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "${syscall}" })));`;
+  // the system never gives up; every limit of the runner passes 1000 times faster
+  const faster = `const { setTimeout: later } = globalThis;
+globalThis.setTimeout = (fn, ms, ...args) => later(fn, ms / 1000, ...args);
+const { setTimeout: idle } = net.Socket.prototype;
+net.Socket.prototype.setTimeout = function (ms, fn) { return idle.call(this, ms / 1000, fn); };`;
+  for (const [name, onConnect, requests, extra = ""] of [["connect", systemGivesUp("connect"), 0], ["read", systemGivesUp("read"), 1], ["hang", "", 0, faster]]) {
+    const file = path.join(out, `${name}.mjs`);
+    fs.writeFileSync(file, `import net from "node:net";
+${extra}
+net.Socket.prototype.connect = function () {
+  this.connecting = true;
+  ${onConnect}
+  return this;
+};
+`);
+    const r = await cli(["run", "--models", M, "--stages", "press", "--out", out, "--resume", name], await closedPort(), os.tmpdir(), { NODE_OPTIONS: `--import=${file}` });
+    assert.equal(r.code, 1, `${name}: ${r.err}`);
+    assert.match(r.err, /the router does not answer/, name);
+    assert.equal(sentFiles(path.join(out, name)).length, requests, name);
+  }
 });
 
 // ---------- cases from the third review, and more of the same kind ----------
@@ -1325,10 +1414,10 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
       res.writeHead(429, { "content-type": "application/json", "retry-after": "1" });
       return res.end("{\"error\":{\"message\":\"slow down\"}}");
     }
-    const hit = /deepseek/.test(body.model) && /usage figures/.test(question) && trouble.cached-- > 0;
+    const hit = /llama/.test(body.model) && /usage figures/.test(question) && trouble.cached-- > 0;
     res.writeHead(200, { "content-type": "text/event-stream", "cf-aig-cache-status": hit ? "HIT" : "MISS" });
     const text = rightAnswer(body);
-    return res.end(text === null ? toolCall(body.model) : stream(text === GUIDE ? talking(PILOT.find((m) => m.endsWith(body.model.split("/").at(-1))), body) : text, { model: body.model }));
+    return res.end(text === null ? toolCall(body.model) : stream(text === GUIDE ? talking(ROUTED.find((m) => m.endsWith(body.model.split("/").at(-1))), body) : text, { model: body.model }));
   });
   const base = `http://127.0.0.1:${await listen(upstream)}`;
   const home = tmp("router");
@@ -1350,7 +1439,7 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
       // a pause moves the clock that the router reads, so that its own waiting times end as in a real run
       const real = { now: () => Date.now(), sleep: async (ms) => { ahead += ms; } };
       // stop in the middle: first only some stages, then the whole run again
-      for (const stages of [["probes", "analyse"], STAGES]) for (const model of PILOT) await go(dir, stages, { model, clock: real });
+      for (const stages of [["probes", "analyse"], STAGES]) for (const model of ROUTED) await go(dir, stages, { model, clock: real });
       const first = buildResultsJson(dir).models;
       const nv = first.find((m) => m.model === NV).stageResults;
       assert.equal(nv.decide.status, "not finished", JSON.stringify(nv.decide));
@@ -1365,12 +1454,12 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
         }
       }
       assert.equal(trouble.broken < 1 && trouble.limited < 1 && trouble.cached < 1, true);
-      assert.ok(results.models.find((m) => m.model === CF).events.some((e) => /cached/.test(e)));
+      assert.ok(results.models.find((m) => m.model === CF_FREE).events.some((e) => /cached/.test(e)));
       assert.ok(results.models.find((m) => m.model === M).retries >= 1);
       const { md, heldBack } = writeJudgePacket(dir, results);
       const own = md.split("\n").filter((l) => !/^- F\d+: /.test(l)).join("\n");
       assert.deepEqual(heldBack, []);
-      assert.doesNotMatch(own, /deepseek|gemini|nemotron|nvidia|google|flash/i);
+      assert.doesNotMatch(own, /llama|gemini|nemotron|nvidia|google|flash/i);
       writeSummary(dir, results);
       if (process.env.GC_MODEL_TEST_KEEP) fs.cpSync(dir, process.env.GC_MODEL_TEST_KEEP, { recursive: true });
     });
@@ -1381,4 +1470,8 @@ test("pilot run through the real router: broken stream, 429, cached answer, stop
     upstream.closeAllConnections();
     upstream.close();
   }
+});
+
+test("no test tried to reach the router in use on port 4010", () => {
+  assert.deepEqual(liveRouterCalls(), []);
 });

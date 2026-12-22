@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listAllAllowlistedModels } from "../catalog.mjs";
-import { defaultOutDir, ensureDir, isInsideRepo, isValidRunId, loadRunMeta, newRunId, RouterNotReachable, saveRunMeta, stageResultPath, readJson, writeJsonAtomic } from "./runner.mjs";
+import { defaultOutDir, ensureDir, isInsideRepo, isValidRunId, loadRunMeta, newRunId, RouterNotReachable, saveRunMeta, stageResultPath, readJson, resolveRouter, writeJsonAtomic } from "./runner.mjs";
 import { STAGES, formatPlan, planRun, runAllStages } from "./stages-runner.mjs";
 import { fetchSources, readSources } from "./sources.mjs";
 import { loadFixture } from "./stages.mjs";
@@ -66,6 +66,8 @@ async function cmdRun(argv) {
   const capText = flags["max-requests-per-model"] ?? "30";
   if (!/^\d+$/.test(capText) || Number(capText) < 1) throw new UsageError("--max-requests-per-model must be a whole number above 0");
   const maxRequests = Number(capText);
+  const { baseUrl, port } = resolveRouter();
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UsageError(`GC_FREEROUTER_PORT must be a port number from 1 to 65535, not "${process.env.GC_FREEROUTER_PORT}"`);
   const labels = new Map(models.map((m) => [m, freeModel(m).label]));
   const runId = flags.resume || newRunId();
   const dir = runFolder(flags, runId);
@@ -81,9 +83,13 @@ async function cmdRun(argv) {
   if (researchOpen && !readSources(dir)) say(await getSources(dir));
 
   let unreachable = null;
+  let answered = 0;
+  let unanswered = 0;
   for (const model of models) {
     try {
-      await runAllStages({ dir, model, stages, catalogLabel: labels.get(model), maxRequests });
+      const { runner } = await runAllStages({ dir, model, stages, catalogLabel: labels.get(model), maxRequests });
+      answered += runner.answered;
+      unanswered += runner.unanswered;
     } catch (err) {
       if (!(err instanceof RouterNotReachable)) throw err;
       unreachable = err;
@@ -105,6 +111,9 @@ async function cmdRun(argv) {
   }
   if (unreachable) {
     console.error(`error: ${unreachable.reason}; stopped`);
+    process.exitCode = 1;
+  } else if (unanswered && !answered) {
+    console.error(`error: the router on ${baseUrl} takes connections, but none of the ${unanswered} requests got an answer`);
     process.exitCode = 1;
   }
   const failed = results.some((m) => Object.values(m.stageResults).some((r) => r.status !== "ok"));

@@ -14,7 +14,7 @@ Assign agents by role and repo privacy:
 | Virtual Model ID | Role Fit | Behavior |
 |---|---|---|
 | `gc-free-coding` *(or `auto`)* | Polecats, Refinery review | Cascades across highest-capability `$0` coding/reasoning models (`gemini-2.5-flash` → Groq `llama-3.3-70b` → NVIDIA `qwen2.5-coder-32b` → Cloudflare `qwen2.5-coder-32b` → Z.AI `glm-4.7-flash` → Kilo/TokenRouter/BlockRun/OpenCode → OVHcloud keyless) |
-| `gc-free-patrol` | Witness, Deacon, Dogs | Cascades across ultra-fast, low-Neuron patrol models (Cloudflare `deepseek-v4.1-flash-1214` → Groq `llama-3.1-8b-instant` → `gemini-2.5-flash-lite` → flash `$0` fallbacks → OVHcloud keyless) |
+| `gc-free-patrol` | Witness, Deacon, Dogs | Cascades across ultra-fast, low-Neuron patrol models (Cloudflare `llama-3.3-70b-instruct-fp8-fast` → Groq `llama-3.1-8b-instant` → `gemini-2.5-flash-lite` → flash `$0` fallbacks → OVHcloud keyless) |
 | `gc-free-private` | Proprietary / private repos | Restricts strictly to `private-safe` endpoints (`cloudflare`, `groq`, `nvidia`, `ovhcloud`) — never sends code to free tiers that train on prompts |
 
 ## Core Guardrails
@@ -31,5 +31,6 @@ gc freerouter status                 # Live 10-provider quota, cooldown & Neuron
 gc freerouter doctor --probe         # Check 0600 secrets, $0 policy & live reachability
 gc freerouter models --ring patrol   # Inspect verified $0 allowlisted models
 gc freerouter add-key groq           # Save a provider key via hidden terminal prompt
+gc freerouter clear-refusals groq    # Try a refused provider's models again after the cause is solved
 gc freerouter serve --daemon         # Start background proxy on 127.0.0.1:4010
 ```
