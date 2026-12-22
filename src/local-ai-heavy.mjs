@@ -35,6 +35,17 @@ export function readMemAvailableMib(meminfoPath = "/proc/meminfo") {
     if (mAvail) {
       return Math.floor(Number(mAvail[1]) / 1024);
     }
+    // WSL1 (Linux 4.4) omits MemAvailable; fall back to MemFree + Buffers + Cached when MemFree is present.
+    const mFree = /^MemFree:\s+(\d+)\s+kB/m.exec(text);
+    if (mFree) {
+      const mBuf = /^Buffers:\s+(\d+)\s+kB/m.exec(text);
+      const mCache = /^Cached:\s+(\d+)\s+kB/m.exec(text);
+      const totalKb =
+        Number(mFree[1]) +
+        (mBuf ? Number(mBuf[1]) : 0) +
+        (mCache ? Number(mCache[1]) : 0);
+      return Math.floor(totalKb / 1024);
+    }
     return 0;
   } catch {
     return 0;
