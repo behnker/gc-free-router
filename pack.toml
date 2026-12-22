@@ -2,7 +2,7 @@
 # Import into any city via:
 #   gc import add https://github.com/behnker/gc-free-router --name freerouter
 # Exposes:
-#   gc freerouter serve | status | doctor | models | model-guide | collections | dream-team | benchmark | audit | recommend | project-policy | sync-models | add-key | add-model | set-budget | setup-city | test
+#   gc freerouter serve | status | doctor | models | model-guide | collections | dream-team | benchmark | audit | recommend | project-policy | sync-models | add-key | clear-refusals | add-model | set-budget | setup-city | test
 #   skill: freerouter.free-token-routing
 
 [pack]

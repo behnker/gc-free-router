@@ -6,12 +6,12 @@ export const ACTIVITY_PACKS = [
     icon: "🔬",
     tagline: "1M-context repo/doc synthesis + fact verification",
     whyTheseWorkTogether:
-      "Long-context Gemini handles the breadth (entire repos, full docs) while a frontier zero-train critic (DeepSeek/GLM) verifies facts and extracts structure without leaking prompts.",
+      "Long-context Gemini handles the breadth (entire repos, full docs) while a frontier zero-train critic (Nemotron) verifies facts and extracts structure without leaking prompts.",
     recommendedVirtualModel: "gc-free-private",
     recommendedTolerance: "moderate",
     freeTierStack: [
       { role: "synthesis", modelId: "gemini-3.5-flash", note: "1M-token context for full-repo synthesis", cost: "$0.00", zeroTrain: false },
-      { role: "critic", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Zero-train fact verification", cost: "$0.00", zeroTrain: true },
+      { role: "critic", modelId: "nvidia/nemotron-3-ultra-550b-a55b", note: "Zero-train fact verification", cost: "$0.00", zeroTrain: true },
       { role: "scout", modelId: "gemini-3.1-flash-lite", note: "High-RPD scouting of sources", cost: "$0.00", zeroTrain: false },
     ],
     paidApiStack: [
@@ -34,13 +34,13 @@ OPENAI_BASE_URL=http://127.0.0.1:4010/v1`,
     icon: "💻",
     tagline: "Autonomous multi-file implementation + tests",
     whyTheseWorkTogether:
-      "Frontier zero-train models (GLM 5.3, DeepSeek V4.1) write code, a fast-tier model triages failures, and subscription Codex/Claude handle the toughest refactors at $0 incremental cost.",
+      "Frontier zero-train models (Nemotron 3 Ultra, gpt-oss-120b) write code, a fast-tier model triages failures, and subscription Codex/Claude handle the toughest refactors at $0 incremental cost.",
     recommendedVirtualModel: "gc-free-coding",
     recommendedTolerance: "strict",
     freeTierStack: [
-      { role: "architect", modelId: "@cf/zai-org/glm-5.3", note: "Zero-train frontier coding", cost: "$0.00", zeroTrain: true },
-      { role: "sprinter", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Fast zero-train implementation", cost: "$0.00", zeroTrain: true },
-      { role: "scout", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "High-speed patrol & triage", cost: "$0.00", zeroTrain: true },
+      { role: "architect", modelId: "nvidia/nemotron-3-ultra-550b-a55b", note: "Zero-train frontier coding", cost: "$0.00", zeroTrain: true },
+      { role: "sprinter", modelId: "openai/gpt-oss-120b", note: "Fast zero-train implementation", cost: "$0.00", zeroTrain: true },
+      { role: "scout", modelId: "openai/gpt-oss-20b", note: "High-speed patrol & triage", cost: "$0.00", zeroTrain: true },
     ],
     paidApiStack: [
       { role: "architect", modelId: "anthropic/claude-sonnet-4.6", note: "Frontier multi-file reasoning", estCostPerTask: "$0.15" },
@@ -93,8 +93,8 @@ OPENAI_BASE_URL=http://127.0.0.1:4010/v1`,
     recommendedTolerance: "moderate",
     freeTierStack: [
       { role: "architect", modelId: "openai/gpt-oss-120b", note: "React/motion architecture on Groq LPU", cost: "$0.00", zeroTrain: true },
-      { role: "sprinter", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Sub-second CSS/SVG iteration", cost: "$0.00", zeroTrain: true },
-      { role: "scout", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "High-RPM glassmorphism tweaks", cost: "$0.00", zeroTrain: true },
+      { role: "sprinter", modelId: "thinkingmachines/inkling-2-mini", note: "Sub-second CSS/SVG iteration", cost: "$0.00", zeroTrain: true },
+      { role: "scout", modelId: "openai/gpt-oss-20b", note: "High-RPM glassmorphism tweaks", cost: "$0.00", zeroTrain: true },
     ],
     paidApiStack: [
       { role: "architect", modelId: "anthropic/claude-sonnet-4.6", note: "Complex motion systems", estCostPerTask: "$0.10" },
@@ -115,11 +115,11 @@ OPENAI_BASE_URL=http://127.0.0.1:4010/v1`,
     icon: "⚙️",
     tagline: "Node/Go services, SQL/Dolt schemas, concurrency, security gates",
     whyTheseWorkTogether:
-      "Zero-train frontier models (GLM 5.3, Nemotron, Kimi) are mandatory for proprietary backend code; a fast-tier model handles schema validation and test triage.",
+      "Zero-train frontier models (gpt-oss-120b, Nemotron, Kimi) are mandatory for proprietary backend code; a fast-tier model handles schema validation and test triage.",
     recommendedVirtualModel: "gc-free-private",
     recommendedTolerance: "critical",
     freeTierStack: [
-      { role: "architect", modelId: "@cf/zai-org/glm-5.3", note: "Zero-train critical backend architecture", cost: "$0.00", zeroTrain: true },
+      { role: "architect", modelId: "openai/gpt-oss-120b", note: "Zero-train critical backend architecture", cost: "$0.00", zeroTrain: true },
       { role: "sprinter", modelId: "nvidia/nemotron-3-ultra-550b-a55b", note: "Frontier concurrency reasoning", cost: "$0.00", zeroTrain: true },
       { role: "scout", modelId: "nvidia/nemotron-3.5-lightning-30b-a3b", note: "350ms schema/test triage", cost: "$0.00", zeroTrain: true },
     ],
@@ -148,7 +148,7 @@ OPENAI_BASE_URL=http://127.0.0.1:4010/v1`,
     recommendedTolerance: "moderate",
     freeTierStack: [
       { role: "architect", modelId: "gemini-3.5-flash", note: "1M-context storyboard & HyperFrames project", cost: "$0.00", zeroTrain: false },
-      { role: "sprinter", modelId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "Remotion TSX compositions", cost: "$0.00", zeroTrain: true },
+      { role: "sprinter", modelId: "thinkingmachines/inkling-2-mini", note: "Remotion TSX compositions", cost: "$0.00", zeroTrain: true },
       { role: "creative", modelId: "openai/gpt-oss-120b", note: "Veo 3.1/Kling keyframe prompts", cost: "$0.00", zeroTrain: true },
     ],
     paidApiStack: [

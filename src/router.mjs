@@ -13,6 +13,7 @@ import {
   listAllAllowlistedModels,
   providerApiKey,
   resolveCandidates,
+  syncCustomModelsIntoCatalog,
   unusedKeyNote,
 } from "./catalog.mjs";
 import {
@@ -24,6 +25,16 @@ import {
 import { getToleranceProfile, normalizeTolerance } from "./recommender.mjs";
 import { applyRoleChoice } from "./role-choices.mjs";
 import { isSpreadEnabled, orderForSpread } from "./spread.mjs";
+import {
+  MAX_BODY_WAIT_MS,
+  REFUSAL_READ_BUDGET_MS,
+  REFUSAL_STATUSES,
+  describeRefusal,
+  formatRefusalStep,
+  readErrorBody,
+  requestQuoteTest,
+  trailForHeader,
+} from "./refusal.mjs";
 
 function sanitizeHeaderAscii(value) {
   return String(value || "")
@@ -90,6 +101,37 @@ function estimateInputTokens(messages) {
   if (!Array.isArray(messages)) return 64;
   const chars = JSON.stringify(messages).length;
   return Math.max(16, Math.ceil(chars / 4));
+}
+
+// Sent to Cloudflare when the client sets no output limit: without one, no reservation could cover the answer.
+export const CF_DEFAULT_MAX_TOKENS = 4096;
+const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
+const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
+
+// The most a request can use at Cloudflare. The 9,500 stop holds only if this much is reserved before the call,
+// so it counts everything that is sent (not just the messages) and the whole output limit, once per choice (gfr-8mq).
+function cloudflareTokenBudget(body) {
+  const { tools, functions, response_format } = body;
+  const extras = JSON.stringify({ tools, functions, response_format });
+  const extraTokens = extras === "{}" ? 0 : Math.ceil(Buffer.byteLength(extras) / 4);
+  const messageBytes = Array.isArray(body.messages) ? Buffer.byteLength(JSON.stringify(body.messages)) : 256;
+  const limits = OUTPUT_LIMIT_FIELDS.map((f) => body[f]).filter(isOutputLimit).map(Number);
+  const choices = isOutputLimit(body.n) ? Math.max(1, Number(body.n)) : 1;
+  return {
+    tokensIn: Math.max(16, Math.ceil(messageBytes / 4)) + extraTokens,
+    tokensOut: (limits.length > 0 ? Math.max(...limits) : CF_DEFAULT_MAX_TOKENS) * choices,
+  };
+}
+
+// Makes sure that the output limit that was reserved is also the one Cloudflare gets.
+function withCloudflareOutputLimit(payload) {
+  const out = { ...payload };
+  for (const f of OUTPUT_LIMIT_FIELDS) {
+    if (isOutputLimit(out[f])) out[f] = Number(out[f]);
+    else delete out[f];
+  }
+  if (!OUTPUT_LIMIT_FIELDS.some((f) => f in out)) out.max_tokens = CF_DEFAULT_MAX_TOKENS;
+  return out;
 }
 
 function shouldAttemptCfGateway(provider, env, ledger, nowMs = Date.now()) {
@@ -260,6 +302,17 @@ export function buildStatusPayload(
   const utcResetMs = nextUtcMidnightMs(nowMs);
   const utcResetSec = Math.max(1, Math.ceil((utcResetMs - nowMs) / 1000));
   const cfCapReached = ledger.state.cloudflareNeuronsUsed >= watermark;
+  // A refusal is a problem only while the router can still use the model: the provider has a key, and the
+  // model is in the catalogue and not retired. (Any OpenRouter model may be asked for when a paid cap is set.)
+  const isStillUsed = ({ providerId, modelId }) => {
+    const p = PROVIDERS[providerId];
+    if (!p || !isProviderConfigured(p, env).configured) return false;
+    if (extras.discoveryStore?.isRetiredUpstream(providerId, modelId)) return false;
+    return p.models.some((m) => m.id === modelId) || (providerId === "openrouter" && dailyPaidCap > 0);
+  };
+  const refusals = ledger.listRefusals({ needsActionOnly: true });
+  if (refusals.length > 0) syncCustomModelsIntoCatalog(); // the operator's own models are current models too
+  const problems = refusals.filter(isStillUsed);
 
   const providers = Object.values(PROVIDERS).map((p) => {
     const cfg = isProviderConfigured(p, env);
@@ -273,8 +326,11 @@ export function buildStatusPayload(
         tierClass: m.tierClass || "standard",
         criticalEligible: Boolean(m.criticalEligible),
         cooldownSec: p.id === "cloudflare" && cfCapReached ? Math.max(cd, utcResetSec) : cd,
+        refusal: ledger.getRefusal(p.id, m.id),
+        excludedFromFreeRings: ledger.isExcludedFromFreeRings(p.id, m.id, nowMs),
       };
     });
+    const refusedModels = problems.filter((r) => r.providerId === p.id).length;
     const activeCooldownMin =
       modelStatuses.length > 0
         ? Math.min(...modelStatuses.map((m) => m.cooldownSec))
@@ -322,6 +378,9 @@ export function buildStatusPayload(
       cooldownRemainingSec: activeCooldownMin,
       quotaExhaustedUntilReset: p.id === "cloudflare" && cfCapReached,
       lastCooldownReason: pState.lastCooldownReason || null,
+      // Refusals that do not end by themselves: a problem to solve, not a rest.
+      needsAction: refusedModels > 0,
+      refusedModels,
       remainingRequestsHeader: pState.remainingRequestsHeader || null,
       remainingTokensHeader: pState.remainingTokensHeader || null,
       ...resetInfo,
@@ -382,6 +441,20 @@ export function buildStatusPayload(
     auditSummary: extras.auditSummary || null,
     discoveryLastSyncedAt: extras.discoveryLastSyncedAt || null,
     providers,
+    problemsToSolve: problems.map((r) => ({
+      compositeId: r.compositeId,
+      providerId: r.providerId,
+      status: r.status,
+      code: r.code,
+      message: r.message,
+      kind: r.kind,
+      viaGateway: r.viaGateway,
+      excludedFromFreeRings: ledger.isExcludedFromFreeRings(r.providerId, r.modelId, nowMs),
+      hint: r.hint,
+      count: r.count,
+      firstAt: r.firstAt,
+      lastAt: r.lastAt,
+    })),
     recentEvents: ledger.state.recentEvents.slice(-15),
   };
 }
@@ -399,6 +472,7 @@ export async function handleChatCompletions({
   discoveryStore = null,
   timeoutMs = 45000,
   streamIdleMs = 300000, // same as the limit fetch() already applies between two chunks
+  refusalReadBudgetMs = REFUSAL_READ_BUDGET_MS,
   spreadState = null,
   roleChoices = null,
 }) {
@@ -518,6 +592,8 @@ export async function handleChatCompletions({
 
   const estInTokens = estimateInputTokens(body.messages);
   const estOutTokens = Math.min(Number(body.max_tokens) || 512, 2048);
+  const cfBudget = cloudflareTokenBudget(body);
+  const cfNeuronsToReserve = (model) => estimateCloudflareNeurons(model, cfBudget.tokensIn, cfBudget.tokensOut);
   const isStream = Boolean(body.stream);
   const failoverTrail = [];
   let networkAttempts = 0;
@@ -531,6 +607,26 @@ export async function handleChatCompletions({
     upstreamAbort?.abort();
   });
   let ineligibleCriticalSkips = 0;
+
+  // The provider's own reason for a 401/402/403/404: never a key, an account id or the user's text.
+  const quotesRequest = requestQuoteTest(body.messages);
+  let refusalReadMsLeft = refusalReadBudgetMs;
+  const readRefusal = async (upstreamResp, controller, provider, model, viaGateway) => {
+    const startedMs = performance.now();
+    const waitMs = Math.min(MAX_BODY_WAIT_MS, refusalReadMsLeft);
+    const errorBody = await readErrorBody(upstreamResp, controller, { waitMs });
+    refusalReadMsLeft -= performance.now() - startedMs;
+    return describeRefusal({
+      status: upstreamResp.status,
+      bodyText: errorBody.text,
+      bodyComplete: errorBody.complete,
+      env,
+      providerId: provider.id,
+      modelId: model.id,
+      viaGateway,
+      quotesRequest,
+    });
+  };
 
   let candidateList = resolved.candidates;
   if (resolved.isVirtual && effectiveTolerance === "strict") {
@@ -576,6 +672,14 @@ export async function handleChatCompletions({
     ) {
       return "skipped(retired-upstream)";
     }
+    // A model that needs a paid plan has left the free rings; asking for it by name still tries it.
+    if (
+      !isPaid &&
+      resolved.isVirtual &&
+      ledger.isExcludedFromFreeRings(provider.id, model.id, Date.now())
+    ) {
+      return "skipped(paid-plan-required)";
+    }
     const cdSec = ledger.getCooldownRemainingSec(provider.id, model.id, Date.now());
     if (cdSec > 0) {
       return `skipped(cooldown-${cdSec}s)`;
@@ -590,7 +694,7 @@ export async function handleChatCompletions({
       return `skipped(prompt-${estInTokens}tok-exceeds-groq-12k-tpm)`;
     }
     if (provider.id === "cloudflare") {
-      const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const estNeurons = cfNeuronsToReserve(model);
       const budget = ledger.canSpendCloudflareNeurons(estNeurons, env, Date.now());
       if (!budget.allowed) {
         return `skipped(neuron-watermark-${budget.used}/${budget.watermark})`;
@@ -649,7 +753,7 @@ export async function handleChatCompletions({
     const nowMs = Date.now();
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
-        const estNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+        const estNeurons = cfNeuronsToReserve(model);
         const budget = ledger.canSpendCloudflareNeurons(estNeurons * 2, env, nowMs);
         if (!budget.allowed) return false;
       }
@@ -782,7 +886,7 @@ export async function handleChatCompletions({
 
     let cfReservation = 0;
     if (provider.id === "cloudflare" && !isPaid) {
-      const estCfNeurons = estimateCloudflareNeurons(model, estInTokens, estOutTokens);
+      const estCfNeurons = cfNeuronsToReserve(model);
       const res = ledger.reserveCloudflareNeurons(estCfNeurons, env, nowMs);
       if (!res.allowed) {
         ledger.releaseInflight(provider.id);
@@ -806,7 +910,7 @@ export async function handleChatCompletions({
       const tokensOut = Math.ceil(streamedBytes / 16);
       const neuronsDelta =
         provider.id === "cloudflare" && !cacheHit
-          ? estimateCloudflareNeurons(model, estInTokens, tokensOut)
+          ? estimateCloudflareNeurons(model, cfBudget.tokensIn, tokensOut)
           : 0;
       const costUsd = isPaid ? estimatePaidCostUsd(model, estInTokens, tokensOut) : 0;
       ledger.recordPartialUse({ neurons: neuronsDelta, costUsd });
@@ -928,7 +1032,9 @@ export async function handleChatCompletions({
         ) {
           payloadObj.chat_template_kwargs = { enable_thinking: false };
         }
-        const upstreamBody = JSON.stringify(payloadObj);
+        const upstreamBody = JSON.stringify(
+          provider.id === "cloudflare" ? withCloudflareOutputLimit(payloadObj) : payloadObj
+        );
 
         const controller = new AbortController();
         upstreamAbort = controller;
@@ -975,8 +1081,9 @@ export async function handleChatCompletions({
             (upstreamResp.status === 401 && provider.id !== "cloudflare"))
         ) {
           ledger.gatewayUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+          const gwRefusal = await readRefusal(upstreamResp, controller, provider, model, true);
           failoverTrail.push(
-            `${provider.id}/cf-gateway:http-${upstreamResp.status}-fallback-direct`
+            `${provider.id}/cf-gateway:${formatRefusalStep(gwRefusal)}-fallback-direct`
           );
           continue;
         }
@@ -1021,21 +1128,27 @@ export async function handleChatCompletions({
           break;
         }
 
-        if (
-          upstreamResp.status >= 500 ||
-          upstreamResp.status === 401 ||
-          upstreamResp.status === 402 ||
-          upstreamResp.status === 403 ||
-          upstreamResp.status === 404
-        ) {
-          const coolSec = upstreamResp.status >= 500 ? 30 : 300;
+        if (upstreamResp.status >= 500) {
+          ledger.markCooldown(provider.id, model.id, 30, `http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          break;
+        }
+
+        if (REFUSAL_STATUSES.has(upstreamResp.status)) {
+          const refusal = await readRefusal(upstreamResp, controller, provider, model, useGateway);
+          if (clientGone) {
+            // The body was cut on this side: what it says is not the provider's reason.
+            endBroken({ errorCode: "CLIENT_DISCONNECTED", reason: "client-disconnected", streamedBytes: 0, useGateway });
+            return;
+          }
+          ledger.recordRefusal(provider.id, model.id, refusal);
           ledger.markCooldown(
             provider.id,
             model.id,
-            coolSec,
-            `http-${upstreamResp.status}`
+            300,
+            `http-${upstreamResp.status}${refusal.code ? `-code-${refusal.code}` : ""}:${refusal.kind}`
           );
-          failoverTrail.push(`${provider.id}/${model.id}:http-${upstreamResp.status}`);
+          failoverTrail.push(`${provider.id}/${model.id}:${formatRefusalStep(refusal)}`);
           break;
         }
 
@@ -1130,7 +1243,7 @@ export async function handleChatCompletions({
           "x-gc-cost-usd": "0.000000",
         };
         if (failoverTrail.length > 0) {
-          commonOutHeaders["x-gc-failover-trail"] = failoverTrail.join(" -> ").slice(0, 512);
+          commonOutHeaders["x-gc-failover-trail"] = trailForHeader(failoverTrail);
         }
 
         if (isStream && upstreamResp.body) {
@@ -1177,7 +1290,7 @@ export async function handleChatCompletions({
           const approxOutTokens = Math.max(8, Math.ceil(streamedBytes / 16));
           const actualNeurons =
             provider.id === "cloudflare"
-              ? estimateCloudflareNeurons(model, estInTokens, approxOutTokens)
+              ? estimateCloudflareNeurons(model, cfBudget.tokensIn, approxOutTokens)
               : 0;
           const streamCostUsd = isPaid
             ? estimatePaidCostUsd(model, estInTokens, approxOutTokens)
@@ -1238,8 +1351,9 @@ export async function handleChatCompletions({
           return;
         }
         bodyArrived = true;
-        let tokensIn = estInTokens;
-        let tokensOut = estOutTokens;
+        // Without usage figures Cloudflare is booked at what was reserved.
+        let tokensIn = provider.id === "cloudflare" ? cfBudget.tokensIn : estInTokens;
+        let tokensOut = provider.id === "cloudflare" ? cfBudget.tokensOut : estOutTokens;
         let reportedCostUsd = null;
         try {
           const parsed = JSON.parse(rawText);

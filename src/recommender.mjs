@@ -234,8 +234,8 @@ export const TASK_WEIGHT_OVERRIDES = {
   },
 };
 
-// Suitability benchmarks (0..100) for curated free models
-const FREE_MODEL_SCORES = {
+// Suitability benchmarks (0..100) for curated free models. null: not measured, ranked behind every scored model.
+export const FREE_MODEL_SCORES = {
   "google/gemini-2.5-flash": {
     architecture: 85,
     coding: 87,
@@ -308,8 +308,6 @@ const FREE_MODEL_SCORES = {
     longContext: 68,
     speed: 86,
   },
-  // Not measured for these roles yet: no scores, ranked behind every scored model.
-  "cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214": null,
   "zai/glm-4.7-flash": {
     architecture: 77,
     coding: 82,
@@ -662,7 +660,9 @@ export function recommendModels({
         ? (liveModel ? liveModel.cooldownSec > 0 : live.cooldownRemainingSec > 0) ||
           Boolean(live.quotaExhaustedUntilReset)
         : false;
-      const isReadyNow = isConfigured && !isCoolingDown;
+      // A refusal that needs action (wrong permission, paid plan needed...) does not end with a cooldown.
+      const isRefused = Boolean(liveModel?.refusal?.needsAction);
+      const isReadyNow = isConfigured && !isCoolingDown && !isRefused;
 
       const cityProv =
         effectiveTolerance === "critical"

@@ -23,6 +23,12 @@ fi
 
 PROVIDER="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
 
+# A new key may solve what the provider refused before: let the router try its models again at once.
+clear_refusals() {
+  node "${PACK_DIR}/src/cli.mjs" clear-refusals "$1" ||
+    echo "WARN: The key is saved, but old refusals of '$1' were not cleared. Run: gc freerouter clear-refusals $1" >&2
+}
+
 # OVHcloud is free only without a key, so a key is neither asked for nor saved.
 if [ "$PROVIDER" = "ovhcloud" ] || [ "$PROVIDER" = "ovh" ]; then
   cat >&2 <<'EOF'
@@ -103,6 +109,7 @@ if [ "$PROVIDER" = "cloudflare" ]; then
   chmod 600 "$TMP_ENV"
   mv -f "$TMP_ENV" "$ENV_FILE"
   echo "PASS: Saved Cloudflare credentials to ${ENV_FILE} (chmod 600)."
+  clear_refusals cloudflare
   exit 0
 fi
 
@@ -222,3 +229,11 @@ chmod 600 "$TMP_ENV"
 mv -f "$TMP_ENV" "$ENV_FILE"
 
 echo "PASS: Saved ${ENV_VAR} to ${ENV_FILE} (permissions 600). Hot-reload active!"
+
+case "$PROVIDER" in
+  gemini) clear_refusals google ;;
+  nim) clear_refusals nvidia ;;
+  zhipu) clear_refusals zai ;;
+  openrouter-mgmt|elevenlabs|11labs) ;; # not a key the rings use
+  *) clear_refusals "$PROVIDER" ;;
+esac

@@ -7,6 +7,18 @@ import {
   PROVIDERS,
 } from "./catalog.mjs";
 import { DEFAULT_LEDGER_FILE } from "./env.mjs";
+import { REFUSAL_MEMORY_MS, saysLess } from "./refusal.mjs";
+
+// Refusals that need action outlive the UTC day: a wrong permission or a paid-only model is still so tomorrow.
+function keepRecentRefusals(refusals, nowMs) {
+  const kept = {};
+  for (const [key, r] of Object.entries(refusals || {})) {
+    if (!r || !r.needsAction) continue;
+    const lastMs = Date.parse(r.lastAt || "");
+    if (Number.isFinite(lastMs) && nowMs - lastMs < REFUSAL_MEMORY_MS) kept[key] = r;
+  }
+  return kept;
+}
 
 export function utcDateString(nowMs = Date.now()) {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -146,6 +158,7 @@ export class QuotaLedger {
       cloudflareNeuronsUsed: 0,
       providers,
       modelCooldowns: {},
+      refusals: {},
       recentEvents: [],
     };
   }
@@ -161,11 +174,13 @@ export class QuotaLedger {
           ...parsed,
           providers: { ...base.providers, ...(parsed.providers || {}) },
           modelCooldowns: parsed.modelCooldowns || {},
+          refusals: keepRecentRefusals(parsed.refusals, nowMs),
           recentEvents: Array.isArray(parsed.recentEvents)
             ? parsed.recentEvents.slice(-40)
             : [],
         };
       }
+      base.refusals = keepRecentRefusals(parsed && parsed.refusals, nowMs);
       return base;
     } catch {
       return this._emptyState(nowMs);
@@ -175,7 +190,9 @@ export class QuotaLedger {
   ensureCurrentUtcDay(nowMs = Date.now()) {
     const today = utcDateString(nowMs);
     if (this.state.utcDate !== today) {
+      const refusals = keepRecentRefusals(this.state.refusals, nowMs);
       this.state = this._emptyState(nowMs);
+      this.state.refusals = refusals;
       this.save();
     }
   }
@@ -272,6 +289,79 @@ export class QuotaLedger {
       pState.lastCooldownReason = reason;
     }
     this.save();
+  }
+
+  // Keeps the reason a provider gave for refusing this model (see describeRefusal in refusal.mjs).
+  // A later refusal that says less, such as an empty answer, does not replace a reason that needs action.
+  recordRefusal(providerId, modelId, refusal, nowMs = Date.now()) {
+    this.ensureCurrentUtcDay(nowMs);
+    if (!this.state.refusals) this.state.refusals = {};
+    const key = `${providerId}/${modelId}`;
+    const prev = this.state.refusals[key];
+    if (saysLess(refusal, prev)) return;
+    const at = new Date(nowMs).toISOString();
+    // The same refusal, but its message was left out because it repeats the user's text: the older words stay.
+    const sameReason = prev && prev.status === refusal.status && prev.code === refusal.code && prev.kind === refusal.kind;
+    const keepWords = refusal.messageLeftOut && sameReason && prev.message;
+    this.state.refusals[key] = {
+      ...refusal,
+      ...(keepWords ? { message: prev.message, messageLeftOut: prev.messageLeftOut } : {}),
+      providerId,
+      modelId,
+      firstAt: prev && prev.status === refusal.status && prev.code === refusal.code ? prev.firstAt : at,
+      lastAt: at,
+      count: (prev && prev.status === refusal.status && prev.code === refusal.code ? prev.count : 0) + 1,
+    };
+    this.save();
+  }
+
+  clearRefusal(providerId, modelId) {
+    const key = `${providerId}/${modelId}`;
+    if (this.state.refusals && this.state.refusals[key]) {
+      delete this.state.refusals[key];
+      return true;
+    }
+    return false;
+  }
+
+  // Forgets refusals so that the rings try these models again at once: one provider's, one model's, or, only when
+  // asked for with all: true, every one.
+  // Cloudflare's include those of other providers that its AI Gateway refused: they depend on the same token.
+  clearRefusals({ all = false, providerId = null, modelId = null } = {}) {
+    const cleared = [];
+    if (!providerId && all !== true) return cleared;
+    for (const [key, r] of Object.entries(this.state.refusals || {})) {
+      const ofProvider = r.providerId === providerId || (providerId === "cloudflare" && !modelId && r.gatewayRefused);
+      if (providerId && !ofProvider) continue;
+      if (modelId && r.modelId !== modelId) continue;
+      delete this.state.refusals[key];
+      // The rest that came with the refusal ends too; one for a rate limit or a server error stays.
+      if (/^http-40[1-4]\b/.test(this.state.modelCooldowns[key]?.reason || "")) delete this.state.modelCooldowns[key];
+      cleared.push(key);
+    }
+    if (!providerId || providerId === "cloudflare") this.gatewayUnavailableUntilMs = 0;
+    if (cleared.length > 0) this.save();
+    return cleared;
+  }
+
+  getRefusal(providerId, modelId) {
+    return (this.state.refusals || {})[`${providerId}/${modelId}`] || null;
+  }
+
+  listRefusals({ needsActionOnly = false } = {}) {
+    return Object.entries(this.state.refusals || {})
+      .map(([compositeId, r]) => ({ compositeId, ...r }))
+      .filter((r) => !needsActionOnly || r.needsAction)
+      .sort((a, b) => String(b.lastAt).localeCompare(String(a.lastAt)));
+  }
+
+  // A model that needs a paid plan is left out of the free rings until it answers again (an exact-model
+  // request may still try it), the refusal is cleared (clearRefusals) or it is REFUSAL_MEMORY_MS old.
+  isExcludedFromFreeRings(providerId, modelId, nowMs = Date.now()) {
+    const r = this.getRefusal(providerId, modelId);
+    if (!r || !r.excludeFromFreeRings) return false;
+    const lastMs = Date.parse(r.lastAt || "");
+    return Number.isFinite(lastMs) && nowMs - lastMs < REFUSAL_MEMORY_MS;
   }
 
   getInflight() {
@@ -384,6 +474,8 @@ export class QuotaLedger {
       pState.lastUsedModel = modelId;
       pState.lastUsedAt = new Date(nowMs).toISOString();
     }
+    // The model answered: whatever refused it before is solved. An answer from the gateway's cache proves nothing.
+    if (!cacheHit) this.clearRefusal(providerId, modelId);
 
     this.state.recentEvents.push({
       at: new Date(nowMs).toISOString(),

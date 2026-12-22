@@ -1,3 +1,4 @@
+import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -240,4 +241,8 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("no test tried to reach the router in use on port 4010", () => {
+  assert.deepEqual(liveRouterCalls(), []);
 });
