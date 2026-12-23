@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { createRouterServer } from "../src/server.mjs";
+import { VERSION } from "../src/version.mjs";
 import { buildStatusPayload, CF_DEFAULT_MAX_TOKENS } from "../src/router.mjs";
 import {
   addableModelId,
@@ -635,7 +636,7 @@ test("9. Active model & trainsOnData telemetry populated AND repo contains zero 
     .filter(Boolean);
 
   const secretRe =
-    /(gsk_[A-Za-z0-9]{20,}|cfut_[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{25,}|96a3412f01850608c2fdde5be3f51e61)/;
+    /(gsk_[A-Za-z0-9]{20,}|cfut_[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{25,}|accounts\/[0-9a-f]{32}\b|ACCOUNT_ID["']?\s*[=:]\s*["']?[0-9a-f]{32}\b)/;
   for (const rel of tracked) {
     if (rel === "test/router.test.mjs") continue;
     const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
@@ -695,7 +696,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: "Bearer gcctx|project=Gas_City_Tutor|job=gct-429|agent=polecat",
+        authorization: "Bearer gcctx|project=Gas_City_Tutor|job=demo-101|agent=polecat",
       },
       body: JSON.stringify({
         model: "gc-free-coding",
@@ -708,7 +709,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
     const infJson = await infResp.json();
     assert.equal(infJson.activeCount, 1);
     assert.equal(infJson.inflight[0].project, "Gas_City_Tutor");
-    assert.equal(infJson.inflight[0].job, "gct-429");
+    assert.equal(infJson.inflight[0].job, "demo-101");
     assert.equal(infJson.inflight[0].agent, "polecat");
     assert.equal(infJson.inflight[0].providerId, "groq");
     assert.equal(infJson.inflight[0].trainsOnData, false);
@@ -717,7 +718,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
     const doneResp = await inflightCall;
     assert.equal(doneResp.status, 200);
     assert.equal(doneResp.headers.get("x-gc-project"), "Gas_City_Tutor");
-    assert.equal(doneResp.headers.get("x-gc-job"), "gct-429");
+    assert.equal(doneResp.headers.get("x-gc-job"), "demo-101");
 
     const afterInf = await (await fetch(`http://127.0.0.1:${port}/v1/inflight`)).json();
     assert.equal(afterInf.activeCount, 0);
@@ -728,7 +729,7 @@ test("10. Live In-Flight tracker & durable per-project/job Audit History capture
     assert.equal(aud.totalMatched, 1);
     assert.equal(aud.byProject[0].project, "Gas_City_Tutor");
     assert.equal(aud.byProject[0].zeroTrainRequests, 1);
-    assert.equal(aud.entries[0].job, "gct-429");
+    assert.equal(aud.entries[0].job, "demo-101");
   } finally {
     finishResponse();
     await stopServer(server);
@@ -1111,7 +1112,7 @@ test("15. GET / serves the cockpit: version, GCDS tokens, theme, the four pages 
     const html = await resp.text();
 
     // v2.1.0 / v2.2.0 header & Google Fonts
-    assert.match(html, /gc-free-router v2\.3\.3/);
+    assert.ok(html.includes(`gc-free-router v${VERSION}<`));
 
     const cssParts = [];
     for (const f of ["gcds/fonts.css","gcds/tokens.css","gcds/components.css","cockpit.css"]) {
@@ -1228,8 +1229,8 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
       method: "POST",
       headers: { "content-type": "application/json", "x-gc-local-admin": "1" },
       body: JSON.stringify({
-        teamName: "Ralph Steampunk Squad nvapi-SECRET12345",
-        handle: "@ralph",
+        teamName: "Demo Steampunk Squad nvapi-SECRET12345",
+        handle: "@demo",
         presetId: "hybrid-zero-train-architect",
       }),
     });
@@ -1250,7 +1251,7 @@ test("18. /v1/dream-team and /v1/dream-team/card.svg generate share codes, 1200x
   }
 });
 
-test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter v2.2 beats all 5 baseline selectors", async () => {
+test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confirms FreeRouter beats all 5 baseline selectors", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-v22-bench-"));
   const { server } = createRouterServer({
     envFilePath: path.join(tmpDir, ".env"),
@@ -1265,8 +1266,8 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
     const data = await resp.json();
     const entries = Object.values(data.results);
     assert.equal(entries.length, 6);
-    const fr = entries.find((e) => /FreeRouter v2\.3/i.test(e.label));
-    assert.ok(fr, "Expected FreeRouter v2.3 entry in benchmark results");
+    const fr = entries.find((e) => e.label.startsWith(`FreeRouter v${VERSION} `));
+    assert.ok(fr, "Expected a FreeRouter entry with the current version in benchmark results");
     assert.equal(fr.qualityGatePassPct, 100);
     assert.equal(fr.privacyCompliancePct, 100);
     assert.equal(fr.simulatedDailyCostUsd, 0);
@@ -1282,10 +1283,24 @@ test("19. /v1/benchmark-selector runs 6-workload 120-request benchmark and confi
   }
 });
 
+test("the version is the same in every file that holds it, and the pack name is the registry's owner/pack", () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const pack = read("pack.toml");
+  assert.equal(pack.match(/^version = "(.+)"$/m)?.[1], VERSION, "pack.toml");
+  assert.equal(JSON.parse(read("package.json")).version, VERSION, "package.json");
+  for (const rel of ["pack.toml", "package.json", "README.md", "commands/benchmark/help.md"]) {
+    assert.deepEqual([...new Set(read(rel).match(/\bv\d+\.\d+\.\d+\b/g))], [`v${VERSION}`], `the version in the text of ${rel}`);
+  }
+  assert.equal(pack.match(/^name = "(.+)"$/m)?.[1], "behnker/freerouter");
+  for (const rel of ["README.md", "ZERO_BUDGET_QUICKSTART.md"]) {
+    assert.match(read(rel), /gc import add https:\/\/github\.com\/behnker\/gc-free-router --name freerouter\n/, rel);
+  }
+});
+
 test("20. Standalone Universal Proxy packaging exposes STANDALONE_GUIDE.md and package.json bin entries without Gas City dependency", async () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.3.3");
   assert.ok(pkg.bin && pkg.bin["gc-free-router"] === "./src/cli.mjs");
   assert.ok(pkg.bin && pkg.bin["gc-freerouter-server"] === "./src/server.mjs");
   assert.equal(pkg.dependencies, undefined);

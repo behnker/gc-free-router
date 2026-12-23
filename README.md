@@ -31,6 +31,8 @@ gc import add https://github.com/behnker/gc-free-router --name freerouter
 gc reload
 ```
 
+Keep `--name freerouter`: it gives you the commands `gc freerouter ...` used everywhere in this guide. Without it, `gc` names them after the repository (`gc gc-free-router ...`), and `gc freerouter` does not exist. The pack's own name, `behnker/freerouter`, does not change the commands.
+
 ## Quick Start
 
 ```bash
@@ -52,6 +54,8 @@ gc freerouter clear-refusals cloudflare
 gc freerouter claude-statusline install    # also: uninstall, status
 ```
 
+**Optional: a switch that stops cloud calls.** Set `GC_FREEROUTER_OFFLINE_PIN_FILE` in `~/.config/kilo/.env` to the full path of a JSON file that another program writes (several paths are separated by `:`). While one of the files says `{"offline_pinned": true}`, chat requests to cloud providers get HTTP 503 `offline_pinned`; the `gc-local` ring keeps working. A file that is there but cannot be read also stops them; a missing file does not. Not set by default.
+
 ---
 
 ## Supported 10 Free-Token Providers
@@ -71,7 +75,7 @@ gc freerouter claude-statusline install    # also: uninstall, status
 
 ---
 
-## Virtual Smart Model IDs & Quality-Tolerance Gates (`v2.3.3`)
+## Virtual Smart Model IDs & Quality-Tolerance Gates (`v2.4.0`)
 
 - `gc-free-coding` *(alias: `auto`)* — Heavy coding & review waterfall for Polecats and Refinery (`$0.00`)
 - `gc-free-patrol` — Ultra-fast, low-Neuron waterfall for Witness, Deacon, and Dogs (`$0.00`)
