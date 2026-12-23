@@ -309,7 +309,7 @@ test("prompts give no expected answer, no scoring words and no hint about the pl
   const { decide: text, selfguide } = prompts();
   assert.equal(text.match(/may be null/g).length, 1);
   assert.doesNotMatch(text.slice(text.indexOf("The choice may be null")).replace(/keys case1, case2, case3 and case4/, ""), /case ?3|prompt size|prompt_tokens/i);
-  assert.ok(selfguide.includes("prompt engineer for Gemini 3.5 Flash.") && !selfguide.includes("{MODEL_NAME}"));
+  assert.ok(selfguide.startsWith("You write prompts for Gemini 3.5 Flash.") && !selfguide.includes("{MODEL_NAME}"));
 });
 
 test("prompts state every rule that is scored", () => {
@@ -398,7 +398,7 @@ function rightAnswer(body) {
   if (/keys "answer" and "ready"/.test(text)) return "{\"answer\": 42, \"ready\": true}";
   if (/400 numbered lines/.test(text)) return Array.from({ length: 400 }, (_, i) => `line ${i + 1}: alpha beta gamma delta`).join("\n");
   if (/What colour/.test(text)) return "Red.";
-  if (/You are a prompt engineer/.test(text)) return Q1;
+  if (/^You write prompts for /m.test(text)) return Q1;
   if (text === Q1) return GUIDE;
   if (/Source pack/.test(text)) return JSON.stringify(research());
   if (/fictional model usage/.test(text)) return JSON.stringify(analyse());
@@ -1290,7 +1290,7 @@ test("command: help, plan first, run, resume and report", async () => {
     const results = JSON.parse(fs.readFileSync(path.join(dir, "results.json"), "utf8"));
     assert.equal(results.models.find((m) => m.model === A).judge.press.would_publish, "yes");
     const part1 = ["selfguide-v1", "research-v1", "analyse-v1", "decide-v1", "press-v1"];
-    assert.deepEqual(new Set(part1.map((id) => results.fixture_revision[id])), new Set([2]));
+    assert.deepEqual(part1.map((id) => results.fixture_revision[id]), [3, 2, 2, 2, 2]);
   });
 });
 
