@@ -38,6 +38,7 @@ import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { MIN_TIERS, preferenceProblems, storedPreferences } from "./preferences.mjs";
 import { parsePromptTokens, recommendModels } from "./recommender.mjs";
 import { buildStatusPayload } from "./router.mjs";
+import { describeOfflinePin } from "./server.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
 
 const rawArgs = process.argv.slice(2);
@@ -382,6 +383,8 @@ async function runDoctor() {
     const note = unusedKeyNote(p, env);
     if (note) checks.push({ name: `unused-key:${p.id}`, ok: true, detail: note });
   }
+
+  checks.push({ name: "offline-pin", ...describeOfflinePin(env) });
 
   const daemon = await fetchDaemonStatus(daemonPort);
   const state = daemon.payload && Array.isArray(daemon.payload.problemsToSolve)

@@ -126,16 +126,31 @@ function logFault(req, err) {
 
 // GC_FREEROUTER_OFFLINE_PIN_FILE names JSON files of another program, separated by ":". While one says
 // {"offline_pinned": true}, chat requests to cloud providers are refused. A file that is there but cannot be read counts as pinned.
-export function isOfflinePinned(env) {
+function offlinePinFiles(env) {
   const files = String(env.GC_FREEROUTER_OFFLINE_PIN_FILE || "").split(path.delimiter).map((p) => p.trim()).filter(Boolean);
-  return files.some((p) => {
+  return files.map((p) => {
     const file = p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
     try {
-      return fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8"))?.offline_pinned === true;
+      if (!fs.existsSync(file)) return { file, state: "missing" };
+      return { file, state: JSON.parse(fs.readFileSync(file, "utf8"))?.offline_pinned === true ? "on" : "off" };
     } catch {
-      return true;
+      return { file, state: "unreadable" };
     }
   });
+}
+
+export function isOfflinePinned(env) {
+  return offlinePinFiles(env).some((f) => f.state === "on" || f.state === "unreadable");
+}
+
+// One line for 'doctor' and the start of the router. Not ok when files are named and none is there: then nothing can stop cloud calls.
+export function describeOfflinePin(env) {
+  const files = offlinePinFiles(env);
+  if (files.length === 0) return { ok: true, detail: "not set: no file can stop cloud calls (GC_FREEROUTER_OFFLINE_PIN_FILE)" };
+  const words = { on: "on", off: "off", missing: "MISSING, has no effect", unreadable: "cannot be read, counts as on" };
+  const list = files.map((f) => `${f.file} (${words[f.state]})`).join(", ");
+  if (files.every((f) => f.state === "missing")) return { ok: false, detail: `no file is there, so nothing can stop cloud calls: ${list}` };
+  return { ok: true, detail: `cloud calls are ${isOfflinePinned(env) ? "STOPPED" : "allowed"} now: ${list}` };
 }
 
 export function createRouterServer(options = {}) {
@@ -884,6 +899,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       console.log(
         `[gc-free-router v${VERSION}] Gas City & Standalone Universal Model, Spend & Policy Router listening on http://${host}:${boundPort}/v1`
       );
+      console.log(`[gc-free-router] offline pin: ${describeOfflinePin(loadEnv(DEFAULT_ENV_FILE)).detail}`);
   });
 
   const shutdown = () => {

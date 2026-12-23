@@ -4,6 +4,8 @@ Zero-dependency local OpenAI-compatible smart waterfall proxy (`127.0.0.1:4010/v
 
 Companion showcase & interactive waterfall simulator: **[Gas City Tutor](https://gas-city-tutor.ralph-behnke91.workers.dev)** (`https://github.com/behnker/Gas_City_Tutor`).
 
+> **Updating from 2.3.x: the switch that stops cloud calls is now off until you set it.** Up to 2.3.x the router looked for an offline pin file (`{"offline_pinned": true}`) in fixed places. From 2.4.0 it reads only the files named in `GC_FREEROUTER_OFFLINE_PIN_FILE`. If another program writes such a file for you, set its path in `~/.config/kilo/.env` **before** you update, then check the line `offline-pin` of `gc freerouter doctor`. If you never used such a file, nothing changes.
+
 ---
 
 ## Why `gc-free-router`?
@@ -25,6 +27,8 @@ Multi-agent orchestration in Gas City runs background patrols (**Witness, Deacon
 ---
 
 ## Install into Any Gas City
+
+**You need:** Gas City (`gc`), `bash`, `curl` and Node.js 20 or newer. No npm packages and no other pack. Optional: `systemd --user` keeps the router running after a reboot.
 
 ```bash
 gc import add https://github.com/behnker/gc-free-router --name freerouter
@@ -54,7 +58,7 @@ gc freerouter clear-refusals cloudflare
 gc freerouter claude-statusline install    # also: uninstall, status
 ```
 
-**Optional: a switch that stops cloud calls.** Set `GC_FREEROUTER_OFFLINE_PIN_FILE` in `~/.config/kilo/.env` to the full path of a JSON file that another program writes (several paths are separated by `:`). While one of the files says `{"offline_pinned": true}`, chat requests to cloud providers get HTTP 503 `offline_pinned`; the `gc-local` ring keeps working. A file that is there but cannot be read also stops them; a missing file does not. Not set by default.
+**Optional: a switch that stops cloud calls.** Set `GC_FREEROUTER_OFFLINE_PIN_FILE` in `~/.config/kilo/.env` to the full path of a JSON file that another program writes (several paths are separated by `:`). While one of the files says `{"offline_pinned": true}`, chat requests to cloud providers get HTTP 503 `offline_pinned`; the `gc-local` ring keeps working. A file that is there but cannot be read also stops them; a missing file does not. Not set by default. Write the path in full or with `~/`; `$HOME` is not replaced, and nothing may follow the path on its line. `gc freerouter doctor` shows each file and whether cloud calls are stopped now.
 
 ---
 

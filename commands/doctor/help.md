@@ -1,4 +1,4 @@
-Check secret permissions (0600), $0-only policy integrity, configured providers, free models that named a cost, and optional live /models reachability.
+Check secret permissions (0600), $0-only policy integrity, configured providers, free models that named a cost, the offline pin files, and optional live /models reachability.
 
 Usage:
   gc freerouter doctor [--probe] [--json]

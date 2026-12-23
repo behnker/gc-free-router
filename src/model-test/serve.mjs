@@ -10,7 +10,7 @@ const TYPES = {
   ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8",
 };
 
-// City Hall's policy. 'wasm-unsafe-eval' lets the page compile its own WebAssembly
+// A strict policy. 'wasm-unsafe-eval' lets the page compile its own WebAssembly
 // module from the same origin; it allows no eval of strings.
 export const STRICT_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
