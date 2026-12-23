@@ -13,7 +13,7 @@ import {
   readMemAvailableMib,
   verifyStableMemAvailable,
 } from "../src/local-ai-heavy.mjs";
-import { createRouterServer } from "../src/server.mjs";
+import { createRouterServer, isOfflinePinned } from "../src/server.mjs";
 
 test("1. buildSupervisedLlamaArgs enforces 127.0.0.1, -c <= 8192, --parallel 1, --no-webui, and --api-key-file (never raw key in argv)", () => {
   const args = buildSupervisedLlamaArgs(
@@ -160,6 +160,7 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
     readMemFn: () => 9000,
+    envOverrides: { GC_FREEROUTER_OFFLINE_PIN_FILE: path.join(tmpDir, "offline-pin.json") },
   });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -223,7 +224,7 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
 
     await renderPromise;
 
-    // BUILD-AUDIT-3 MF-6: City Hall offline-pin.json blocks outbound cloud completion egress (503 offline_pinned)
+    // BUILD-AUDIT-3 MF-6: the file named in GC_FREEROUTER_OFFLINE_PIN_FILE blocks outbound cloud completion egress (503 offline_pinned)
     const pinFile = path.join(tmpDir, "offline-pin.json");
     fs.writeFileSync(pinFile, JSON.stringify({ offline_pinned: true }), { mode: 0o644 });
     const rPinned = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -240,6 +241,25 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("the offline pin is off until its setting names a file; an unreadable file counts as pinned", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-pin-"));
+  const file = (name, text) => {
+    fs.writeFileSync(path.join(dir, name), text);
+    return path.join(dir, name);
+  };
+  const pinned = (...files) => isOfflinePinned({ GC_FREEROUTER_OFFLINE_PIN_FILE: files.join(":") });
+  try {
+    const on = file("on.json", '{"offline_pinned": true}');
+    const off = file("off.json", '{"offline_pinned": false}');
+    const missing = path.join(dir, "missing.json");
+    assert.equal(isOfflinePinned({}), false, "not set");
+    assert.deepEqual([pinned(""), pinned(missing), pinned(off), pinned(file("null.json", "null"))], [false, false, false, false]);
+    assert.deepEqual([pinned(on), pinned(missing, on), pinned(off, ` ${on}`), pinned(file("cut.json", '{"offline'))], [true, true, true, true]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

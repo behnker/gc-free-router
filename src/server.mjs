@@ -124,6 +124,20 @@ function logFault(req, err) {
   console.error([`[gc-free-router] ${req.method} ${req.url.split("?")[0]} failed: ${kind}`, ...frames].join("\n"));
 }
 
+// GC_FREEROUTER_OFFLINE_PIN_FILE names JSON files of another program, separated by ":". While one says
+// {"offline_pinned": true}, chat requests to cloud providers are refused. A file that is there but cannot be read counts as pinned.
+export function isOfflinePinned(env) {
+  const files = String(env.GC_FREEROUTER_OFFLINE_PIN_FILE || "").split(path.delimiter).map((p) => p.trim()).filter(Boolean);
+  return files.some((p) => {
+    const file = p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
+    try {
+      return fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8"))?.offline_pinned === true;
+    } catch {
+      return true;
+    }
+  });
+}
+
 export function createRouterServer(options = {}) {
   const envFilePath = options.envFilePath || DEFAULT_ENV_FILE;
   const ledgerFilePath = options.ledgerFilePath || DEFAULT_LEDGER_FILE;
@@ -176,28 +190,6 @@ export function createRouterServer(options = {}) {
       lockDir: customDir ? `${customDir}/heavy-locks` : undefined,
       supervisor: localAiSupervisor,
     });
-  const offlinePinFiles = options.offlinePinFile
-    ? [options.offlinePinFile]
-    : customDir
-      ? [path.join(customDir, "offline-pin.json")]
-      : [
-          "/var/lib/gc-broker/cityhall/offline-pin.json",
-          path.join(os.userInfo().homedir, ".local", "share", "gc-cityhall", "offline-pin.json"),
-        ];
-
-  function isCityHallOfflinePinned() {
-    for (const p of offlinePinFiles) {
-      try {
-        if (!fs.existsSync(p)) continue;
-        const j = JSON.parse(fs.readFileSync(p, "utf8"));
-        if (j && j.offline_pinned === true) return true;
-      } catch {
-        // Malformed pin file in production fails closed (pinned)
-        if (!customDir && !options.offlinePinFile) return true;
-      }
-    }
-    return false;
-  }
 
   // Everything stays inside the try: an error that leaves this function would end the process.
   async function handleRequest(req, res) {
@@ -749,7 +741,7 @@ export function createRouterServer(options = {}) {
           return;
         }
 
-        if (isCityHallOfflinePinned()) {
+        if (isOfflinePinned(env)) {
           res.writeHead(503, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -757,7 +749,7 @@ export function createRouterServer(options = {}) {
                 code: "offline_pinned",
                 type: "offline_egress_guard",
                 message:
-                  "Work Offline is pinned in Gas City Hall; outbound cloud provider egress is blocked (use gc-local ring).",
+                  "Work Offline is pinned; outbound cloud provider egress is blocked (use gc-local ring).",
               },
             })
           );
