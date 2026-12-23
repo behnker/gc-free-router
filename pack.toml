@@ -1,12 +1,13 @@
 # gc-free-router — 11-Provider $0-Enforced Free-Token Waterfall & Policy Router Pack for Gas City.
 # Import into any city via:
 #   gc import add https://github.com/behnker/gc-free-router --name freerouter
+# --name freerouter is what makes the commands "gc freerouter ..."; gc does not take it from the pack name below.
 # Exposes:
 #   gc freerouter serve | status | doctor | models | model-guide | collections | dream-team | benchmark | audit | recommend | project-policy | sync-models | add-key | claude-statusline | clear-refusals | add-model | set-budget | setup-city | test
 #   skill: freerouter.free-token-routing
 
 [pack]
-name = "freerouter"
-version = "2.3.3"
+name = "behnker/freerouter"
+version = "2.4.0"
 schema = 2
-description = "Gas City Model, Spend & Policy Intelligence Router v2.3.3: Calm/Operator cockpit, 7 Activity Packs, 28-model capability encyclopedia, 5-slot Viral Dream Team SVG cards, 6-selector benchmark suite (99.3 score), Standalone Universal Proxy mode, and 11-provider $0 waterfall."
+description = "Gas City Model, Spend & Policy Intelligence Router v2.4.0: Calm/Operator cockpit, 7 Activity Packs, 28-model capability encyclopedia, 5-slot Viral Dream Team SVG cards, 6-selector benchmark suite (99.3 score), Standalone Universal Proxy mode, and 11-provider $0 waterfall."

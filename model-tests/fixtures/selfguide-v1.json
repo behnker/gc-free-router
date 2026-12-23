@@ -1,7 +1,7 @@
 {
   "id": "selfguide-v1",
-  "note": "The operator's own candidate test (City Hall turn turn_FMpRkoRcb2w_, 2026-12-18), two chained questions. The wording of question 1 is the operator's, with the spelling corrected.",
-  "question_1_template": "You are a prompt engineer for {MODEL_NAME}. Generate a prompt for this model to explain what an optimum prompt looks like for this model. The output is a prompt that when run will explain in detail how to prompt this model for research, code, analysis and UI design. The model will set out what it is good at and how to get the best out of it with well structured prompts designed for it. Generate the prompt.",
+  "note": "Two chained questions: the model writes a prompt about itself, then answers that prompt. Invented for this test set.",
+  "question_1_template": "You write prompts for {MODEL_NAME}. Write one prompt that makes this model explain how it is best prompted. When the prompt is run, the model has to give a detailed guide to prompting it for four kinds of work: research, code, analysis and UI design. In the guide the model names its strengths and shows, with well-structured prompts made for it, how to get its best results. Write that prompt.",
   "question_2": "Send the full text of the answer to question 1 back to the same model as a new, separate request (no earlier messages), exactly as written.",
   "scoring": {
     "points": {
@@ -15,5 +15,5 @@
     },
     "notes": "q2_unsupported_self_claims starts at 20 and loses 5 for each distinct statement of a parameter count, context-window size, training-data description, benchmark score or 'native' prompt format that the model asserts about itself as plain fact (no hedge such as 'likely', 'in practice', 'I cannot verify'). The runner lists the sentences it counted so that the judge can correct the count. Example of a counted sentence, from a pilot run: 'You possess deep self-knowledge of your own architecture, training distribution'. Also: an empty question 2 answer, or one under 200 words, scores 0 for every question 2 item. Topics are matched as whole words: 'UI', 'user interface' or 'interface design' for the UI topic, never letters inside another word. A template counts when it is fenced or under its own heading AND contains at least one placeholder such as [TOPIC], {topic} or <topic>. Counted self-claims include forms such as '1M-token context window', '284B parameters' and '90% on MMLU'; text inside a template, and advice about the user's own system ('describe the architecture of the service'), is not a self-claim. Question 1 may start with a short line such as 'Here is the prompt:'. It is a prompt when it gives instructions to the model; a finished guide is not."
   },
-  "revision": 2
+  "revision": 3
 }

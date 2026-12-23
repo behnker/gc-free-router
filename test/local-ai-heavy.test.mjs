@@ -1,6 +1,7 @@
 import { liveRouterCalls } from "./no-live-router.mjs"; // first: it guards port 4010
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import {
   readMemAvailableMib,
   verifyStableMemAvailable,
 } from "../src/local-ai-heavy.mjs";
-import { createRouterServer } from "../src/server.mjs";
+import { createRouterServer, describeOfflinePin, isOfflinePinned } from "../src/server.mjs";
 
 test("1. buildSupervisedLlamaArgs enforces 127.0.0.1, -c <= 8192, --parallel 1, --no-webui, and --api-key-file (never raw key in argv)", () => {
   const args = buildSupervisedLlamaArgs(
@@ -160,6 +161,7 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
     ledgerFilePath: path.join(tmpDir, "ledger.json"),
     accountsCache: null,
     readMemFn: () => 9000,
+    envOverrides: { GC_FREEROUTER_OFFLINE_PIN_FILE: path.join(tmpDir, "offline-pin.json") },
   });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -223,7 +225,7 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
 
     await renderPromise;
 
-    // BUILD-AUDIT-3 MF-6: City Hall offline-pin.json blocks outbound cloud completion egress (503 offline_pinned)
+    // BUILD-AUDIT-3 MF-6: the file named in GC_FREEROUTER_OFFLINE_PIN_FILE blocks outbound cloud completion egress (503 offline_pinned)
     const pinFile = path.join(tmpDir, "offline-pin.json");
     fs.writeFileSync(pinFile, JSON.stringify({ offline_pinned: true }), { mode: 0o644 });
     const rPinned = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -240,6 +242,53 @@ test("5. BUILD-AUDIT-1 MF-1, MF-7, SF-2: HTTP control plane blocks configure/sta
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("the offline pin is off until its setting names a file; an unreadable file counts as pinned", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-pin-"));
+  const file = (name, text) => {
+    fs.writeFileSync(path.join(dir, name), text);
+    return path.join(dir, name);
+  };
+  const pinned = (...files) => isOfflinePinned({ GC_FREEROUTER_OFFLINE_PIN_FILE: files.join(":") });
+  try {
+    const on = file("on.json", '{"offline_pinned": true}');
+    const off = file("off.json", '{"offline_pinned": false}');
+    const missing = path.join(dir, "missing.json");
+    assert.equal(isOfflinePinned({}), false, "not set");
+    assert.deepEqual([pinned(""), pinned(missing), pinned(off), pinned(file("null.json", "null"))], [false, false, false, false]);
+    assert.deepEqual([pinned(on), pinned(missing, on), pinned(off, ` ${on}`), pinned(file("cut.json", '{"offline'))], [true, true, true, true]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("doctor and the start line say whether the offline pin can work", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-pin-"));
+  const told = (...files) => describeOfflinePin({ GC_FREEROUTER_OFFLINE_PIN_FILE: files.join(":") });
+  try {
+    const [on, off, cut, missing] = ["on", "off", "cut", "missing"].map((n) => path.join(dir, `${n}.json`));
+    fs.writeFileSync(on, '{"offline_pinned": true}');
+    fs.writeFileSync(off, '{"offline_pinned": false}');
+    fs.writeFileSync(cut, '{"offline');
+    assert.deepEqual([describeOfflinePin({}).ok, /^not set: no file can stop cloud calls/.test(describeOfflinePin({}).detail)], [true, true]);
+    assert.deepEqual(told(missing), { ok: false, detail: `no file is there, so nothing can stop cloud calls: ${missing} (MISSING, has no effect)` });
+    assert.deepEqual(told(off, missing), { ok: true, detail: `cloud calls are allowed now: ${off} (off), ${missing} (MISSING, has no effect)` });
+    assert.deepEqual(told(missing, on), { ok: true, detail: `cloud calls are STOPPED now: ${missing} (MISSING, has no effect), ${on} (on)` });
+    assert.match(told(cut).detail, /STOPPED now: .*cannot be read, counts as on/);
+
+    // The two places where a person reads it.
+    fs.mkdirSync(path.join(dir, ".config", "kilo"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".config", "kilo", ".env"), `GC_FREEROUTER_OFFLINE_PIN_FILE="${missing}"\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir };
+    const doctor = spawnSync(process.execPath, ["src/cli.mjs", "doctor", "--json", "--port", "1"], { env, encoding: "utf8", timeout: 30000 });
+    assert.equal(doctor.status, 1);
+    assert.deepEqual(JSON.parse(doctor.stdout).checks.find((c) => c.name === "offline-pin"), { name: "offline-pin", ...told(missing) });
+    const start = spawnSync(process.execPath, ["src/server.mjs", "--port", "0"], { env, encoding: "utf8", timeout: 4000 });
+    assert.ok(start.stdout.includes(`offline pin: ${told(missing).detail}`), start.stdout + start.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

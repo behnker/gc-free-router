@@ -403,7 +403,7 @@ test("12. Another web site cannot start a costly read, but it can link to the ro
   }
   assert.deepEqual(looks, []);
 
-  // City Hall and scripts send neither header; the page itself is same-origin; "none" is an address typed in.
+  // Scripts and other local programs send neither header; the page itself is same-origin; "none" is an address typed in.
   for (const headers of [{}, { "sec-fetch-site": "same-origin" }, { "sec-fetch-site": "none", ...opens }]) {
     assert.equal((await send(port, "/v1/accounts?refresh=1", { headers })).status, 200);
   }

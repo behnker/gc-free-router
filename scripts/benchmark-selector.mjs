@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // scripts/benchmark-selector.mjs — Head-to-Head Model Selector Benchmark
-// Compares FreeRouter v2.3's Policy + Quality Gate Selector against 5 baseline selectors
+// Compares FreeRouter's Policy + Quality Gate Selector against 5 baseline selectors
 // across 6 realistic multi-agent workloads (120 simulated requests total).
 
 import { recommendModels, isModelEligibleForTolerance } from "../src/recommender.mjs";
 import { PROVIDERS, PAID_OPENROUTER_MODELS, resolveCandidates, estimateCloudflareNeurons, estimatePaidCostUsd } from "../src/catalog.mjs";
+import { VERSION } from "../src/version.mjs";
 
 const TIER_LATENCY_MS = { fast: 220, standard: 520, frontier: 980 };
 const TIER_COST_NOTES = { free: 0 };
@@ -236,7 +237,7 @@ function pickUnconstrainedPaidAuto(workload, rng) {
 }
 
 const SELECTORS = [
-  { id: "freerouter-v2", label: "FreeRouter v2.3 (Policy + Quality Gate)", pick: pickFreeRouterCandidate },
+  { id: "freerouter-v2", label: `FreeRouter v${VERSION} (Policy + Quality Gate)`, pick: pickFreeRouterCandidate },
   { id: "naive-free-first", label: "Naive Free-First", pick: pickNaiveFreeFirst },
   { id: "greedy-latency", label: "Greedy Latency", pick: pickGreedyLatency },
   { id: "round-robin-pool", label: "Round-Robin Pool", pick: pickRoundRobin },
@@ -379,7 +380,7 @@ function printHumanTable(results) {
   const lines = [];
   lines.push("");
   lines.push("=".repeat(118));
-  lines.push("FreeRouter v2.3 Model Selector Benchmark — 6 Workloads / 120 Requests");
+  lines.push(`FreeRouter v${VERSION} Model Selector Benchmark — 6 Workloads / 120 Requests`);
   lines.push("=".repeat(118));
   lines.push("");
   lines.push(`${"Selector".padEnd(38)} ${"Quality".padStart(8)} ${"Privacy".padStart(8)} ${"429Avail".padStart(9)} ${"Cost$/day".padStart(11)} ${"Composite".padStart(9)}`);

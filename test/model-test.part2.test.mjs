@@ -523,7 +523,7 @@ const resultOf = (dir, stage) => JSON.parse(fs.readFileSync(path.join(dir, "runs
 const clock = () => ({ now: () => 0, sleep: async () => {} });
 const USAGE = { prompt_tokens: 20, completion_tokens: 50, total_tokens: 70 };
 function rightAnswer(text) {
-  if (/You are a prompt engineer/.test(text)) return Q1;
+  if (/^You write prompts for /m.test(text)) return Q1;
   if (text === Q1) return GUIDE;
   if (/Write a press release/.test(text)) return PRESS;
   if (/^Write the page specification/.test(text)) return JSON.stringify(DESIGN);

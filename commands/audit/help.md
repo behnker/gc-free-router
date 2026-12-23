@@ -6,4 +6,4 @@ Usage:
 Examples:
   gc freerouter audit
   gc freerouter audit --project Gas_City_Tutor
-  gc freerouter audit --job gct-429 --json
+  gc freerouter audit --job demo-101 --json
