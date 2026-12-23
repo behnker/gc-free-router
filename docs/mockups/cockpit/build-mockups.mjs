@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Writes the gfr-8a4 Stage 1 mockups (static HTML) next to this file.
-// Run: node docs/mockups/gfr-8a4/build-mockups.mjs
+// Writes the stage 1 cockpit mockups (static HTML) next to this file.
+// Run: node docs/mockups/cockpit/build-mockups.mjs
 // Every number is from one snapshot of this machine's quota ledger, audit log,
 // provider status and model tests, taken 2026-12-21 23:33 UTC. Where a number
 // is not recorded anywhere, the page says "not known".
@@ -16,7 +16,7 @@ const i = (name, cls = "") =>
   `<svg class="gc-icon${cls ? " " + cls : ""}" aria-hidden="true"><use href="${G}icons.svg#gc-${name}"/></svg>`;
 
 // Crew characters. GCDS 1.1.0 has mayor, polecat, refinery, witness; Deacon,
-// Boot and Dogs wait for the 1.2.0 characters (gds-qrt): dashed placeholder.
+// Boot and Dogs wait for the 1.2.0 characters: dashed placeholder.
 const char = (name, pending = false) =>
   `<span class="fr-character${pending ? " fr-character--pending" : ""}">${i(name)}</span>`;
 
@@ -168,7 +168,7 @@ ${pane(
   "coin",
   "Room for more free use",
   `        <ol class="fr-opps">
-          <li class="fr-opp">${i("key")}<h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. The key and the account are fine: the catalogue offers only models that cannot be used (gfr-0yl).</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers</a></li>
+          <li class="fr-opp">${i("key")}<h3>Cloudflare could take Watcher work</h3><p>It doesn't train on your data and offers 5 models, but it refused all 29 requests today with HTTP 403. The key and the account are fine: the catalogue offers only models that cannot be used.</p><a class="gc-btn gc-btn--primary gc-btn--sm" href="providers.html">Open Providers</a></li>
           <li class="fr-opp">${i("lock")}<h3>Google and OpenRouter are held back on purpose</h3><p>Both have a key and served 0 requests. They may train on your data, so private projects skip them (448 skips today). Public projects could use them.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="more.html">Review project policy</a></li>
           <li class="fr-opp">${i("warning")}<h3>62 model-test requests found no free model</h3><p>Every candidate was cooling down, retired or blocked. Their requested models are listed on Traffic.</p><a class="gc-btn gc-btn--ghost gc-btn--sm" href="traffic.html">See why on Traffic</a></li>
         </ol>
@@ -418,7 +418,7 @@ const map = shell({
   id: "map",
   title: "Page map",
   body: `${head(
-    "Page map · gfr-8a4 Stage 1",
+    "Page map · Stage 1",
     "Four pages, each answering one question",
     "Static mockups for the operator to approve before anything is built. Numbers are real, from one snapshot of this machine (" + SNAP + ")."
   )}
@@ -431,7 +431,7 @@ ${pane(
 ${mapCard(PAGES[0], "Where is my traffic going, and is it healthy?", "The top opportunity's button", "Quota ledger, audit log", "Calm Overview")}
 ${mapCard(PAGES[1], "Where did requests go, and why?", "List the unanswered requests", "/v1/inflight, /v1/audit, audit log", "Live In-Flight &amp; Audit")}
 ${mapCard(PAGES[2], "Which model should do which job?", "Send a job to another model, with before and after", "Audit log, model tests, catalogue", "Model Encyclopedia &amp; Benchmark")}
-${mapCard(PAGES[3], "Which providers can I use, and how much is left?", "Sync model lists (and Refresh quotas)", "/v1/status, quota ledger", "Provider tiles from Calm Overview (gfr-pr8)")}
+${mapCard(PAGES[3], "Which providers can I use, and how much is left?", "Sync model lists (and Refresh quotas)", "/v1/status, quota ledger", "Provider tiles from Calm Overview")}
         <li><a href="more.html"><article class="gc-card gc-card--interactive">
           <h3 class="gc-card__title">${i("more")}More</h3>
           <dl><dt>Holds</dt><dd>Activity packs, Dream Team and share, Use outside Gas City, Project policy</dd><dt>Changes</dt><dd>None in function: moved, not deleted</dd></dl>
@@ -454,7 +454,7 @@ ${pane(
 ${pane(
   "fr-span-6",
   "release",
-  "Waiting on GCDS 1.2.0 (gds-qrt)",
+  "Waiting on GCDS 1.2.0",
   `        <ul class="fr-prose">
           <li><code class="gc-code">.fr-plate</code> stands in for <code class="gc-code">.gc-plate</code>, the brass card with a screw in each corner.</li>
           <li><code class="gc-code">.fr-character</code> stands in for <code class="gc-code">.gc-character</code>.</li>

@@ -1,7 +1,7 @@
-/* gfr-8a4 Stage 1 mockups: Free Router cockpit, 4 pages + More.
+/* Stage 1 mockups: Free Router cockpit, 4 pages + More.
    GCDS semantic tokens only, no raw colour, no remote URLs, no inline style.
    Classes prefixed fr- are app CSS. Two of them stand in for GCDS 1.2.0 parts
-   (gds-qrt) and are marked PLACEHOLDER: .fr-plate (for .gc-plate) and
+   and are marked PLACEHOLDER: .fr-plate (for .gc-plate) and
    .fr-character (for .gc-character). Stage 2 swaps them for the real classes. */
 
 * { box-sizing: border-box; }
