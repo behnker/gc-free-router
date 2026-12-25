@@ -172,22 +172,207 @@ test("cockpit: the week is marked as adding nothing only when it holds the day's
   assert.equal(build({ records: [record({ atMs: NOW - 2 * 86400e3 }), record()] }).weekAddsNothing, false);
 });
 
-test("cockpit: the log is parsed again only after it changed", (t) => {
+// ---------------------------------------------------------------- readings that keep what they counted (gfr-ly5)
+
+function logDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-cockpit-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const store = new AuditStore(path.join(dir, "audit.jsonl"));
-  let reads = 0;
-  const scan = store.scan.bind(store);
-  store.scan = (o) => { reads += 1; return scan(o); };
-  const reader = new AuditWindowReader(store);
-  assert.equal(reader.read(NOW).records.length, 0);
-  store.append(record());
-  assert.equal(reader.read(NOW).records.length, 1);
-  assert.equal(reader.read(NOW).records.length, 1);
-  assert.equal(reads, 2);
-  assert.equal(reader.read(NOW + 8 * 86400e3).records.length, 0, "a kept record still leaves the window");
-  store.append(record());
-  assert.equal(reader.read(NOW).records.length, 2);
+  return path.join(dir, "audit.jsonl");
+}
+// The same numbers in every run.
+function randomFrom(seed) {
+  let s = seed;
+  const rnd = () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
+  return { chance: (p) => rnd() < p, int: (n) => Math.floor(rnd() * n), pick: (list) => list[Math.floor(rnd() * list.length)] };
+}
+const STEPS = [
+  "groq/a:skipped(no-key)", "groq/b:skipped(cooldown-9s)", "google/c:skipped(training-provider)", "groq/a:skipped(retired-upstream)", "nvidia/d:http-429(cooldown-60s)",
+  "groq/a:http-403 kind=permission", "google/c:http-402 kind=payment-required", "nvidia/d:http-403 kind=quota", "nvidia/d:network-error", "cloudflare/cf-gateway:network-fallback-direct",
+];
+function randomRecord({ chance, int, pick }, atMs) {
+  return record({
+    atMs, model: pick([LIGHTNING, INKLING, GROQ.compositeId, CF.compositeId]), agent: pick(["gastown.boot", "gastown.mayor", "x/gastown.witness", "x/gastown.nux", "direct-client"]),
+    status: pick(["ok", "ok", "ok", "exhausted", "blocked", "cancelled", "error"]), latencyMs: 100 * int(9), tokensIn: 1000 * int(9), tokensOut: 10 * int(3), costUsd: chance(0.1) ? int(1e6) / 1e6 : 0,
+    failoverTrail: Array.from({ length: int(6) }, () => pick(STEPS)), droppedFields: chance(0.2) ? [pick(["store", "messages[3].x", "messages[5].x"]), "messages[3].x"] : [],
+  });
+}
+const payloadOf = (audit, nowMs, st = status(), choices = {}) =>
+  JSON.stringify(buildCockpitPayload({ status: st, ledgerProviders: {}, audit, choices, scores: {}, isRetired: () => false, nowMs }));
+
+test("cockpit: on random logs, a reading that kept its sums equals a full one, whatever happens to the file", async (t) => {
+  for (let seed = 1; seed <= 12; seed += 1) {
+    const random = randomFrom(seed);
+    const { chance, int, pick } = random;
+    const file = logDir(t);
+    const store = new AuditStore(file);
+    const reader = new AuditWindowReader(store);
+    let now = NOW;
+    let rest = ""; // of a line that is half written
+    const write = (text) => {
+      fs.appendFileSync(file, rest + text);
+      rest = "";
+    };
+    const add = (n) => {
+      let text = "";
+      for (let i = 0; i < n; i += 1) {
+        now += int(120e3);
+        const at = chance(0.05) ? now - int(9 * 86400e3) : chance(0.01) ? 1000 : now;
+        text += `${chance(0.03) ? pick(["{cut", "null", "[1]", ""]) : JSON.stringify(randomRecord(random, at))}\n`;
+      }
+      write(text);
+    };
+    const events = {
+      one: () => add(1), some: () => add(int(40)), many: () => add(150 + int(300)), nothing: () => {}, "next day": () => (now += 86400e3), "next week": () => (now += 7 * 86400e3),
+      "half a line": () => {
+        const line = `${JSON.stringify(randomRecord(random, now))}\n`;
+        const half = 1 + int(line.length - 2);
+        write(line.slice(0, half));
+        rest = line.slice(half);
+      },
+      rotated: () => { write(""); fs.renameSync(file, `${file}.1`); add(1 + int(3)); },
+      shortened: () => { write(""); fs.truncateSync(file, int(fs.statSync(file).size)); add(1); },
+      "another file": () => { fs.writeFileSync(`${file}.new`, ""); fs.renameSync(`${file}.new`, file); rest = ""; add(int(300)); },
+      "written anew": () => { fs.writeFileSync(file, ""); rest = ""; add(int(300)); },
+      gone: () => { fs.rmSync(file); rest = ""; add(1); },
+    };
+    add(int(600));
+    const steps = [];
+    for (let k = 0; k < 14; k += 1) {
+      const event = pick(Object.keys(events));
+      steps.push(event);
+      events[event]();
+      // Something else may happen between any two steps of the preparation, and another reader may read.
+      if (chance(0.5)) {
+        let left = 3;
+        const between = async () => {
+          if (left-- <= 0) return;
+          const other = pick(["one", "some", "rotated", "shortened", "written anew", "gone"]);
+          steps.push(`meanwhile ${other}`);
+          events[other]();
+          if (chance(0.5)) store.query({ limit: 5 });
+        };
+        await store.readAhead({ sinceMs: now - 7 * 86400e3, steps: { isOver: () => chance(0.02), next: between } });
+      }
+      if (chance(0.5)) await Promise.all([reader.prepare(now), reader.prepare(now)]);
+      const st = status({ nvidia: { requestsToday: k } });
+      const choices = chance(0.5) ? { boot: { model: LIGHTNING, setAt: new Date(now - int(3 * 86400e3)).toISOString() }, mayor: { model: INKLING, setAt: "" } } : {};
+      const full = readAuditWindow(new AuditStore(file), now);
+      assert.equal(payloadOf(reader.read(now), now, st, choices), payloadOf(full, now, st, choices), `seed ${seed}: ${steps.join(", ")}`);
+    }
+  }
+});
+
+test("cockpit: sums made of blocks are the sums of all records", () => {
+  const random = randomFrom(7);
+  const records = Array.from({ length: 1000 }, (_, i) => randomRecord(random, NOW - 1000 + i));
+  // Counted here in the plainest way, over all records at once.
+  const counts = {};
+  const perAnswer = [];
+  let refusals = [];
+  for (const r of records) {
+    const skipped = r.failoverTrail.filter((s) => /skipped/.test(s));
+    for (const s of skipped) counts[classifyStep(parseTrailStep(s).reason).group] = (counts[classifyStep(parseTrailStep(s).reason).group] || 0) + 1;
+    refusals.push(...r.failoverTrail.filter((s) => s === "google/c:http-402 kind=payment-required").map(() => r.atMs));
+    if (r.status === "ok") perAnswer.push(skipped.length);
+  }
+  const g = groupSkips(records);
+  assert.deepEqual(Object.fromEntries(g.groups.map((x) => [x.id, x.count])), counts);
+  assert.equal(g.total, Object.values(counts).reduce((a, b) => a + b));
+  assert.equal(g.medianPerAnswer, perAnswer.sort((a, b) => a - b)[perAnswer.length >> 1]);
+  assert.deepEqual(g.refusals.google.map((r) => r.atMs), refusals, "google never answered: all its refusals stand");
+  // An answer settles the refusals of its provider in the blocks before it, not those of others.
+  const answer = record({ atMs: NOW, model: "google/c" });
+  assert.deepEqual(Object.keys(groupSkips([...records, answer]).refusals), Object.keys(g.refusals).filter((id) => id !== "google"));
+
+  const w = summarizeWindow(records, { id: "x", label: "x", sinceMs: 0, coverage: {} });
+  const ok = records.filter((r) => r.status === "ok");
+  for (const m of w.byModel) assert.equal(m.requests, ok.filter((r) => r.modelId === m.modelId).length, m.modelId);
+  assert.equal(w.byProvider.reduce((n, p) => n + p.requests, 0), ok.length);
+  for (const [id, agent] of [["boot", "gastown.boot"], ["watchers", "x/gastown.witness"]]) {
+    const role = w.roles.find((r) => r.id === id);
+    assert.deepEqual([role.requests, role.answered], [records.filter((r) => r.agent === agent).length, ok.filter((r) => r.agent === agent).length]);
+    assert.deepEqual(role.tokensIn, ok.filter((r) => r.agent === agent && r.tokensIn > 0).map((r) => r.tokensIn));
+  }
+  const left = records.filter((r) => r.droppedFields.length > 0);
+  assert.equal(w.leftOut.requests, left.length);
+  assert.deepEqual(w.leftOut.fields[0], { name: "messages[].x", count: left.length }, "one field, once per request");
+});
+
+test("cockpit: after one new request only that one is read and counted, also when the log is rotated", async (t) => {
+  const file = logDir(t);
+  const line = (atMs) => `${JSON.stringify(record({ atMs }))}\n`;
+  fs.writeFileSync(file, Array.from({ length: 5000 }, (_, i) => line(NOW - 6 * 86400e3 + i * 100e3)).join(""));
+  const reader = new AuditWindowReader(new AuditStore(file));
+  let bytes = 0;
+  let parsed = 0;
+  const { readSync } = fs;
+  const { parse } = JSON;
+  t.after(() => Object.assign(JSON, { parse }) && (fs.readSync = readSync));
+  fs.readSync = (...args) => { const n = readSync(...args); bytes += n; return n; };
+  JSON.parse = (...args) => { parsed += 1; return parse(...args); };
+  const reading = async () => {
+    bytes = 0;
+    parsed = 0;
+    await reader.prepare(NOW);
+    return reader.read(NOW).records;
+  };
+  assert.equal((await reading()).length, 5000);
+  assert.equal(parsed, 5000);
+  for (const rotate of [false, true]) {
+    if (rotate) fs.renameSync(file, `${file}.1`);
+    fs.appendFileSync(file, line(NOW));
+    assert.equal((await reading()).length, rotate ? 5002 : 5001);
+    assert.deepEqual([parsed, bytes <= line(NOW).length + 256], [1, true], `rotated: ${rotate}, ${bytes} bytes`);
+  }
+
+  // How often a record's trail is looked at says how often it is counted. The page's lists show some of the last ones again.
+  let looks = 0;
+  const counted = (atMs) => Object.defineProperty(record({ atMs }), "failoverTrail", { get: () => { looks += 1; return []; } });
+  const records = Array.from({ length: 5000 }, (_, i) => counted(NOW - 6 * 86400e3 + i * 100e3));
+  const read = () => {
+    looks = 0;
+    payloadOf({ records: [...records], oldestMs: 0, wholeLog: true }, NOW);
+    return looks;
+  };
+  assert.ok(read() >= 5000);
+  records.push(counted(NOW - 1));
+  const again = read();
+  assert.ok(again < 500, `${again} looks for one more record`);
+});
+
+test("cockpit: a long first reading lets other requests in between, and two readers share it", async (t) => {
+  const file = logDir(t);
+  const random = randomFrom(3);
+  const lines = Array.from({ length: 4000 }, (_, i) => `${JSON.stringify({ ...randomRecord(random, NOW - 4000 + i), rationale: "x".repeat(600) })}\n`);
+  fs.writeFileSync(file, lines.join(""));
+  const store = new AuditStore(file);
+  // Every step is as short as it can be: one for each MB, then one for each line.
+  let turns = 0;
+  await store.readAhead({ sinceMs: 0, steps: { isOver: () => true, next: async () => { turns += 1; } } });
+  assert.equal(turns, Math.ceil(fs.statSync(file).size / 2 ** 20) - 1 + lines.length);
+  turns = 0;
+  await store.readAhead({ sinceMs: 0, steps: { isOver: () => true, next: async () => { turns += 1; } } });
+  assert.equal(turns, 0, "all is kept");
+
+  const reader = new AuditWindowReader(new AuditStore(file));
+  let others = 0;
+  let done = false;
+  const other = () => { others += 1; if (!done) setImmediate(other); };
+  setImmediate(other);
+  const first = reader.prepare(NOW);
+  assert.equal(reader.prepare(NOW), first, "the second reader waits for the same work");
+  await first;
+  done = true;
+  assert.ok(others >= 2, `${others} turns for others`);
+  assert.equal(reader.read(NOW).records.length, 4000);
+  assert.notEqual(reader.prepare(NOW), first, "the next reading prepares anew");
+  // A failure is that reading's alone.
+  store.readAhead = () => Promise.reject(new Error("disk"));
+  const failing = new AuditWindowReader(store);
+  await assert.rejects(failing.prepare(NOW), /disk/);
+  delete store.readAhead;
+  await failing.prepare(NOW);
+  assert.equal(failing.read(NOW).records.length, 4000);
 });
 
 // ---------------------------------------------------------------- headroom and opportunities
