@@ -54,7 +54,7 @@ export const usageOf = (part) =>
 
 // Reads an answer that arrived whole, whatever its form is: JSON on one line or many, or a stream.
 export function readWholeAnswer(text, options) {
-  const meter = new StreamMeter(options);
+  const meter = new StreamMeter({ ...options, maxHeldBytes: Infinity });
   meter.push(Buffer.from(text));
   meter.end();
   return meter;
@@ -64,7 +64,8 @@ export function readWholeAnswer(text, options) {
 export class StreamMeter {
   // dropUsagePart: the router asked for the usage part, the client did not, so the client does not get it.
   // byok: see reportedChargeUsd().
-  constructor({ dropUsagePart = false, byok = false } = {}) {
+  constructor({ dropUsagePart = false, byok = false, maxHeldBytes = MAX_HELD_BYTES } = {}) {
+    this.maxHeldBytes = maxHeldBytes;
     this.dropUsagePart = dropUsagePart;
     this.byok = byok;
     this.held = Buffer.alloc(0);
@@ -76,13 +77,51 @@ export class StreamMeter {
     this.model = null; // the model that the answer names
     this.parts = 0; // since the last usage figures
     this.textTokens = 0; // since the last usage figures
+    // How the answer ended, see ending().
+    this.done = false; // [DONE] came
+    this.choices = new Map(); // index -> has a finish_reason
+    this.hasOutput = false;
+    this.hasError = false; // the provider reported an error inside the answer
+    this.isStream = false; // it has lines of an event stream
+    this.isJson = false; // it is one JSON text, whole to its last brace
+    this.isUnchecked = false; // too long to be read as one JSON text
+    this.isBlank = true; // nothing but white space came
+    this.cutLine = false; // it ended in the middle of a line
+    this.gap = ""; // what is missing before another part can follow
+    this.head = {}; // id, created and model of the last part
+  }
+
+  // Call it after end(). A body can end properly although the answer in it is not whole (gfr-grk):
+  // "whole": every choice has a finish_reason, or [DONE] came, or it is one whole JSON text with an answer in it.
+  // "cut": it ended inside a line or a JSON text, or is neither a stream nor JSON.
+  // "empty": the model wrote nothing.
+  // "unmarked": a stream with text that just ends. It may be whole: some providers may never send an end marker.
+  ending() {
+    const finished = [...this.choices.values()];
+    if (this.done || (finished.length > 0 && finished.every(Boolean))) return "whole";
+    if (this.isUnchecked && !this.isStream) return "whole"; // nobody can say, so it is passed on as it is
+    if (this.cutLine || !(this.isBlank || this.isStream || this.isJson)) return "cut";
+    if (!this.hasOutput) return "empty";
+    return this.isJson ? "whole" : "unmarked";
+  }
+
+  // The part that tells the caller of an "unmarked" answer that it may be incomplete. "length" is the only standard
+  // finish_reason that says so, and a normal client keeps the text it has.
+  lengthPart() {
+    const open = [...this.choices].filter(([, finished]) => !finished).map(([index]) => index);
+    const choices = (open.length > 0 ? open : [0]).map((index) => ({ index, delta: {}, finish_reason: "length" }));
+    const { id = "chatcmpl-incomplete", created = Math.floor(Date.now() / 1000), model = "unknown" } = this.head;
+    return `${this.gap}data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices })}\n\n`;
   }
 
   push(chunk) {
     if (this.whole) {
       this.whole.push(Buffer.from(chunk));
       this.wholeBytes += chunk.length;
-      if (this.wholeBytes > MAX_HELD_BYTES) this.whole = null;
+      if (this.wholeBytes > this.maxHeldBytes) {
+        this.whole = null;
+        this.isUnchecked = true;
+      }
     }
     let rest = this.held.length > 0 ? Buffer.concat([this.held, chunk]) : Buffer.from(chunk);
     const out = [];
@@ -91,7 +130,7 @@ export class StreamMeter {
       if (this.#keep(line)) out.push(line);
       rest = rest.subarray(end + 1);
     }
-    if (rest.length > MAX_HELD_BYTES) {
+    if (rest.length > this.maxHeldBytes) {
       this.#keep(rest);
       out.push(rest);
       rest = Buffer.alloc(0);
@@ -106,14 +145,16 @@ export class StreamMeter {
     const last = this.held;
     this.held = Buffer.alloc(0);
     const nothingYet = !this.usage && this.textTokens === 0;
-    const keep = last.length > 0 && ((nothingYet && this.#isCutLine(last)) || this.#keep(last));
+    this.cutLine = last.length > 0 && this.#isCutLine(last);
+    const keep = last.length > 0 && ((nothingYet && this.cutLine) || this.#keep(last));
+    if (last.length > 0) this.gap = "\n\n";
     this.#readWholeJson();
     return keep && this.dropUsagePart ? last : Buffer.alloc(0);
   }
 
   #isCutLine(line) {
     const text = line.toString("utf8").trim();
-    if (text === "" || text === "data: [DONE]") return false;
+    if (text === "" || /^data:\s*\[DONE\]$/.test(text)) return false;
     try {
       JSON.parse(text.replace(/^data:\s*/, ""));
       return false;
@@ -136,6 +177,9 @@ export class StreamMeter {
     this.usage = null;
     this.parts = 0;
     this.textTokens = 0;
+    this.isJson = Boolean(answer) && typeof answer === "object";
+    if (this.isJson) this.cutLine = false;
+    this.hasOutput = false; // its lines, read one by one, were no output
     for (const part of [answer].flat()) if (part && typeof part === "object") this.#readPart(part);
   }
 
@@ -146,6 +190,8 @@ export class StreamMeter {
 
   #keep(line) {
     const text = line.toString("utf8").trim();
+    this.gap = text === "" ? "" : "\n";
+    if (text !== "") this.isBlank = false;
     if (text === "") {
       const keep = !this.dropBlankLine;
       this.dropBlankLine = false;
@@ -157,9 +203,13 @@ export class StreamMeter {
 
   // Counts one line. True when it holds usage figures and nothing else.
   #read(line) {
-    if (FIELD_STARTS.some((f) => line.startsWith(f))) this.whole = null;
+    if (FIELD_STARTS.some((f) => line.startsWith(f))) {
+      this.whole = null;
+      this.isStream = true;
+    }
     if (/^(:|event:|id:|retry:)/.test(line)) return false;
     const data = line.replace(/^data:\s*/, "");
+    if (data === "[DONE]") this.done = true;
     if (data === "" || data === "[DONE]") return false;
     let part = null;
     try {
@@ -169,6 +219,7 @@ export class StreamMeter {
     }
     if (!part || typeof part !== "object") {
       this.textTokens += estimateTextTokens(data);
+      this.hasOutput = true;
       return false;
     }
     return this.#readPart(part);
@@ -180,6 +231,14 @@ export class StreamMeter {
     if (choices.length === 0 && typeof part.response === "string") written.push(part.response); // Cloudflare's own format
     this.parts += written.length;
     for (const text of written) this.textTokens += estimateTextTokens(text);
+    if (written.some((text) => text !== "")) this.hasOutput = true;
+    if (part.error) this.hasError = true;
+    choices.forEach((c, i) => {
+      const index = Number.isInteger(c?.index) ? c.index : i;
+      const finished = typeof c?.finish_reason === "string" && c.finish_reason !== "";
+      this.choices.set(index, finished || this.choices.get(index) === true);
+    });
+    for (const key of ["id", "created", "model"]) if (part[key]) this.head[key] = part[key];
 
     if (typeof part.model === "string") this.model = part.model;
     const usage = usageOf(part);

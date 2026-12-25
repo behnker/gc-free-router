@@ -39,8 +39,10 @@ import { DEFAULT_POLICIES_FILE, ProjectPolicyStore } from "./policies.mjs";
 import { parsePromptTokens, recommendModels } from "./recommender.mjs";
 import { isLoopbackCaller, refuseRequest } from "./request-guard.mjs";
 import { runSelectorBenchmark } from "../scripts/benchmark-selector.mjs";
+import { StreamMeter } from "./stream-usage.mjs";
 import {
   PolicyError,
+  breakOff,
   buildModelsPayload,
   buildStatusPayload,
   handleChatCompletions,
@@ -113,6 +115,21 @@ function clearRefusalsTarget(body) {
   if (typeof providerId !== "string" || !Object.hasOwn(PROVIDERS, providerId)) return null;
   if (fields !== "providerId" && (typeof modelId !== "string" || !modelId)) return null;
   return { providerId, modelId };
+}
+
+// Passes the local AI's answer on. One that is not whole ends as in the router: marked, or with a broken connection.
+async function* markEnd(body, res, isAnswer) {
+  const meter = new StreamMeter();
+  try {
+    for await (const chunk of body) yield meter.push(chunk);
+    meter.end();
+    const ending = isAnswer ? meter.ending() : "whole";
+    if (ending === "unmarked") yield Buffer.from(meter.lengthPart());
+    if (ending === "cut" || (ending === "empty" && !meter.hasError)) throw new Error(`the local answer is ${ending}`);
+  } catch (err) {
+    breakOff(res);
+    throw err;
+  }
 }
 
 // For a fault of the router itself: a plain 500 or a cut connection. The error's message and the query stay out of the log:
@@ -733,7 +750,7 @@ export function createRouterServer(options = {}) {
             });
             if (upResp.body) {
               // On a cut answer pipeline() destroys the client connection instead of ending it normally.
-              pipeline(Readable.fromWeb(upResp.body), res, () => {});
+              pipeline(markEnd(Readable.fromWeb(upResp.body), res, upResp.ok), res, () => {});
             } else {
               res.end(await upResp.text());
             }
@@ -803,7 +820,7 @@ export function createRouterServer(options = {}) {
       // The answer has already begun: no second header, no normal end. The client must see a broken answer.
       if (res.headersSent) {
         logFault(req, err);
-        res.destroy();
+        breakOff(res);
         return;
       }
       if (err instanceof PolicyError) {

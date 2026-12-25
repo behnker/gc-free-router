@@ -112,6 +112,19 @@ Preferences never beat the privacy rule or the $0 rule: a private project cannot
 
 `gc freerouter recommend` leaves out models that cannot take the request: the usual size for the role, or the one you give with `--prompt-tokens`.
 
+### Answers that are not whole
+
+An answer is whole when it has a `finish_reason` or `[DONE]`, or when it is one complete JSON text with an answer in it. Otherwise the caller can tell, and the audit entry is not `ok`:
+
+| The provider's answer | The caller gets | Audit `errorCode` |
+|---|---|---|
+| Has text, then ends without an end marker | The text, then a part with `finish_reason: "length"` and no `[DONE]` | `UPSTREAM_END_MISSING` |
+| Is cut, or ends in the middle of a line | A broken connection (a reset for HTTP/1.0) | `UPSTREAM_STREAM_CUT` |
+| Is half a JSON text | HTTP 502 | `UPSTREAM_BODY_CUT` |
+| Is empty, and nothing was passed on yet | The answer of the next model | the next model's own entry, with `empty-answer` in its trail |
+
+A provider that never sends an end marker stays in use: `length` only says that its answer may be incomplete. A paid try is booked in each case.
+
 ### Audit counts over a time window
 
 `GET /v1/audit` counts the router's audited requests, filtered by `project`, `job`, `provider`, `model`, `tier`, `tolerance` and `trainsOnData`.
