@@ -2,6 +2,7 @@
 // Stores operational metadata only (zero prompt/code content) in ~/.config/kilo/freerouter-audit.jsonl (chmod 600).
 import fs from "node:fs";
 import path from "node:path";
+import { setImmediate as othersTurn } from "node:timers/promises";
 import { DEFAULT_CONFIG_DIR } from "./env.mjs";
 import { GrowingFile } from "./growing-file.mjs";
 
@@ -14,6 +15,7 @@ const DEFAULT_SCAN_LINES = 5000; // lines read when no time window is asked for
 const MAX_WINDOW_HOURS = 24 * 31;
 const DAY_MS = 24 * 3600 * 1000;
 const EARLIEST_SINCE_MS = Date.UTC(2020, 0, 1); // older than the router: seconds read as milliseconds are in 1970
+const STEP_BYTES = 1024 * 1024;
 const OLDER_IN_A_ROW = 50; // a window ends after this many older records: a single one may just have a wrong time
 const OLDER_AT_THE_START = 2; // the log goes back beyond a window when it starts with this many older records
 
@@ -22,6 +24,23 @@ function recordTimeMs(rec) {
   if (rec && Number.isFinite(rec.atMs)) return rec.atMs;
   const t = Date.parse(rec && rec.at);
   return Number.isFinite(t) ? t : NaN;
+}
+
+// Cuts long work into steps, between which the router serves others: if (steps.isOver()) await steps.next();
+export class ShortSteps {
+  constructor(ms = 8) {
+    this.ms = ms;
+    this.endsAt = performance.now() + ms;
+  }
+
+  isOver() {
+    return performance.now() >= this.endsAt;
+  }
+
+  async next() {
+    await othersTurn();
+    this.endsAt = performance.now() + this.ms;
+  }
 }
 
 // One line of the log: the record and its time, or null for a line that holds no record.
@@ -333,6 +352,32 @@ export class AuditStore {
     return [this.auditFilePath, `${this.auditFilePath}.1`];
   }
 
+  _followRotation() {
+    this.logs[1].takeOver(this.logs[0]);
+  }
+
+  // Reads and parses what scan({ sinceMs }) will need, in short steps between which the router serves others. It only
+  // saves scan() the time: what is written meanwhile, or read by others, scan() sorts out.
+  async readAhead({ sinceMs, steps = new ShortSteps() }) {
+    this._followRotation();
+    let older = 0;
+    for (const log of this.logs) {
+      let lines = log.lines(STEP_BYTES);
+      while (lines && log.behind) {
+        await steps.next();
+        lines = log.lines(STEP_BYTES);
+      }
+      for (let i = (lines || []).length - 1; i >= 0; i -= 1) {
+        if (typeof lines[i] === "string") {
+          if (steps.isOver()) await steps.next();
+          if (typeof lines[i] === "string") lines[i] = parseLine(lines[i]);
+        }
+        older = lines[i].atMs < sinceMs ? older + 1 : 0;
+        if (older >= OLDER_IN_A_ROW) return;
+      }
+    }
+  }
+
   // Read records newest first, across rotation.
   //
   // With `sinceMs`, read back until the records are older than `sinceMs`
@@ -341,6 +386,7 @@ export class AuditStore {
   // lines. Returns the records (oldest first) and what the scan covered. The
   // records are kept for the next scan: do not change them.
   scan({ sinceMs = null, maxLines = DEFAULT_SCAN_LINES } = {}) {
+    this._followRotation();
     const windowed = Number.isFinite(sinceMs);
     const kept = [];
     let filesRead = 0;

@@ -355,6 +355,7 @@ export function createRouterServer(options = {}) {
       }
 
       if (req.method === "GET" && pathname === "/v1/cockpit") {
+        await auditWindow.prepare();
         const nowMs = Date.now();
         const payload = buildCockpitPayload({
           status: buildStatusPayload(env, ledger, nowMs, null, {

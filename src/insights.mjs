@@ -2,6 +2,7 @@
 // Pure functions over real records: nothing here sends a request, and a number that is not recorded is null
 // ("not known"), never a guess.
 import fs from "node:fs";
+import { ShortSteps } from "./audit.mjs";
 import { estimateCloudflareNeurons, isInGeneralRing, listAllAllowlistedModels, promptLimit } from "./catalog.mjs";
 import { CREW, OTHER_SENDERS, crewRole, roleOfAgent } from "./crew.mjs";
 import { OUT_OF_SERVICE_REASON } from "./ledger.mjs";
@@ -96,15 +97,17 @@ export function classifyStep(reason) {
   return { kind: "tried", group: "other" };
 }
 
+const sorted = (values) => new Float64Array(values.filter(Number.isFinite)).sort();
+
 export function median(values) {
-  const v = values.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  const v = sorted(values);
   if (v.length === 0) return null;
   const mid = Math.floor(v.length / 2);
   return v.length % 2 ? v[mid] : Math.round((v[mid - 1] + v[mid]) / 2);
 }
 
 export function percentile(values, p) {
-  const v = values.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  const v = sorted(values);
   if (v.length === 0) return null;
   return v[Math.min(v.length - 1, Math.max(0, Math.ceil(p * v.length) - 1))];
 }
@@ -112,58 +115,181 @@ export function percentile(values, p) {
 // A refusal that ends by itself or concerns one request only; nothing to act on.
 const PASSING_REFUSALS = new Set(["quota", "input-flagged", "bot-check"]);
 
-// Counts why models were passed over: per reason, and per provider and reason. `refusals` holds, per provider, what
-// it refused since its last answer: an answer settles what came before it.
-export function groupSkips(records) {
-  const counts = {};
-  const tried = {};
-  const byProvider = {};
-  const refusals = {};
-  const perRequest = [];
-  let total = 0;
-  // The same few steps come back in thousands of requests, and the router waits while this runs.
-  const seen = new Map();
-  const read = (step) => {
-    if (!seen.has(step)) {
-      const { providerId, modelId, reason } = parseTrailStep(step);
-      seen.set(step, { providerId, modelId, c: classifyStep(reason) });
-    }
-    return seen.get(step);
-  };
-  for (const rec of records) {
-    let here = 0;
-    for (const step of Array.isArray(rec.failoverTrail) ? rec.failoverTrail : []) {
-      const { providerId, modelId, c } = read(step);
-      if (c.kind === "note") continue;
-      if (c.kind === "tried") {
-        tried[c.group] = (tried[c.group] || 0) + 1;
-        if (c.group === "refused" && !PASSING_REFUSALS.has(c.why)) {
-          (refusals[providerId] ||= []).push({ modelId, status: c.status, why: c.why, atMs: recordMs(rec) });
-        }
-        continue;
-      }
-      here += 1;
-      counts[c.group] = (counts[c.group] || 0) + 1;
-      const p = (byProvider[providerId] ||= {});
-      p[c.group] = (p[c.group] || 0) + 1;
-    }
-    total += here;
-    if (rec.status === "ok") {
-      perRequest.push(here);
-      delete refusals[rec.providerId];
-    }
+// ---------------------------------------------------------------- sums that are kept
+
+// What the pages count, over some records in the order of the log. Two of these can be added up, so the sums of
+// records that were counted before need not be made again: the router waits while this runs.
+class Sums {
+  models = new Map(); // who answered
+  roles = new Map();
+  skips = {};
+  skipsByProvider = {};
+  skipsTotal = 0;
+  skipsPerAnswer = [];
+  tried = {};
+  refusals = {}; // per provider, what it refused since its last answer: an answer settles what came before it
+  answeredBy = new Set();
+  leftOut = new Map(); // fields of the requests that a provider did not get
+  leftOutRequests = 0;
+
+  #role(id) {
+    if (!this.roles.has(id)) this.roles.set(id, { requests: 0, models: new Map(), tokensIn: [], tokensOut: [] });
+    return this.roles.get(id);
   }
+
+  addRecords(records) {
+    // The same few steps come back in many requests.
+    const seen = new Map();
+    const read = (step) => {
+      if (!seen.has(step)) {
+        const { providerId, modelId, reason } = parseTrailStep(step);
+        seen.set(step, { providerId, modelId, c: classifyStep(reason) });
+      }
+      return seen.get(step);
+    };
+    for (const rec of records) {
+      const ok = rec.status === "ok";
+      const role = this.#role(roleOfAgent(rec.agent, rec.job));
+      role.requests += 1;
+      if (ok) {
+        const key = `${rec.providerId}/${rec.modelId}`;
+        if (rec.providerId) {
+          if (!this.models.has(key)) this.models.set(key, { providerId: rec.providerId, modelId: rec.modelId, latencies: [], trainsOnData: Boolean(rec.trainsOnData) });
+          this.models.get(key).latencies.push(rec.latencyMs);
+        }
+        if (!role.models.has(key)) role.models.set(key, []);
+        role.models.get(key).push(rec.latencyMs);
+        if (rec.tokensIn > 0) role.tokensIn.push(rec.tokensIn);
+        if (rec.tokensOut > 0) role.tokensOut.push(rec.tokensOut);
+      }
+
+      let here = 0;
+      for (const step of Array.isArray(rec.failoverTrail) ? rec.failoverTrail : []) {
+        const { providerId, modelId, c } = read(step);
+        if (c.kind === "note") continue;
+        if (c.kind === "tried") {
+          this.tried[c.group] = (this.tried[c.group] || 0) + 1;
+          if (c.group === "refused" && !PASSING_REFUSALS.has(c.why)) {
+            (this.refusals[providerId] ||= []).push({ modelId, status: c.status, why: c.why, atMs: recordMs(rec) });
+          }
+          continue;
+        }
+        here += 1;
+        this.skips[c.group] = (this.skips[c.group] || 0) + 1;
+        const p = (this.skipsByProvider[providerId] ||= {});
+        p[c.group] = (p[c.group] || 0) + 1;
+      }
+      this.skipsTotal += here;
+      if (ok) {
+        this.skipsPerAnswer.push(here);
+        this.answeredBy.add(rec.providerId);
+        delete this.refusals[rec.providerId];
+      }
+
+      if (Array.isArray(rec.droppedFields) && rec.droppedFields.length > 0) {
+        this.leftOutRequests += 1;
+        // The same key in every message of a long conversation is one field: messages[3].x and messages[5].x.
+        for (const name of new Set(rec.droppedFields.map((f) => String(f).replace(/\[\d+\]/g, "[]")))) this.leftOut.set(name, (this.leftOut.get(name) || 0) + 1);
+      }
+    }
+    return this;
+  }
+
+  // `later`: the sums of the records that follow. They stay as they are.
+  add(later) {
+    for (const [key, m] of later.models) {
+      if (!this.models.has(key)) this.models.set(key, { ...m, latencies: [] });
+      append(this.models.get(key).latencies, m.latencies);
+    }
+    for (const [id, r] of later.roles) {
+      const role = this.#role(id);
+      role.requests += r.requests;
+      for (const [key, latencies] of r.models) {
+        if (!role.models.has(key)) role.models.set(key, []);
+        append(role.models.get(key), latencies);
+      }
+      append(role.tokensIn, r.tokensIn);
+      append(role.tokensOut, r.tokensOut);
+    }
+    addCounts(this.skips, later.skips);
+    for (const [id, counts] of Object.entries(later.skipsByProvider)) addCounts((this.skipsByProvider[id] ||= {}), counts);
+    this.skipsTotal += later.skipsTotal;
+    append(this.skipsPerAnswer, later.skipsPerAnswer);
+    addCounts(this.tried, later.tried);
+    for (const id of later.answeredBy) {
+      this.answeredBy.add(id);
+      delete this.refusals[id];
+    }
+    for (const [id, list] of Object.entries(later.refusals)) append((this.refusals[id] ||= []), list);
+    for (const [name, n] of later.leftOut) this.leftOut.set(name, (this.leftOut.get(name) || 0) + n);
+    this.leftOutRequests += later.leftOutRequests;
+  }
+}
+
+function append(list, more) {
+  for (const x of more) list.push(x);
+}
+
+function addCounts(counts, more) {
+  for (const [id, n] of Object.entries(more)) counts[id] = (counts[id] || 0) + n;
+}
+
+const BLOCK = 128;
+// By its first record, each full block of records and its sums. It goes when the audit log lets go of that record.
+const blocks = new WeakMap();
+// The latest shorter pieces, by their first record: the start of each window and the end of the log.
+const pieces = new Map();
+const MAX_PIECES = 16;
+
+// Cuts the records into blocks, and counts only those not counted before. The windows of the pages all end at the
+// newest record, so they share their blocks: a window that starts inside one has a shorter piece up to the next.
+function* blocksOf(records) {
+  const isAt = (block, i) => Boolean(block) && block.records.every((r, k) => r === records[i + k]);
+  for (let i = 0; i < records.length; ) {
+    const first = records[i];
+    let block = blocks.get(first);
+    if (!isAt(block, i)) {
+      blocks.delete(first); // a record with an earlier time came in between
+      let end = i + 1;
+      while (end < records.length && end < i + BLOCK && !blocks.has(records[end])) end += 1;
+      block = pieces.get(first);
+      if (!isAt(block, i) || block.records.length !== end - i) {
+        const mine = records.slice(i, end);
+        block = { records: mine, sums: new Sums().addRecords(mine) };
+      }
+      pieces.delete(first);
+      if (block.records.length === BLOCK) blocks.set(first, block);
+      else pieces.set(first, block);
+      if (pieces.size > MAX_PIECES) pieces.delete(pieces.keys().next().value);
+    }
+    yield block;
+    i += block.records.length;
+  }
+}
+
+// Sums are kept only while everyone sums up the same records: those of requests, without the lines about one try of a
+// request that gfr-4y7 adds.
+const requestsOf = (records) => records.filter((r) => !r.attemptOnly);
+
+function sumUp(records) {
+  const sums = new Sums();
+  for (const block of blocksOf(records)) sums.add(block.sums);
+  return sums;
+}
+
+// Why models were passed over: per reason, and per provider and reason.
+export function groupSkips(records, sums = sumUp(records)) {
   const rows = (map, labels) =>
     Object.entries(map)
       .map(([id, count]) => ({ id, count, ...labels[id] }))
       .sort((a, b) => b.count - a.count || a.id.localeCompare(b.id));
   return {
-    total,
-    medianPerAnswer: median(perRequest),
-    groups: rows(counts, SKIP_GROUPS),
-    tried: rows(tried, TRIED_GROUPS),
-    byProvider,
-    refusals,
+    total: sums.skipsTotal,
+    medianPerAnswer: median(sums.skipsPerAnswer),
+    groups: rows(sums.skips, SKIP_GROUPS),
+    tried: rows(sums.tried, TRIED_GROUPS),
+    byProvider: sums.skipsByProvider,
+    refusals: sums.refusals,
   };
 }
 
@@ -192,33 +318,56 @@ export function readAuditWindow(auditStore, nowMs = Date.now()) {
     records = auditStore.readAll(Number.MAX_SAFE_INTEGER);
     wholeLog = !(auditStore.auditFilePath && fs.existsSync(`${auditStore.auditFilePath}.1`));
   }
-  const timed = records.filter((r) => Number.isFinite(recordMs(r))).sort((a, b) => recordMs(a) - recordMs(b));
+  const timed = [];
+  let inOrder = true;
+  let before = -Infinity;
+  for (const r of records) {
+    const ms = recordMs(r);
+    if (!Number.isFinite(ms)) continue;
+    if (ms < before) inOrder = false;
+    before = ms;
+    timed.push(r);
+  }
+  if (!inOrder) timed.sort((a, b) => recordMs(a) - recordMs(b));
   const oldestMs = timed.length ? recordMs(timed[0]) : null;
-  return { records: timed.filter((r) => recordMs(r) >= sinceMs), oldestMs, wholeLog, startKnown };
+  return { records: recordsSince(timed, sinceMs), oldestMs, wholeLog, startKnown };
 }
 
-// Reads the log again only when it changed: parsing it holds up the router. Every request that ends changes it.
+// The records at or after a time, of records in the order of time.
+function recordsSince(records, sinceMs) {
+  let from = 0;
+  let to = records.length;
+  while (from < to) {
+    const mid = (from + to) >> 1;
+    if (recordMs(records[mid]) < sinceMs) from = mid + 1;
+    else to = mid;
+  }
+  return records.slice(from);
+}
+
+// Each reading goes over the whole window, but over lines and sums that were kept: only new lines cost real time.
 export class AuditWindowReader {
   constructor(auditStore) {
     this.auditStore = auditStore;
-    this.stamp = null;
-    this.last = null;
+    this.preparing = null;
+  }
+
+  // Await this before read(). It does the long part, such as the first reading, in short steps, and the router serves
+  // others in between. It only saves time: read() finds the same without it.
+  prepare(nowMs = Date.now()) {
+    this.preparing ||= this.#prepare(nowMs).finally(() => (this.preparing = null));
+    return this.preparing;
+  }
+
+  async #prepare(nowMs) {
+    if (typeof this.auditStore.readAhead !== "function") return;
+    const steps = new ShortSteps();
+    await this.auditStore.readAhead({ sinceMs: nowMs - WINDOWS.at(-1).ms, steps });
+    for (const _ of blocksOf(requestsOf(this.read(nowMs).records))) if (steps.isOver()) await steps.next();
   }
 
   read(nowMs = Date.now()) {
-    const file = this.auditStore.auditFilePath;
-    const stamp = file
-      ? [file, `${file}.1`].map((f) => {
-          const st = fs.statSync(f, { throwIfNoEntry: false });
-          return st ? `${st.ino}:${st.size}:${st.mtimeMs}` : "none";
-        }).join("|")
-      : null;
-    if (stamp === null || stamp !== this.stamp) {
-      this.last = readAuditWindow(this.auditStore, nowMs);
-      this.stamp = stamp;
-    }
-    const sinceMs = nowMs - WINDOWS.at(-1).ms;
-    return { ...this.last, records: this.last.records.filter((r) => recordMs(r) >= sinceMs) };
+    return readAuditWindow(this.auditStore, nowMs);
   }
 }
 
@@ -237,40 +386,25 @@ export function summarizeWindow(records, { id, label, sinceMs, coverage, provide
   const answered = inWindow.filter((r) => r.status === "ok");
   const statusCount = (s) => inWindow.filter((r) => r.status === s).length;
 
+  const sums = sumUp(inWindow);
+  const models = [...sums.models.values()];
   const providers = new Map();
-  const models = new Map();
-  for (const r of answered) {
-    if (!r.providerId) continue;
-    providers.set(r.providerId, (providers.get(r.providerId) || 0) + 1);
-    const key = `${r.providerId}/${r.modelId}`;
-    if (!models.has(key)) models.set(key, { providerId: r.providerId, modelId: r.modelId, latencies: [], trainsOnData: Boolean(r.trainsOnData) });
-    models.get(key).latencies.push(r.latencyMs);
-  }
+  for (const m of models) providers.set(m.providerId, (providers.get(m.providerId) || 0) + m.latencies.length);
 
-  const byRole = {};
-  for (const r of inWindow) (byRole[roleOfAgent(r.agent, r.job)] ||= []).push(r);
   const roles = [...CREW, ...OTHER_SENDERS].map((role) => {
-    const mine = byRole[role.id] || [];
-    const ok = mine.filter((r) => r.status === "ok");
-    const used = new Map();
-    for (const r of ok) {
-      const key = `${r.providerId}/${r.modelId}`;
-      if (!used.has(key)) used.set(key, []);
-      used.get(key).push(r.latencyMs);
-    }
+    const { requests, models: used, tokensIn, tokensOut } = sums.roles.get(role.id) || { requests: 0, models: new Map(), tokensIn: [], tokensOut: [] };
     const modelsUsed = [...used]
       .map(([model, lat]) => ({ model, requests: lat.length, medianWaitMs: median(lat) }))
       .sort((a, b) => b.requests - a.requests || a.model.localeCompare(b.model));
-    const tokens = ok.map((r) => r.tokensIn).filter((n) => n > 0);
     return {
       id: role.id,
-      requests: mine.length,
-      answered: ok.length,
+      requests,
+      answered: modelsUsed.reduce((n, m) => n + m.requests, 0),
       models: modelsUsed,
-      tokensInMedian: median(tokens),
-      tokensInP90: percentile(tokens, 0.9),
-      tokensOutMedian: median(ok.map((r) => r.tokensOut).filter((n) => n > 0)),
-      tokensIn: tokens,
+      tokensInMedian: median(tokensIn),
+      tokensInP90: percentile(tokensIn, 0.9),
+      tokensOutMedian: median(tokensOut),
+      tokensIn,
     };
   });
 
@@ -293,12 +427,12 @@ export function summarizeWindow(records, { id, label, sinceMs, coverage, provide
     byProvider: [...providers]
       .map(([pid, n]) => ({ id: pid, name: providerNames[pid] || pid, requests: n, sharePct: (n / answered.length) * 100 }))
       .sort((a, b) => b.requests - a.requests || a.id.localeCompare(b.id)),
-    byModel: [...models.values()]
+    byModel: models
       .map(({ latencies, ...m }) => ({ ...m, requests: latencies.length, medianWaitMs: median(latencies) }))
       .sort((a, b) => b.requests - a.requests),
     roles,
-    skips: groupSkips(inWindow),
-    leftOut: leftOutFields(inWindow),
+    skips: groupSkips(inWindow, sums),
+    leftOut: leftOutFields(sums),
     latest: inWindow.slice(-12).reverse().map(requestRow),
     unanswered: unanswered.slice(-50).reverse().map(requestRow),
     unansweredTotal: unanswered.length,
@@ -306,17 +440,9 @@ export function summarizeWindow(records, { id, label, sinceMs, coverage, provide
 }
 
 // Which fields of the requests a provider did not get, and in how many requests each; most often first.
-function leftOutFields(records) {
-  const counts = new Map();
-  let requests = 0;
-  for (const r of records) {
-    if (!Array.isArray(r.droppedFields) || r.droppedFields.length === 0) continue;
-    requests += 1;
-    // The same key in every message of a long conversation is one field: messages[3].x and messages[5].x.
-    for (const name of new Set(r.droppedFields.map((f) => String(f).replace(/\[\d+\]/g, "[]")))) counts.set(name, (counts.get(name) || 0) + 1);
-  }
-  const fields = [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  return { requests, total: fields.length, fields: fields.slice(0, 5) };
+function leftOutFields({ leftOut, leftOutRequests }) {
+  const fields = [...leftOut].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return { requests: leftOutRequests, total: fields.length, fields: fields.slice(0, 5) };
 }
 
 function requestRow(r) {
@@ -531,11 +657,10 @@ const stageRows = (tested) =>
 // Which model really answered the role's requests since the operator chose one.
 function choiceUse(records, roleId, choice) {
   const sinceMs = Date.parse(choice.setAt || "");
-  const mine = records.filter((r) => r.status === "ok" && !(recordMs(r) < sinceMs) && roleOfAgent(r.agent, r.job) === roleId);
-  const counts = new Map();
-  for (const r of mine) counts.set(`${r.providerId}/${r.modelId}`, (counts.get(`${r.providerId}/${r.modelId}`) || 0) + 1);
+  const role = sumUp(requestsOf(Number.isFinite(sinceMs) ? recordsSince(records, sinceMs) : records)).roles.get(roleId);
+  const counts = new Map([...(role ? role.models : [])].map(([model, latencies]) => [model, latencies.length]));
   const top = [...counts].sort((a, b) => b[1] - a[1])[0] || null;
-  return { answered: mine.length, byChoice: counts.get(choice.model) || 0, mostUsed: top ? top[0] : null };
+  return { answered: [...counts.values()].reduce((n, c) => n + c, 0), byChoice: counts.get(choice.model) || 0, mostUsed: top ? top[0] : null };
 }
 
 function modelFacts(compositeId, { catalogue, scores, cards }) {
@@ -748,13 +873,14 @@ export function refusalText(card) {
 
 // ---------------------------------------------------------------- the whole payload
 
+// audit: what readAuditWindow() returns, its records in the order of time.
 export function buildCockpitPayload({ status, ledgerProviders, audit, choices, scores, isRetired, inflight = [], nowMs = Date.now() }) {
   const catalogue = listAllAllowlistedModels();
   const providerNames = Object.fromEntries(status.providers.map((p) => [p.id, shortName(p)]));
   const windows = {};
   for (const w of WINDOWS) {
     const sinceMs = nowMs - w.ms;
-    windows[w.id] = summarizeWindow(audit.records, {
+    windows[w.id] = summarizeWindow(recordsSince(audit.records, sinceMs), {
       ...w,
       sinceMs,
       coverage: windowCoverage({ ...audit, sinceMs }),
