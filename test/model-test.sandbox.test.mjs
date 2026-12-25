@@ -484,7 +484,8 @@ const quick = { ...fx("build"), limits: { ...fx("build").limits, seconds_page_re
 
 test("real Chrome: navigation, window.open and requests to another port of 127.0.0.1 are refused and recorded", { skip: !chrome && "no headless Chrome here" }, async () => {
   const srv = await listener();
-  const profiles = () => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX)).length;
+  const pageLoads = (page) => pointsOf(scoreBuild({ parsed: { missing: [], unknown: [], formatFollowed: true }, html: [], tsc: { ok: true }, bundle: { ok: true }, cargo: { ok: true }, wasm: { ok: false, errors: "x" }, sizes: {}, page }, fx("build")), "page_loads");
+  const profiles = () => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
   const before = profiles();
   try {
     const cases = [
@@ -497,17 +498,18 @@ test("real Chrome: navigation, window.open and requests to another port of 127.0
       // an image the page's own policy already blocks never reaches Chrome's network: recorded as outside
       assert.ok([...page.refused, ...page.outside].some((r) => refused.test(r)), `${script}: ${JSON.stringify(page)}`);
       assert.doesNotMatch(page.text, /OUTSIDE PAGE REACHED/);
-      const r = scoreBuild({ parsed: { missing: [], unknown: [], formatFollowed: true }, html: [], tsc: { ok: true }, bundle: { ok: true }, cargo: { ok: true }, wasm: { ok: false, errors: "x" }, sizes: {}, page }, fx("build"));
-      assert.equal(pointsOf(r, "page_loads"), 0, script);
+      assert.equal(pageLoads(page), 0, script);
     }
     const meta = await checkPage(pageFolder("", `<meta http-equiv="refresh" content="0;url=http://127.0.0.1:${srv.port}/meta">`), quick, { chrome });
     assert.ok(meta.refused.some((r) => /\/meta$/.test(r)), JSON.stringify(meta.refused));
-    assert.match(meta.loadError || "", /leave its own address/);
+    // on a busy host the time to load may be up first, and is then the error that is named
+    assert.match(meta.loadError || "", /leave its own address|did not finish loading within 3 s/);
+    assert.equal(pageLoads(meta), 0, "either way it does not count as loading");
     assert.deepEqual(srv.hits, [], "nothing reached the listener");
   } finally {
     await srv.close();
   }
-  assert.equal(profiles(), before, "no Chrome profile folder left behind");
+  assert.deepEqual(profiles().filter((n) => !before.includes(n)), [], "no Chrome profile folder left behind");
 });
 
 test("build: a page that loads clean but asked for something outside its address does not count as loading", () => {
@@ -525,7 +527,10 @@ test("build: a page that loads clean but asked for something outside its address
 
 test("Chrome: a closed browser leaves no profile folder; old ones of this module are cleared, nothing else", { skip: !chrome && "no headless Chrome here" }, async () => {
   const b = await launchBrowser({ chrome });
-  const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
+  // this browser's own folder, the one its command line names: others may come and go beside it
+  const command = fs.readFileSync(`/proc/${b.pid}/cmdline`, "utf8");
+  const profile = fs.readdirSync(os.tmpdir()).find((n) => n.startsWith(PROFILE_PREFIX) && command.includes(n));
+  assert.ok(profile, command);
   const page = await b.newPage({ origin: "http://127.0.0.1:1" });
   await page.evaluate("1 + 1");
   const group = () => inGroup(b.pid);
@@ -536,8 +541,7 @@ test("Chrome: a closed browser leaves no profile folder; old ones of this module
   assert.equal(alive(b.pid), false, "Chrome has exited");
   for (let i = 0; i < 30 && group().length; i += 1) await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(group(), [], "no helper of Chrome left");
-  const after_ = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(PROFILE_PREFIX));
-  assert.equal(after_.length, before.length - 1);
+  assert.equal(fs.existsSync(path.join(os.tmpdir(), profile)), false, "its profile folder is gone");
   const dir = tmp("stale");
   const old = path.join(dir, `${PROFILE_PREFIX}old`);
   const fresh = path.join(dir, `${PROFILE_PREFIX}fresh`);
@@ -1080,15 +1084,36 @@ test("real Chrome and ffmpeg: a render that stays too slow though the page does 
 
 test("real Chrome and ffmpeg: a page that never ends a frame is stopped, and judged by the processor time it had", { skip: noVideo }, async () => {
   const { checks } = await videoRun(twoScenes, withSeek("for (;;);"), { frameMs: 700 });
-  const m = /frame 0 took more than the 0\.7 s a frame may take, 3 times; the page itself worked for (\d+)% of that time; other programs used (\d+)% of the processors/.exec(checks.render.loadError);
-  assert.ok(m, checks.render.loadError);
-  const [share, others] = m.slice(1).map(Number);
-  assert.ok(share > 5 && share <= 110, `${share}%: the page's own work is measured`);
-  // on a busy host the page may not have had the processor; at the thresholds rounding decides
-  if (share !== 80 && others !== 10) {
-    assert.equal(videoToolProblem(checks) === null, share > 80 && others < 10, m[0]);
-    assert.equal(Boolean(checks.slow_page), share > 80 && others < 10, "a page that is to blame is named as slow");
+  assert.match(checks.render.loadError, /^while rendering frame 0: frame 0 took/);
+  // stopped, and measured, once at frame 0 and again at the middle of each scene
+  const stops = [checks.render.loadError, ...checks.render.mids.map((m) => m.error)].map((error) => {
+    const m = /took more than the 0\.7 s a frame may take, 3 times; the page itself worked for (\d+)% of that time; other programs used (\d+)% of the processors/.exec(error);
+    assert.ok(m, error);
+    return { share: Number(m[1]), others: Number(m[2]), error };
+  });
+  assert.equal(stops.length, 3);
+  // The system's own count of processor time can run ahead of the clock: under WSL 2 a plain
+  // busy loop, without Chrome, reads up to 112%. The work of all three tries set against the
+  // time of the two that are measured would read 150%.
+  for (const { share, error } of stops) assert.ok(share > 5 && share < 130, `the page's own work is measured: ${error}`);
+  // The page is to blame only if every one of them says so: on a busy host it may not have
+  // had the processor, and one busy moment is enough to set the render aside. At the
+  // thresholds rounding decides.
+  if (stops.every(({ share, others }) => share !== 80 && others !== 10)) {
+    const blamed = stops.every(({ share, others }) => share > 80 && others < 10);
+    const said = JSON.stringify(stops);
+    assert.equal(videoToolProblem(checks) === null, blamed, said);
+    assert.equal(Boolean(checks.slow_page), blamed, `a page that is to blame is named as slow: ${said}`);
   }
+});
+
+test("video: a page is blamed as slow only if no part of its render was slow on a busy host", async () => {
+  const answer = `${block("storyboard.json", JSON.stringify(twoScenes))}\n\n${block("video.html", fakePage(""))}`;
+  const checked = (render) => checkVideo(answer, VIDEO, { workDir: tmp("blame"), render: async () => ({ mids: [], ...render }) });
+  const blamed = await checked({ slowPage: "frame 0", tooSlow: null });
+  assert.deepEqual([blamed.slow_page, videoToolProblem(blamed)], ["frame 0", null]);
+  const mixed = await checked({ slowPage: "frame 0", tooSlow: "the middle of scene one", hostFree: false });
+  assert.deepEqual([mixed.slow_page, videoToolProblem(mixed)], [undefined, "the host was too busy: the middle of scene one"]);
 });
 
 test("real Chrome: a script that Chrome stops is named as a time limit; an error of the page is not", { skip: !chrome && "no headless Chrome here" }, async () => {
