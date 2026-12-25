@@ -54,18 +54,41 @@ export const usageOf = (part) =>
 
 // Reads an answer that arrived whole, whatever its form is: JSON on one line or many, or a stream.
 export function readWholeAnswer(text, options) {
-  const meter = new StreamMeter({ ...options, maxHeldBytes: Infinity });
-  meter.push(Buffer.from(text));
-  meter.end();
+  const meter = new StreamMeter({ ...options, maxHeldBytes: Infinity, countLater: true });
+  let answer = null;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    // A stream, or cut: read line by line below.
+  }
+  if (answer && typeof answer === "object") {
+    meter.readJson(answer);
+  } else {
+    meter.push(Buffer.from(text));
+    meter.end();
+  }
   return meter;
+}
+
+// Whether the arguments of a tool call are one whole JSON text. A cut object can never be read as one, a number can.
+function isWholeCall({ pieces }) {
+  try {
+    const args = JSON.parse(pieces.join(""));
+    return Boolean(args) && typeof args === "object";
+  } catch {
+    return false;
+  }
 }
 
 // Reads a stream on its way to the client. push() and end() return the bytes to pass on.
 export class StreamMeter {
   // dropUsagePart: the router asked for the usage part, the client did not, so the client does not get it.
   // byok: see reportedChargeUsd().
-  constructor({ dropUsagePart = false, byok = false, maxHeldBytes = MAX_HELD_BYTES } = {}) {
+  // countLater: count the text only when textTokens is asked for. That takes long for a long answer, and most answers
+  // bring their own figures.
+  constructor({ dropUsagePart = false, byok = false, maxHeldBytes = MAX_HELD_BYTES, countLater = false } = {}) {
     this.maxHeldBytes = maxHeldBytes;
+    this.countLater = countLater;
     this.dropUsagePart = dropUsagePart;
     this.byok = byok;
     this.held = Buffer.alloc(0);
@@ -74,14 +97,18 @@ export class StreamMeter {
     this.dropBlankLine = false;
     this.usage = null; // { tokensIn, tokensOut, costUsd }
     this.chargedUsd = 0; // see reportedChargeUsd()
+    this.namedCostUsd = null; // the highest `cost` in any usage figures, also in ones without output tokens
     this.model = null; // the model that the answer names
     this.parts = 0; // since the last usage figures
-    this.textTokens = 0; // since the last usage figures
     // How the answer ended, see ending().
     this.done = false; // [DONE] came
     this.choices = new Map(); // index -> has a finish_reason
     this.hasOutput = false;
     this.hasError = false; // the provider reported an error inside the answer
+    this.hasNoChoice = false; // it has an empty list of choices, as for a request that the provider blocked
+    this.calls = new Map(); // index of a choice -> its tool calls, until it has a finish_reason
+    this.callLength = 0;
+    this.json = null; // the answer, when it is one JSON text
     this.isStream = false; // it has lines of an event stream
     this.isJson = false; // it is one JSON text, whole to its last brace
     this.isUnchecked = false; // too long to be read as one JSON text
@@ -92,22 +119,39 @@ export class StreamMeter {
   }
 
   // Call it after end(). A body can end properly although the answer in it is not whole (gfr-grk):
+  // "error": the provider says that it failed, whatever else came, or it sent one JSON text without any choice.
   // "whole": every choice has a finish_reason, or [DONE] came, or it is one whole JSON text with an answer in it.
   // "cut": it ended inside a line or a JSON text, or is neither a stream nor JSON.
   // "empty": the model wrote nothing.
   // "unmarked": a stream with text that just ends. It may be whole: some providers may never send an end marker.
   ending() {
-    const finished = [...this.choices.values()];
-    if (this.done || (finished.length > 0 && finished.every(Boolean))) return "whole";
+    if (this.hasError || (this.isJson && this.hasNoChoice && !this.hasOutput)) return "error";
+    if (this.#hasEndMark) return "whole";
     if (this.isUnchecked && !this.isStream) return "whole"; // nobody can say, so it is passed on as it is
     if (this.cutLine || !(this.isBlank || this.isStream || this.isJson)) return "cut";
     if (!this.hasOutput) return "empty";
     return this.isJson ? "whole" : "unmarked";
   }
 
-  // The part that tells the caller of an "unmarked" answer that it may be incomplete. "length" is the only standard
-  // finish_reason that says so, and a normal client keeps the text it has.
-  lengthPart() {
+  get #hasEndMark() {
+    const finished = [...this.choices.values()];
+    return this.done || (finished.length > 0 && finished.every(Boolean));
+  }
+
+  // A choice without a finish_reason has a tool call whose arguments are not whole.
+  get hasCutCall() {
+    return [...this.calls.values()].flat().some((call) => !isWholeCall(call));
+  }
+
+  // The part that tells the caller of a stream without an end mark that it may be incomplete; "" when it needs none.
+  // "length" is the only standard finish_reason that says so, and a normal client keeps the text it has. But some
+  // clients complete the arguments of a cut tool call and run it: only an error stops them.
+  endPart() {
+    if (!this.isStream || this.#hasEndMark) return "";
+    if (this.hasCutCall) {
+      const message = "The provider's answer ended without an end marker, and a tool call in it is incomplete. Do not run it.";
+      return `${this.gap}data: ${JSON.stringify({ error: { message, type: "upstream_error", code: "UPSTREAM_END_MISSING" } })}\n\n`;
+    }
     const open = [...this.choices].filter(([, finished]) => !finished).map(([index]) => index);
     const choices = (open.length > 0 ? open : [0]).map((index) => ({ index, delta: {}, finish_reason: "length" }));
     const { id = "chatcmpl-incomplete", created = Math.floor(Date.now() / 1000), model = "unknown" } = this.head;
@@ -144,7 +188,7 @@ export class StreamMeter {
   end() {
     const last = this.held;
     this.held = Buffer.alloc(0);
-    const nothingYet = !this.usage && this.textTokens === 0;
+    const nothingYet = !this.usage && this.#counted === 0 && this.#uncounted.length === 0;
     this.cutLine = last.length > 0 && this.#isCutLine(last);
     const keep = last.length > 0 && ((nothingYet && this.cutLine) || this.#keep(last));
     if (last.length > 0) this.gap = "\n\n";
@@ -174,13 +218,43 @@ export class StreamMeter {
     } finally {
       this.whole = null;
     }
+    this.readJson(answer);
+  }
+
+  // Reads an answer that is one JSON text. What its lines said, read one by one, does not count.
+  readJson(answer) {
     this.usage = null;
-    this.parts = 0;
-    this.textTokens = 0;
+    this.#forgetText();
+    this.isBlank = false;
     this.isJson = Boolean(answer) && typeof answer === "object";
-    if (this.isJson) this.cutLine = false;
-    this.hasOutput = false; // its lines, read one by one, were no output
+    if (this.isJson) {
+      this.cutLine = false;
+      this.json = answer;
+    }
+    this.hasOutput = false;
+    this.hasError = false;
+    this.hasNoChoice = false;
+    this.choices.clear();
     for (const part of [answer].flat()) if (part && typeof part === "object") this.#readPart(part);
+  }
+
+  #counted = 0; // tokens of the text since the last usage figures
+  #uncounted = []; // text that is not in #counted yet
+
+  get textTokens() {
+    for (const text of this.#uncounted.splice(0)) this.#counted += estimateTextTokens(text);
+    return this.#counted;
+  }
+
+  #count(text) {
+    if (this.countLater) this.#uncounted.push(text);
+    else this.#counted += estimateTextTokens(text);
+  }
+
+  #forgetText() {
+    this.parts = 0;
+    this.#counted = 0;
+    this.#uncounted = [];
   }
 
   // The usage figures plus whatever came after them. Every part is at least one token.
@@ -197,7 +271,7 @@ export class StreamMeter {
       this.dropBlankLine = false;
       return keep;
     }
-    this.dropBlankLine = this.#read(text) && this.dropUsagePart;
+    this.dropBlankLine = this.#read(text) && this.dropUsagePart && this.isStream; // a JSON text is no part of a stream
     return !this.dropBlankLine;
   }
 
@@ -218,7 +292,7 @@ export class StreamMeter {
       // Not a stream part: counted as text below.
     }
     if (!part || typeof part !== "object") {
-      this.textTokens += estimateTextTokens(data);
+      this.#count(data);
       this.hasOutput = true;
       return false;
     }
@@ -230,13 +304,16 @@ export class StreamMeter {
     const written = choices.map((c) => outputText(c?.delta ?? c?.message ?? { text: c?.text }));
     if (choices.length === 0 && typeof part.response === "string") written.push(part.response); // Cloudflare's own format
     this.parts += written.length;
-    for (const text of written) this.textTokens += estimateTextTokens(text);
+    for (const text of written) this.#count(text);
     if (written.some((text) => text !== "")) this.hasOutput = true;
-    if (part.error) this.hasError = true;
+    if (part.error || choices.some((c) => c?.error || c?.finish_reason === "error")) this.hasError = true;
+    if (Array.isArray(part.choices) && choices.length === 0) this.hasNoChoice = true;
     choices.forEach((c, i) => {
       const index = Number.isInteger(c?.index) ? c.index : i;
       const finished = typeof c?.finish_reason === "string" && c.finish_reason !== "";
       this.choices.set(index, finished || this.choices.get(index) === true);
+      if (this.choices.get(index)) this.calls.delete(index);
+      else this.#noteCalls(index, c?.delta ?? c?.message);
     });
     for (const key of ["id", "created", "model"]) if (part[key]) this.head[key] = part[key];
 
@@ -245,8 +322,32 @@ export class StreamMeter {
     if (!usage || typeof usage !== "object") return false;
     // Not in #takeUsage(): a cost counts also when it comes without new tokens, as for a search.
     this.chargedUsd = Math.max(this.chargedUsd, reportedChargeUsd(usage, { byok: this.byok }));
+    if (typeof usage.cost === "number" && usage.cost >= 0) this.namedCostUsd = Math.max(this.namedCostUsd ?? 0, usage.cost);
     this.#takeUsage(usage);
     return Array.isArray(part.choices) && written.length === 0;
+  }
+
+  // Collects the arguments of each tool call. A part belongs to the last call with its index, unless it brings a new
+  // id: some providers send several whole calls under one index, or none.
+  #noteCalls(choice, message) {
+    const parts = Array.isArray(message?.tool_calls) ? [...message.tool_calls] : [];
+    if (message?.function_call) parts.push({ index: "function_call", function: message.function_call });
+    if (parts.length === 0) return;
+    if (!this.calls.has(choice)) this.calls.set(choice, []);
+    const calls = this.calls.get(choice);
+    for (const part of parts) {
+      const at = part?.index ?? null;
+      const id = part?.id || null;
+      let call = calls.findLast((c) => (at === null || c.at === at) && (!id || !c.id || c.id === id));
+      if (!call) calls.push((call = { at, id, pieces: [] }));
+      call.id ??= id;
+      const made = part?.function ?? part?.custom;
+      const args = made?.arguments ?? made?.input ?? "";
+      const text = typeof args === "string" ? args : JSON.stringify(args);
+      this.callLength += text.length;
+      if (this.callLength > this.maxHeldBytes) call.pieces = null; // too long to be checked: counts as cut
+      call.pieces?.push(text);
+    }
   }
 
   #takeUsage(usage) {
@@ -260,7 +361,6 @@ export class StreamMeter {
       tokensOut,
       costUsd: typeof usage.cost === "number" && usage.cost >= 0 ? usage.cost : null,
     };
-    this.parts = 0;
-    this.textTokens = 0;
+    this.#forgetText();
   }
 }

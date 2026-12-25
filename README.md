@@ -119,11 +119,13 @@ An answer is whole when it has a `finish_reason` or `[DONE]`, or when it is one 
 | The provider's answer | The caller gets | Audit `errorCode` |
 |---|---|---|
 | Has text, then ends without an end marker | The text, then a part with `finish_reason: "length"` and no `[DONE]` | `UPSTREAM_END_MISSING` |
+| The same, but the arguments of a tool call in it are not whole JSON | The answer, then an error part, so that no client runs the cut call | `UPSTREAM_END_MISSING` |
+| Has an error in it, or is a JSON text with `choices: []` | That answer with HTTP 200; no other model is asked | `UPSTREAM_ERROR_IN_ANSWER` |
 | Is cut, or ends in the middle of a line | A broken connection (a reset for HTTP/1.0) | `UPSTREAM_STREAM_CUT` |
 | Is half a JSON text | HTTP 502 | `UPSTREAM_BODY_CUT` |
 | Is empty, and nothing was passed on yet | The answer of the next model | the next model's own entry, with `empty-answer` in its trail |
 
-A provider that never sends an end marker stays in use: `length` only says that its answer may be incomplete. A paid try is booked in each case.
+A provider that never sends an end marker stays in use: `length` only says that its answer may be incomplete. An answer with only an error rests no model, because the request may be at fault. A paid try is booked in each case, at the cost that the provider names, or else at an estimate.
 
 ### Audit counts over a time window
 

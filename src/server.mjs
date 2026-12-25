@@ -124,8 +124,8 @@ async function* markEnd(body, res, isAnswer) {
     for await (const chunk of body) yield meter.push(chunk);
     meter.end();
     const ending = isAnswer ? meter.ending() : "whole";
-    if (ending === "unmarked") yield Buffer.from(meter.lengthPart());
-    if (ending === "cut" || (ending === "empty" && !meter.hasError)) throw new Error(`the local answer is ${ending}`);
+    if (ending === "unmarked" || ending === "error") yield Buffer.from(meter.endPart());
+    if (ending === "cut" || ending === "empty") throw new Error(`the local answer is ${ending}`);
   } catch (err) {
     breakOff(res);
     throw err;

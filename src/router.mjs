@@ -206,7 +206,8 @@ const MAX_UNREAD_BYTES = 4 * 1024 * 1024;
 const UNBROKEN = {
   UPSTREAM_EMPTY_ANSWER: "sent an empty answer; the next model was asked.",
   UPSTREAM_END_MISSING:
-    "ended its answer without finish_reason or [DONE], so it may be incomplete; the client got it with finish_reason length.",
+    "ended its answer without finish_reason or [DONE], so it may be incomplete; the client got it with finish_reason length, or with an error part when a tool call in it is cut.",
+  UPSTREAM_ERROR_IN_ANSWER: "answered with HTTP 200, but with an error or without any choice in it; the client got that answer.",
 };
 
 // Resolves when the client has taken everything, or has left.
@@ -1243,19 +1244,20 @@ export async function handleChatCompletions({
       const reported = meter?.usage ?? null;
       // OpenRouter finishes a request that is not streamed, and bills all of it, also when nobody waits for the answer
       // (https://openrouter.ai/docs/api/reference/streaming). What it wrote is not known: count the output limit.
-      const billedInFull = isPaid && !isStream && mayHaveWorked && !reported;
+      // The cost that it names is the whole cost, unless text came after it or without token figures (gfr-grk).
+      const namedUsd = meter?.namedCostUsd ?? null;
+      const isCostKnown = namedUsd !== null && (reported ? reported.costUsd !== null : !meter.hasOutput || meter.isJson);
+      const billedInFull = isPaid && !isStream && mayHaveWorked && !reported && !isCostKnown;
       const tokensIn =
         reported?.tokensIn ||
         (isCf ? mostCloudflareTokensIn(model, wholeSize.bytes) : billedInFull ? wholeSize.tokensIn : estInTokens);
       let tokensOut = billedInFull ? wholeSize.tokensOut : meter?.tokensOut ?? 0;
       // Cloudflare stops at the output limit, so a count of the text above it is an overcount.
       if (isCf && !reported) tokensOut = Math.min(tokensOut, wholeSize.tokensOut);
-      return {
-        tokensIn,
-        tokensOut,
-        neurons: isCf ? estimateCloudflareNeurons(model, tokensIn, tokensOut) : 0,
-        costUsd: isPaid ? (mayHaveWorked ? reported?.costUsd ?? estimatePaidCostUsd(model, tokensIn, tokensOut) : 0) : freeCharge(meter?.chargedUsd),
-      };
+      let costUsd = 0;
+      if (!isPaid) costUsd = freeCharge(meter?.chargedUsd);
+      else if (mayHaveWorked) costUsd = isCostKnown ? namedUsd : Math.max(namedUsd ?? 0, estimatePaidCostUsd(model, tokensIn, tokensOut));
+      return { tokensIn, tokensOut, neurons: isCf ? estimateCloudflareNeurons(model, tokensIn, tokensOut) : 0, costUsd };
     };
     const chargeOptions = { byok: provider.id === "openrouter" };
     // What a free answer cost after all. One from the gateway's cache repeats the figures of an older answer.
@@ -1366,12 +1368,12 @@ export async function handleChatCompletions({
       return costUsd;
     };
     // Ends a request whose answer broke off. Only a provider fault counts as a failure of the provider.
-    const endBroken = (broken, close = () => breakOff(res)) => {
+    const endBroken = (broken) => {
       if (broken.errorCode !== "CLIENT_DISCONNECTED") {
         ledger.markCooldown(provider.id, model.id, 30, broken.reason);
       }
       recordBroken(broken);
-      close();
+      breakOff(res);
     };
     // Nothing came, and the caller has nothing yet: the model rests and the next one is asked.
     const noteEmpty = (meter, useGateway) => {
@@ -1381,7 +1383,18 @@ export async function handleChatCompletions({
     };
     // A model that never sends an end marker stays usable: it does not rest, and the caller has the text.
     const recordUnmarked = (meter, useGateway) =>
-      recordBroken({ errorCode: "UPSTREAM_END_MISSING", reason: "incomplete(no-end-marker)", meter, useGateway });
+      recordBroken({
+        errorCode: "UPSTREAM_END_MISSING",
+        reason: `incomplete(${meter.hasCutCall ? "cut-tool-call" : "no-end-marker"})`,
+        meter,
+        useGateway,
+      });
+    // The provider answered that it failed, and the caller gets what it said. When it had written nothing, the request
+    // itself may be at fault, so the model does not rest: repeats of one bad request would empty the ring for everybody.
+    const recordErrorAnswer = (meter, useGateway) => {
+      if (meter.hasOutput) ledger.markCooldown(provider.id, model.id, 30, "error-in-answer");
+      return recordBroken({ errorCode: "UPSTREAM_ERROR_IN_ANSWER", reason: "error-in-answer", meter, useGateway });
+    };
     // The whole body of an answer that is not streamed; null when the client has left, and then all is done.
     const readWholeBody = async (upstreamResp, useGateway) => {
       try {
@@ -1874,9 +1887,10 @@ export async function handleChatCompletions({
             noteEmpty(meter, useGateway);
             break;
           }
-          if (ending !== "whole" && meter.hasError) {
+          if (ending === "error") {
             // The caller has the provider's own error, so its connection need not break.
-            endBroken({ errorCode: "UPSTREAM_STREAM_CUT", reason: "stream-error", meter, useGateway }, () => res.end(meter.isStream ? meter.lengthPart() : ""));
+            recordErrorAnswer(meter, useGateway);
+            res.end(meter.endPart());
             return;
           }
           if (ending === "cut" || ending === "empty") {
@@ -1886,7 +1900,7 @@ export async function handleChatCompletions({
           }
           if (ending === "unmarked") {
             recordUnmarked(meter, useGateway);
-            res.end(meter.lengthPart());
+            res.end(meter.endPart());
             return;
           }
           bodyArrived = true;
@@ -1956,11 +1970,12 @@ export async function handleChatCompletions({
           recordBroken({ errorCode: "UPSTREAM_BODY_CUT", reason: "body-cut(no-whole-json)", meter: whole, useGateway });
           throw Object.assign(new Error(`${actualComposite} broke off its answer.`), { statusCode: 502, code: "UPSTREAM_BODY_CUT" });
         }
-        if (ending === "unmarked") {
-          const costUsd = recordUnmarked(whole, useGateway);
+        if (ending === "unmarked" || ending === "error") {
+          // An error stays an HTTP 200, as the provider sent it: many clients repeat a 5xx on their own, and pay again.
+          const costUsd = (ending === "error" ? recordErrorAnswer : recordUnmarked)(whole, useGateway);
           commonOutHeaders["x-gc-cost-usd"] = (errorCostUsd + costUsd).toFixed(6);
           res.writeHead(200, { "content-type": "application/json", ...commonOutHeaders });
-          res.end(rawText + whole.lengthPart());
+          res.end(rawText + whole.endPart());
           return;
         }
         bodyArrived = true;
@@ -1970,30 +1985,30 @@ export async function handleChatCompletions({
         let reportedCostUsd = null;
         let chargedUsd = 0;
         let answeredBy = null;
-        try {
-          const parsed = JSON.parse(rawText);
-          answeredBy = parsed?.model;
+        if (whole.json) {
+          const parsed = whole.json;
+          answeredBy = parsed.model;
           chargedUsd = freeCharge(reportedChargeUsd(usageOf(parsed), chargeOptions));
-          if (parsed && parsed.usage) {
+          if (parsed.usage) {
             tokensIn = Number(parsed.usage.prompt_tokens) || tokensIn;
             tokensOut = Number(parsed.usage.completion_tokens) || tokensOut;
             if (typeof parsed.usage.cost === "number" && parsed.usage.cost >= 0) {
               reportedCostUsd = parsed.usage.cost;
             }
           }
-        } catch {
+        } else {
           // A stream, although none was asked for: its figures count too. Anything else keeps the estimates.
           answeredBy = whole.model;
           chargedUsd = freeCharge(whole.chargedUsd);
           tokensIn = whole.usage?.tokensIn || tokensIn;
           tokensOut = whole.usage?.tokensOut || tokensOut;
-          reportedCostUsd = whole.usage?.costUsd ?? null;
+          if (typeof whole.usage?.costUsd === "number") reportedCostUsd = whole.namedCostUsd;
         }
 
         const actualCostUsd = isPaid
           ? reportedCostUsd !== null
             ? reportedCostUsd
-            : estimatePaidCostUsd(model, tokensIn, tokensOut)
+            : Math.max(whole.namedCostUsd ?? 0, estimatePaidCostUsd(model, tokensIn, tokensOut))
           : chargedUsd;
         const finalRationale = buildRoutingRationale({
           effectiveTolerance,
