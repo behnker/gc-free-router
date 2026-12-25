@@ -619,7 +619,7 @@ export async function handleChatCompletions({
     };
   };
 
-  let audited = false; // the request has its last line; a line about one attempt is not that
+  let audited = false; // the request has its last line; a line about one attempt (attemptOnly) is not that
   const recordAudit = (fields, { last = true } = {}) => {
     if (last) audited = true;
     if (!auditStore) return;
@@ -633,6 +633,7 @@ export async function handleChatCompletions({
       tolerance: effectiveTolerance,
       latencyMs: Date.now() - startedAtMs,
       preference: preferenceNote(fields.status === "ok" ? `${fields.providerId}/${fields.modelId}` : null),
+      attemptOnly: !last,
       ...fields,
     });
   };
@@ -1311,8 +1312,8 @@ export async function handleChatCompletions({
         costUsd,
         failoverTrail,
         rationale: `${actualComposite} did not answer in time. Booked at ${
-          isStream ? "the price of its input" : "the most it may cost"
-        }, because the provider may bill it all the same.`,
+          isStream ? "its input" : "its input and its whole output limit"
+        }, estimated at 4 bytes a token, because the provider may bill it all the same.`,
       }, { last: false });
       return `(unfinished-$${costUsd}-booked)`;
     };
@@ -1350,7 +1351,7 @@ export async function handleChatCompletions({
         rationale:
           (byClient
             ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.${
-                costUsd > 0 && !isStream ? " Booked at the most it may cost: the provider bills it in full." : ""
+                costUsd > 0 && !isStream ? " Booked at its input and its whole output limit, estimated at 4 bytes a token: the provider bills it in full." : ""
               }`
             : errorCode === "UPSTREAM_BODY_CUT"
               ? `${actualComposite} broke off its answer (${reason}); the client got an error.`
@@ -1782,7 +1783,7 @@ export async function handleChatCompletions({
           "x-gc-attempts": String(networkAttempts),
           "x-gc-via-cf-gateway": useGateway ? "true" : "false",
           "x-gc-cache-hit": cacheHit ? "true" : "false",
-          "x-gc-cost-usd": "0.000000",
+          "x-gc-cost-usd": errorCostUsd.toFixed(6), // so far: a stream's own cost is known after its headers
         };
         if (dropped.length > 0) {
           commonOutHeaders["x-gc-dropped-fields"] = dropped.join(", ").slice(0, 512);
@@ -1947,7 +1948,7 @@ export async function handleChatCompletions({
           actualCostUsd,
           failoverTrail,
         }) + spreadSuffix + stopIfCharged(actualCostUsd, answeredBy);
-        commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
+        commonOutHeaders["x-gc-cost-usd"] = (errorCostUsd + actualCostUsd).toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
         const actualNeurons =

@@ -4634,7 +4634,7 @@ test("170. A paid JSON request that nobody waits for is booked in full; one that
   for (const [name, behaviour] of [["before the answer", { silent: true }], ["during the body", { stall: true }]]) {
     const cost = await run(behaviour, leave({ max_tokens: 8000 }));
     assert.ok(cost >= full && cost < full * 1.05, `${name}: ${cost} booked, ${full} in full`);
-    assert.match(rig.audit().at(-1).rationale, /bills it in full/);
+    assert.match(rig.audit().at(-1).rationale, /estimated at 4 bytes a token: the provider bills it in full/);
   }
   const cut = await run({ cut: true }, () => rig.ask("gc-paid-budget", { tokens: 1000, body: { max_tokens: 8000 } }));
   assert.ok(cut >= full && cut < full * 1.05, `body cut by the provider: ${cut}`);
@@ -7536,7 +7536,8 @@ test("174. R1: a paid request that runs out of time is booked like an abandoned 
     assert.ok(cost >= full && cost < full * 1.05, `${name}: ${cost} booked, ${full} in full`);
     assert.equal(Number(resp.headers.get("x-gc-cost-usd")), Number(cost.toFixed(6)), name);
     assert.deepEqual([lines[0].errorCode, lines[0].tier, lines.length], ["UPSTREAM_UNFINISHED", "paid-api", 2], name);
-    assert.match(lines[0].rationale, /most it may cost/);
+    assert.match(lines[0].rationale, /Booked at its input and its whole output limit, estimated at 4 bytes a token,/);
+    assert.doesNotMatch(lines[0].rationale, /most it may cost/, "dense text can cost more (gfr-4y7)");
     if (name !== "408") assert.match(lines[1].failoverTrail.join(), /:(network-error|http-5\d4)\(unfinished-\$[\d.]+-booked\)/, name);
   }
   const streamed = await run({ silent: true }, { stream: true });
@@ -7858,6 +7859,69 @@ test("184. D2: what a stopped router held for paid requests is booked by the nex
   running.reservePaidUsd(1, { GC_PAID_DAILY_CAP_USD: "5" }, now);
   running.ensureCurrentUtcDay(now + 86400000);
   assert.deepEqual([running.state.paidCostUsdToday, running.reservedPaidUsd], [0, 1]);
+});
+
+test("185. D8: a try that cost money is no request of its own, and x-gc-cost-usd has its cost when a later model answers", async (t) => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const { summarizeWindow } = await import("../src/insights.mjs");
+  const usage = { prompt_tokens: 1000, completion_tokens: 100, cost: 0.02 };
+  const reportOf = (rig) => new AuditStore(path.join(path.dirname(rig.ledgerFile), "audit.jsonl")).query();
+  const near = (a, b, what) => assert.ok(Math.abs(a - b) < 2e-6, `${what}: ${a}, not ${b}`);
+  for (const stream of [false, true]) {
+    let n = 0;
+    const answer = stream ? { events: [...tokenParts(5), usagePart(1000, 100, { cost: 0.02 }), DONE] } : { usage };
+    const rig = await paidRig(t, 5, () => ((n += 1) === 1 ? { silent: true } : answer), { timeoutMs: 150 });
+    const r = await askRaw(rig, "gc-paid-budget", { stream, max_tokens: 8000 });
+    assert.deepEqual([r.status, rig.hits.length], [200, 2]);
+    const spent = rig.ledger.state.paidCostUsdToday;
+    const [first, last] = rig.audit();
+    assert.deepEqual([first.errorCode, first.attemptOnly, last.status, "attemptOnly" in last], ["UPSTREAM_UNFINISHED", true, "ok", false]);
+    near(first.costUsd + last.costUsd, spent, "the log");
+    // The headers of a stream leave before its answer: they have what was spent until then.
+    near(Number(r.headers.get("x-gc-cost-usd")), stream ? first.costUsd : spent, "x-gc-cost-usd");
+
+    const report = reportOf(rig);
+    assert.deepEqual([report.totalMatched, report.attemptLines, report.entries.length], [1, 1, 2]);
+    const [project] = report.byProject;
+    assert.deepEqual([project.requests, project.okRequests, project.blockedRequests], [1, 1, 0]);
+    near(project.costUsd, spent, "the project");
+    assert.equal(report.byJob[0].requests, 1);
+    const timedOut = report.byModel.find((m) => m.model === first.compositeModel);
+    assert.deepEqual([timedOut.requests, timedOut.avgLatencyMs, timedOut.costUsd], [0, 0, first.costUsd]);
+
+    const nowMs = Date.now();
+    const w = summarizeWindow(rig.audit(), { id: "1h", label: "", sinceMs: nowMs - 3600000, coverage: {} });
+    assert.deepEqual([w.requests, w.answered, w.failed, w.answeredPct, w.unansweredTotal, w.latest.length], [1, 1, 0, 100, 0, 1]);
+    near(w.costUsd, spent, "the window");
+  }
+
+  // The same for a free model that named a cost in an error, when another model then answers.
+  const text = JSON.stringify({ error: { message: "upstream failed", metadata: { usage: { cost: 0.02 } } } });
+  const free = await spreadRig(t, { keys: ["openrouter", "blockrun"], ovh: false, env: { GC_ROUTER_SPREAD: "0" }, behave: (p) => (p === "openrouter" ? { status: 500, text } : {}) });
+  const r = await askRaw(free, "gc-free-coding");
+  assert.equal(r.status, 200);
+  const lines = free.audit();
+  const tries = lines.filter((e) => e.attemptOnly);
+  assert.ok(tries.length > 0 && tries.every((e) => e.errorCode === "FREE_MODEL_CHARGED_MONEY"));
+  near(Number(r.headers.get("x-gc-cost-usd")), 0.02 * tries.length, "x-gc-cost-usd");
+  assert.deepEqual([reportOf(free).totalMatched, reportOf(free).attemptLines], [1, tries.length]);
+});
+
+test("186. D9: one record with a wrong old time at the start of the rotated file does not make a lossy window complete", async (t) => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const H = 3600 * 1000;
+  const now = Date.now();
+  const inside = (n) => Array.from({ length: n }, (_, i) => auditLine(now - 5 * H + i));
+  const coverage = (rotated, lines = inside(3)) => new AuditStore(auditFile(t, lines, rotated)).scan({ sinceMs: now - 24 * H }).coverage;
+
+  const one = coverage([auditLine(1000), ...inside(5)]);
+  assert.deepEqual([one.complete, one.reason, one.wholeLog], [false, "rotated", false]);
+  assert.match(one.note, /^Partial: /);
+  // A file that really goes back beyond the window has more than one such record.
+  const old = (n) => Array.from({ length: n }, (_, i) => auditLine(now - 48 * H + i));
+  assert.equal(coverage([...old(2), ...inside(5)]).complete, true);
+  // Without a rotated file nothing was lost, whatever the first record says.
+  assert.deepEqual([coverage(null, [auditLine(1000), ...inside(3)]).complete, coverage(null).wholeLog], [true, true]);
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {

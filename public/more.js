@@ -400,7 +400,7 @@
       try {
         const d = await getJson("/v1/audit?" + qs.toString());
         const entries = d.entries || [];
-        byId("audit-count").textContent = fmtNum(d.totalMatched) + " requests match. Showing the last " + fmtNum(entries.length) + ".";
+        byId("audit-count").textContent = fmtNum(d.totalMatched) + " requests match" + (d.attemptLines ? ", with " + fmtNum(d.attemptLines) + " more lines about a single try" : "") + ". Showing the last " + fmtNum(entries.length) + ".";
         byId("audit-projects-wrap").innerHTML = d.byProject && d.byProject.length
           ? '<div class="gc-table-wrap" tabindex="0" role="region" aria-label="By project"><table class="gc-table"><thead><tr><th>Project</th><th>Jobs</th><th>Requests</th><th>Tokens in / out</th><th>Models</th><th>Sent to providers that may train</th><th>Spent</th></tr></thead><tbody>' +
             d.byProject.map((p) => '<tr><td><button class="gc-btn gc-btn--ghost gc-btn--sm aud-project-link" type="button" data-project="' + esc(p.project) + '">' + esc(p.project) + '</button></td><td class="fr-num">' + fmtNum(p.jobsCount) + '</td><td class="fr-num">' + fmtNum(p.requests) + '</td><td class="fr-num">' + fmtNum(p.tokensIn) + " / " + fmtNum(p.tokensOut) + '</td><td class="fr-model">' + (p.modelsUsed || []).map(esc).join("<br>") + '</td><td class="fr-num">' + fmtNum(p.trainedOnDataRequests) + '</td><td class="fr-num">$' + Number(p.costUsd || 0).toFixed(4) + "</td></tr>").join("") + "</tbody></table></div>"

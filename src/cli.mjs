@@ -492,7 +492,8 @@ async function runAudit() {
     return;
   }
 
-  console.log(`=== freerouter audit (${report.totalMatched} matched records) ===`);
+  const tries = report.attemptLines > 0 ? `, and ${report.attemptLines} about a single try` : "";
+  console.log(`=== freerouter audit (${report.totalMatched} matched records${tries}) ===`);
   if (report.coverage && report.coverage.note) console.log(report.coverage.note);
   if (report.byProject.length > 0) {
     console.log("\nPER-PROJECT ROLLUP:");

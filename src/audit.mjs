@@ -15,6 +15,7 @@ const MAX_WINDOW_HOURS = 24 * 31;
 const DAY_MS = 24 * 3600 * 1000;
 const EARLIEST_SINCE_MS = Date.UTC(2020, 0, 1); // older than the router: seconds read as milliseconds are in 1970
 const OLDER_IN_A_ROW = 50; // a window ends after this many older records: a single one may just have a wrong time
+const OLDER_AT_THE_START = 2; // the log goes back beyond a window when it starts with this many older records
 
 // A record's time in ms: `atMs`, or `at` for records that lack it.
 function recordTimeMs(rec) {
@@ -48,7 +49,7 @@ function partialNote(reason, { maxLines, oldest }) {
     return `Partial: only the latest ${maxLines} audit records were read${from ? ` (back to ${from})` : ""}. Pass since= or hours= to count a whole time window.`;
   }
   if (reason === "rotated") {
-    return `Partial: older records of this window were rotated out of the audit log; the oldest kept is from ${from || "an unknown time"}.`;
+    return `Partial: older records of this window may have been rotated out of the audit log; the oldest kept is from ${from || "an unknown time"}.`;
   }
   return null;
 }
@@ -308,6 +309,8 @@ export class AuditStore {
       selection: record.selection || null,
       // Asked for, served by and why, when the project or the request has model preferences.
       preference: record.preference || null,
+      // One try of a request that has its own last line. It may have cost money, but it is not a request to count.
+      ...(record.attemptOnly ? { attemptOnly: true } : {}),
     };
 
     try {
@@ -389,12 +392,13 @@ export class AuditStore {
     //    or read the whole history without any rotated file (the log
     //    started inside the window). If a rotated file exists and even its
     //    oldest record is inside the window, older ones may have been
-    //    rotated away.
+    //    rotated away. One older record there proves nothing: its time may
+    //    be wrong (gfr-4y7).
     //  - no window: yes unless the line cap stopped the scan.
     let complete;
     let reason = null;
     if (windowed) {
-      complete = reachedBefore || !rotatedFileExists;
+      complete = older >= OLDER_AT_THE_START || !rotatedFileExists;
       if (!complete) reason = "rotated";
     } else {
       complete = !truncated;
@@ -479,7 +483,10 @@ export class AuditStore {
     const jobMap = new Map();
     const modelMap = new Map();
 
+    let attemptLines = 0;
     for (const e of matched) {
+      const isRequest = !e.attemptOnly;
+      if (!isRequest) attemptLines += 1;
       const pKey = e.project || "unassigned";
       if (!projMap.has(pKey)) {
         projMap.set(pKey, {
@@ -498,14 +505,16 @@ export class AuditStore {
         });
       }
       const pAgg = projMap.get(pKey);
-      pAgg.requests += 1;
-      if (e.status === "ok") pAgg.okRequests += 1;
-      else pAgg.blockedRequests += 1;
+      if (isRequest) {
+        pAgg.requests += 1;
+        if (e.status === "ok") pAgg.okRequests += 1;
+        else pAgg.blockedRequests += 1;
+        if (e.trainsOnData) pAgg.trainedOnDataRequests += 1;
+        else pAgg.zeroTrainRequests += 1;
+      }
       pAgg.tokensIn += e.tokensIn || 0;
       pAgg.tokensOut += e.tokensOut || 0;
       pAgg.costUsd = Number((pAgg.costUsd + (e.costUsd || 0)).toFixed(6));
-      if (e.trainsOnData) pAgg.trainedOnDataRequests += 1;
-      else pAgg.zeroTrainRequests += 1;
       if (e.compositeModel) pAgg.modelsUsed.add(e.compositeModel);
       if (e.job) pAgg.jobsSeen.add(e.job);
       if (e.at > pAgg.lastActiveAt) pAgg.lastActiveAt = e.at;
@@ -526,11 +535,11 @@ export class AuditStore {
         });
       }
       const jAgg = jobMap.get(jKey);
-      jAgg.requests += 1;
+      if (isRequest) jAgg.requests += 1;
       jAgg.tokensIn += e.tokensIn || 0;
       jAgg.tokensOut += e.tokensOut || 0;
       jAgg.costUsd = Number((jAgg.costUsd + (e.costUsd || 0)).toFixed(6));
-      if (e.trainsOnData) jAgg.trainedOnDataRequests += 1;
+      if (isRequest && e.trainsOnData) jAgg.trainedOnDataRequests += 1;
       if (e.compositeModel) jAgg.modelsUsed.add(e.compositeModel);
       if (e.at > jAgg.lastActiveAt) {
         jAgg.lastActiveAt = e.at;
@@ -552,12 +561,12 @@ export class AuditStore {
           });
         }
         const mAgg = modelMap.get(e.compositeModel);
-        mAgg.requests += 1;
+        if (isRequest) mAgg.requests += 1;
         mAgg.tokensIn += e.tokensIn || 0;
         mAgg.tokensOut += e.tokensOut || 0;
         mAgg.costUsd = Number((mAgg.costUsd + (e.costUsd || 0)).toFixed(6));
-        mAgg._latSum += e.latencyMs || 0;
-        mAgg.avgLatencyMs = Math.round(mAgg._latSum / mAgg.requests);
+        if (isRequest) mAgg._latSum += e.latencyMs || 0;
+        mAgg.avgLatencyMs = mAgg.requests > 0 ? Math.round(mAgg._latSum / mAgg.requests) : 0;
       }
     }
 
@@ -583,7 +592,8 @@ export class AuditStore {
       .sort((a, b) => b.requests - a.requests);
 
     return {
-      totalMatched: matched.length,
+      totalMatched: matched.length - attemptLines, // requests
+      attemptLines, // lines about one try of a request: their cost and tokens are in the sums, and they are in entries
       coverage,
       byProject,
       byJob,

@@ -120,6 +120,7 @@ Preferences never beat the privacy rule or the $0 rule: a private project cannot
 - Without a window it reads only the latest 5000 records (across rotation), as before.
 - Every response has a `coverage` object. `coverage.complete` is `false` when the count may be missing records, and `coverage.reason` says why: `scan_limit` (no window was given and older records were not read) or `rotated` (the log keeps one rotated file, and records of the window older than it are gone). `coverage.note` says the same in one plain sentence, and names damaged lines (`coverage.skippedLines`) that could not be counted; it is `null` when there is nothing to say.
 - `totalMatched` is the count; `entries` holds at most `limit` (≤ 1000) of the newest matches.
+- A try that cost money, or may have, has its own line in `entries` with `attemptOnly: true`. `attemptLines` counts these lines; `totalMatched` and the `requests` figures do not, but the cost and token sums include them.
 - A bad `hours` or `since` (also a time before 2020 or after tomorrow, such as seconds in place of milliseconds), or both at once, returns `400` with code `invalid_audit_window`.
 
 The CLI takes the same window: `node src/cli.mjs audit --hours 24 --project <rig>`.
