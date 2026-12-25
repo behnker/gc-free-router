@@ -229,7 +229,12 @@ test("cockpit: on random logs, a reading that kept its sums equals a full one, w
         write(line.slice(0, half));
         rest = line.slice(half);
       },
-      rotated: () => { write(""); fs.renameSync(file, `${file}.1`); add(1 + int(3)); },
+      rotated: () => {
+        fs.renameSync(file, `${file}.1`);
+        if (rest) fs.appendFileSync(`${file}.1`, rest);
+        rest = "";
+        add(1 + int(3));
+      },
       shortened: () => { write(""); fs.truncateSync(file, int(fs.statSync(file).size)); add(1); },
       "another file": () => { fs.writeFileSync(`${file}.new`, ""); fs.renameSync(`${file}.new`, file); rest = ""; add(int(300)); },
       "written anew": () => { fs.writeFileSync(file, ""); rest = ""; add(int(300)); },
@@ -260,6 +265,47 @@ test("cockpit: on random logs, a reading that kept its sums equals a full one, w
       assert.equal(payloadOf(reader.read(now), now, st, choices), payloadOf(full, now, st, choices), `seed ${seed}: ${steps.join(", ")}`);
     }
   }
+});
+
+test("cockpit: a window starts with the record at its very start, and records come in the order of their time", (t) => {
+  const file = logDir(t);
+  const since = NOW - 7 * 86400e3;
+  const times = [since - 2, since - 1, since, NOW - 5, NOW - 9, since + 1];
+  fs.writeFileSync(file, times.map((atMs) => `${JSON.stringify(record({ atMs }))}\n`).join(""));
+  const audit = readAuditWindow(new AuditStore(file), NOW);
+  assert.deepEqual(audit.records.map((r) => r.atMs), [since, since + 1, NOW - 9, NOW - 5]);
+  const whole = { auditFilePath: file, readAll: () => times.map((atMs) => record({ atMs })) };
+  assert.deepEqual(readAuditWindow(whole, NOW).records.map((r) => r.atMs), [since, since + 1, NOW - 9, NOW - 5]);
+});
+
+test("cockpit: a line that was half written when the log was rotated is read once, whole", (t) => {
+  const file = logDir(t);
+  const [a, b] = [NOW - 3, NOW - 2].map((atMs) => `${JSON.stringify(record({ atMs }))}\n`);
+  fs.writeFileSync(file, a + b.slice(0, 40));
+  const store = new AuditStore(file);
+  assert.deepEqual([store.scan().records.length, store.scan().coverage.skippedLines], [1, 1]);
+  fs.renameSync(file, `${file}.1`);
+  fs.appendFileSync(`${file}.1`, b.slice(40));
+  store.append(record({ atMs: NOW }));
+  const { records, coverage } = store.scan();
+  assert.deepEqual([records.map((r) => r.atMs), coverage.skippedLines], [[NOW - 3, NOW - 2, NOW], 0]);
+});
+
+test("cockpit: the page's request waits for the short steps before it reads", async (t) => {
+  const store = new AuditStore(logDir(t));
+  const order = [];
+  store.readAhead = async () => {
+    order.push("steps");
+    await new Promise((r) => setTimeout(r, 20));
+    order.push("steps done");
+  };
+  const scan = store.scan.bind(store);
+  store.scan = (o) => { order.push("read"); return scan(o); };
+  const { server } = createRouterServer({ envFilePath: `${store.auditFilePath}.env`, ledgerFilePath: path.join(path.dirname(store.auditFilePath), "ledger.json"), accountsCache: null, auditStore: store });
+  const port = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/cockpit`)).status, 200);
+  assert.deepEqual(order.slice(0, 3), ["steps", "steps done", "read"]);
 });
 
 test("cockpit: sums made of blocks are the sums of all records", () => {
@@ -329,15 +375,18 @@ test("cockpit: after one new request only that one is read and counted, also whe
   let looks = 0;
   const counted = (atMs) => Object.defineProperty(record({ atMs }), "failoverTrail", { get: () => { looks += 1; return []; } });
   const records = Array.from({ length: 5000 }, (_, i) => counted(NOW - 6 * 86400e3 + i * 100e3));
-  const read = () => {
+  const read = (nowMs = NOW) => {
     looks = 0;
-    payloadOf({ records: [...records], oldestMs: 0, wholeLog: true }, NOW);
+    payloadOf({ records: [...records], oldestMs: 0, wholeLog: true }, nowMs);
     return looks;
   };
   assert.ok(read() >= 5000);
   records.push(counted(NOW - 1));
   const again = read();
   assert.ok(again < 500, `${again} looks for one more record`);
+  // Time goes on: each window starts later, somewhere inside a block.
+  const later = read(NOW + 1.5 * 86400e3);
+  assert.ok(later < 700, `${later} looks a day later`);
 });
 
 test("cockpit: a long first reading lets other requests in between, and two readers share it", async (t) => {

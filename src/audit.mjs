@@ -367,7 +367,6 @@ export class AuditStore {
       for (let i = (lines || []).length - 1; i >= 0; i -= 1) {
         if (typeof lines[i] === "string") {
           if (steps.isOver()) await steps.next();
-          if (i >= lines.length) continue; // an unfinished last line was taken back
           if (typeof lines[i] === "string") lines[i] = parseLine(lines[i]);
         }
         older = lines[i].atMs < sinceMs ? older + 1 : 0;
