@@ -2698,6 +2698,12 @@ const until = async (cond) => {
   assert.ok(cond(), "condition not reached in time");
 };
 
+// rig.last is what the caller really got last; a failed test reports it. "fetch failed" alone does not say why.
+const noAnswer = (rig) => (err) => {
+  rig.last = `no answer: ${err.message}${err.cause ? ` (${err.cause.message || err.cause.code})` : ""}`;
+  throw err;
+};
+
 // behave(provider, model, body) may return { status, headers, usage, text, cut, hold }, or for an answer that
 // breaks off { cutAt: "headers" | "middle" }, { stall } (headers, then nothing), { silent } (nothing at all).
 // { events, ending } streams these strings, then ends, or breaks off ("cut") or goes quiet ("stall").
@@ -2791,6 +2797,7 @@ async function spreadRig(
   });
   const port = await startServer(router.server);
   t.after(async () => {
+    if (t.passed === false && rig.last) t.diagnostic(`last answer of the router on port ${port}: ${rig.last}`);
     router.server.closeAllConnections();
     mock.closeAllConnections();
     await Promise.all([stopServer(router.server), stopServer(mock)]);
@@ -2822,13 +2829,15 @@ async function spreadRig(
           messages: [{ role: "user", content: "x".repeat(tokens * 4) }, ...extra],
           ...body,
         }),
-      });
+      }).catch(noAnswer(rig));
+      rig.last = `HTTP ${resp.status}, the body did not arrive whole`;
       let text = "";
       const decoder = new TextDecoder();
       for await (const chunk of resp.body) {
         text += decoder.decode(chunk, { stream: true });
         rig.received = text;
       }
+      rig.last = `HTTP ${resp.status} ${text.slice(0, 1500)}`;
       return {
         status: resp.status,
         served: `${resp.headers.get("x-gc-provider")}/${resp.headers.get("x-gc-model")}`,
@@ -3984,11 +3993,14 @@ test("143. add-model and the custom models file take only models with a confirme
 
 // ---- Broken answers: the router process must survive each of these ----
 
-const askBroken = (rig, model, opts) =>
-  rig.ask(model, { stream: true, ...opts }).then(
-    () => assert.fail("a broken answer must not look complete"),
-    (err) => err
-  );
+// Only an answer that a provider began can break off: a router or provider out of reach is another fault.
+const askBroken = async (rig, model, opts) => {
+  const asked = rig.hits.length;
+  const err = await rig.ask(model, { stream: true, ...opts }).then(() => null, (e) => e);
+  assert.ok(rig.hits.length > asked, `no provider was asked: ${rig.last}`);
+  assert.ok(err, `a broken answer must not look complete: ${rig.last}`);
+  return err;
+};
 // Everything is given back, and the same process still answers.
 async function assertStillServing(rig, model) {
   await until(() => rig.ledger.inflight.size === 0);
@@ -5623,8 +5635,11 @@ test("120. N1: a connection to a forbidden port is refused and written down, als
     res.end("{}");
   });
   const port = await startServer(live);
-  t.after(() => stopServer(live));
-  forbidPort(port);
+  const allowAgain = forbidPort(port);
+  t.after(() => {
+    allowAgain();
+    return stopServer(live);
+  });
 
   await assert.rejects(fetch(`http://127.0.0.1:${port}/`), (err) => err.cause.code === "ERR_TEST_FORBIDDEN_PORT");
   await new Promise((resolve) => http.get({ host: "127.0.0.1", port }, resolve).on("error", resolve));
@@ -5640,6 +5655,19 @@ test("120. N1: a connection to a forbidden port is refused and written down, als
   // A script that would take the default port gets one on which nothing listens.
   const shown = execFileSync("bash", ["-c", "echo $GC_FREEROUTER_PORT"], { env, encoding: "utf8" }).trim();
   assert.ok(shown !== "" && shown !== "4010", shown);
+});
+
+test("187. After test 120 only port 4010 is forbidden: a later server that gets the same port can be reached", async (t) => {
+  assert.equal(process.env.GC_TEST_FORBIDDEN_PORTS, "4010");
+  const server = http.createServer((_req, res) => res.end("reached"));
+  const port = await startServer(server);
+  t.after(() => stopServer(server));
+  const allowAgain = forbidPort(port);
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`), (err) => err.cause.code === "ERR_TEST_FORBIDDEN_PORT");
+  allowAgain();
+  assert.equal(await (await fetch(`http://127.0.0.1:${port}/`)).text(), "reached");
+  forbidPort(4010)();
+  assert.equal(process.env.GC_TEST_FORBIDDEN_PORTS, "4010", "the router in use stays forbidden");
 });
 
 test("121. N2: no refusal by OVHcloud advises adding a key", async () => {
@@ -6432,8 +6460,10 @@ async function askRaw(rig, model, body = {}, headers = {}) {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify({ model, messages: [{ role: "user", content: "hello" }], ...body }),
-  });
+  }).catch(noAnswer(rig));
+  rig.last = `HTTP ${resp.status}, the body did not arrive whole`;
   const text = await resp.text();
+  rig.last = `HTTP ${resp.status} ${text.slice(0, 1500)}`;
   return { status: resp.status, headers: resp.headers, text, error: resp.ok ? null : JSON.parse(text).error };
 }
 const statusOf = async (rig) => (await fetch(`http://127.0.0.1:${rig.port}/v1/status`)).json();

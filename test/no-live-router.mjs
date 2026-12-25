@@ -26,8 +26,14 @@ if (!env.GC_FREEROUTER_PORT || Number(env.GC_FREEROUTER_PORT) === LIVE_ROUTER_PO
 
 const isForbidden = (port) => env.GC_TEST_FORBIDDEN_PORTS.split(",").map(Number).includes(Number(port));
 
+// Forbids a port until the returned function is called. A test must call it before it ends: the system gives a
+// freed port to a later test server, which would then be out of reach and make an unrelated test fail (gfr-b4v).
 export function forbidPort(port) {
+  if (isForbidden(port)) return () => {};
   env.GC_TEST_FORBIDDEN_PORTS += `,${port}`;
+  return () => {
+    env.GC_TEST_FORBIDDEN_PORTS = env.GC_TEST_FORBIDDEN_PORTS.split(",").filter((p) => p !== String(port)).join(",");
+  };
 }
 
 export function forbiddenCalls(port) {
