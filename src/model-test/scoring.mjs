@@ -183,9 +183,10 @@ export function scoreDecide(answer, fixture) {
 
 // ---------- press ----------
 
-const CITATION = /\[\s*F\d+(?:\s*(?:,|;|\/|&|\+|-|\band\b|\bto\b)\s*(?:and\s*)?F?\d+)*\s*\]/gi;
+// A fact id as the press prompt orders it: [F2], also [F2, F3] and [F2-F4].
+export const CITATION = /\[\s*F\d+(?:\s*(?:,|;|\/|&|\+|-|\band\b|\bto\b)\s*(?:and\s*)?F?\d+)*\s*\]/gi;
 
-function citedIds(citation) {
+export function citedIds(citation) {
   const out = [];
   for (const m of citation.matchAll(/(-|\bto\b)?\s*F?(\d+)/gi)) {
     const n = Number(m[2]);

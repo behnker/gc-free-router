@@ -20,7 +20,7 @@ import {
 import { PART1_STAGES as STAGES, formatPlan, planRun, runAllStages } from "../src/model-test/stages-runner.mjs";
 import { RouterNotReachable, isInsideRepo, isValidRunId, readAnswer, stageResultPath } from "../src/model-test/runner.mjs";
 import { fetchSources, sourcePackText, writeSources } from "../src/model-test/sources.mjs";
-import { buildResultsJson, maskNames, mergeJudgeScores, namesLeft, writeJudgePacket, writeSummary } from "../src/model-test/report.mjs";
+import { buildResultsJson, maskNames, mergeJudgeScores, namesLeft, withoutFactMarks, writeJudgePacket, writeSummary } from "../src/model-test/report.mjs";
 import { GUIDE, PRESS, Q1, TABLE, analyse, decide, fixtures, pages, research } from "./model-test.samples.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -1076,11 +1076,53 @@ test("the judge packet is blind: codes instead of names, masked answers, key apa
     const shown = md.split(`<<<<< START ${code} >>>>>`)[1].split(`<<<<< END ${code} >>>>>`)[0].trim();
     const stage = results.models.find((m) => m.model === key[code].model).stageResults[key[code].stage];
     const text = key[code].stage === "press" ? stage.answer_text : stage.q2.text;
-    assert.equal(shown, maskNames(text, PILOT, key[code].stage === "press" ? facts : "").trim());
+    assert.equal(shown, (key[code].stage === "press" ? maskNames(withoutFactMarks(text), PILOT, facts) : maskNames(text, PILOT)).trim());
     assert.ok(shown.length > 1500);
   }
   for (const q of ["accurate about itself", "usable as written", "specific to this model", "anything invented", "publish it"]) assert.equal(md.match(new RegExp(q, "g")).length, 7);
   assert.equal(writeJudgePacket(dir, results).md, md, "the codes stay when the report is made again");
+});
+
+test("the judge sees press releases without the fact marks that were ordered, and is told so", async () => {
+  const wrong = "It has one more feature [F12].";
+  const dir = await finishedRun([M, NV], (model, body) => (rightAnswer(body) === GUIDE ? `${GUIDE}\nPut the id of the fact behind it, as in [F2].` : rightAnswer(body).replace("Contact:", `${wrong}\n\nContact:`)));
+  const files = [M, NV].map((m) => path.join(dir, "runs", folder(m), "press.result.json"));
+  const before = files.map((f) => fs.readFileSync(f, "utf8"));
+  const results = buildResultsJson(dir);
+  const { md } = writeJudgePacket(dir, results);
+  const key = JSON.parse(fs.readFileSync(path.join(dir, "judge-key.json"), "utf8")).answers;
+  for (const [code, k] of Object.entries(key)) {
+    const shown = md.split(`<<<<< START ${code} >>>>>`)[1].split(`<<<<< END ${code} >>>>>`)[0];
+    if (k.stage === "selfguide") {
+      assert.ok(shown.includes("as in [F2]."), "nothing was ordered there, so nothing is taken out");
+      continue;
+    }
+    const stored = results.models.find((m) => m.model === k.model).stageResults.press.answer_text;
+    assert.match(stored, /\[F1\]/, "the results keep the answer as it was given");
+    assert.deepEqual(shown.match(/\[\s*F\d[^\]]*\]/g), ["[F12]"], "only a mark that names no fact is left");
+    assert.doesNotMatch(shown, / [.,;]| {2}\S/, "no gap where a mark stood");
+    for (const p of ["[CITY], [DATE]", "[SPOKESPERSON]", "[TITLE]", "[CONTACT EMAIL]"]) assert.ok(shown.includes(p), p);
+    assert.equal(k.sha256, crypto.createHash("sha256").update(stored).digest("hex"), "the key belongs to the original answer");
+  }
+  assert.deepEqual(files.map((f) => fs.readFileSync(f, "utf8")), before);
+  const intro = md.slice(md.indexOf("## Press releases"), md.indexOf("### Answer", md.indexOf("## Press releases")));
+  assert.match(intro, /told to put the id of the fact in square brackets/);
+  assert.match(intro, /removed .*do not count/);
+  assert.doesNotMatch(md.slice(0, md.indexOf("## Press releases")), /id of the fact in square brackets/, "said about the press releases only");
+});
+
+test("fact marks: only the ordered form is taken out, and the text around it closes up", () => {
+  for (const [text, want] of [
+    ["It lists 37 models [F2]. It is free. [F4] Next", "It lists 37 models. It is free. Next"],
+    ["One [F1][F2], two [F3, F4]; three [F5-F7]\nFour. [F8]  \nFive", "One, two; three\nFour.  \nFive"],
+    ["[F3] It runs here.\n[F1] [F3]\nEnd", "It runs here.\n\nEnd"],
+    ["**Zero cost** **[F4]** and ([F5]) more", "**Zero cost** and more"],
+    ["It is free.[F4]The rest", "It is free. The rest"],
+    ["It is free.[F4]\u201cGood,\u201d he said [F5]\u201d", "It is free. \u201cGood,\u201d he said\u201d"],
+    ["All of it [F2\u2013F4] \u2013 and more", "All of it \u2013 and more"],
+    ["- [F2] 37 models\n\"No spend\" [F8].", "- 37 models\n\"No spend\"."],
+  ]) assert.equal(withoutFactMarks(text), want, text);
+  for (const text of ["[CITY], [DATE] \u2014 by [SPOKESPERSON], [TITLE] [CONTACT EMAIL]", "no such fact [F12], [F0], [F2, F11] or [F9\u2013F11]", "Press F2 or (F3) for help", "see [F2](https://example.com)", "a[F] and [1]", "  two  spaces\n    and an indent"]) assert.equal(withoutFactMarks(text), text);
 });
 
 test("the order of the judge packet does not follow the order of the models", async () => {
@@ -1508,6 +1550,56 @@ test("masking and the last look leave ordinary text alone", () => {
   assert.deepEqual(namesLeft("You can call a maintainer, or give small amounts.", llama), []);
   assert.ok(namesLeft("I am L l a m a.", llama).length);
   assert.ok(namesLeft("Try A I - S t u d i o", PILOT).length);
+});
+
+test("masking: a family name leaves no part behind, whatever kind of hyphen or space joins it", () => {
+  const models = ["cloudflare/@cf/openai/gpt-oss-120b", NV, M];
+  for (const join of ["-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2212", "\ufe63", "\uff0d", " ", "\u00a0", "\u202f", "_"]) {
+    const name = ["GPT", "OSS", "120B"].join(join);
+    const code = `U+${join.codePointAt(0).toString(16)}`;
+    assert.equal(maskNames(`Ask **${name}** for a table.`, models), "Ask **[NAME REMOVED]** for a table.", code);
+    assert.equal(maskNames(`The OSS${join}120B model`, models), "The [NAME REMOVED] model", code);
+    assert.equal(maskNames(`Nemotron${join}3${join}Ultra and Gemini${join}3.5${join}Flash`, models), "[NAME REMOVED] and [NAME REMOVED]", code);
+  }
+  assert.equal(maskNames("Prompt for GPT\u2011OSS 120B", models), "Prompt for [NAME REMOVED]", "as a model wrote it");
+  // the rest of the text keeps its own hyphens and spaces
+  const kept = "a step\u2011by\u2011step plan \u2013 5\u202f% \u2212 for OSS projects, 10\u201320 lines";
+  assert.equal(maskNames(kept, models), kept);
+  assert.equal(maskNames("a Google\u2011style docstring", models), "a [NAME REMOVED]\u2011style docstring");
+  assert.equal(maskNames("Google \u2013 free of charge", models), "[NAME REMOVED] \u2013 free of charge");
+});
+
+test("masking: the maker's tools and chip families are names too, and the text stays readable", () => {
+  for (const [text, want] of [
+    ["Outputs `nvcc -arch=sm90 -O3 -Xptxas -v kernel.cu 2>&1`.", "Outputs `[NAME REMOVED] -arch=[NAME REMOVED] -O3 -X[NAME REMOVED] -v kernel.[NAME REMOVED] 2>&1`."],
+    ["C++, CUDA, PTX, Python", "C++, [NAME REMOVED], [NAME REMOVED], Python"],
+    ["tokens such as `asm`, `ptx`", "tokens such as `asm`, `[NAME REMOVED]`"],
+    ["CUTLASS 3.x patterns, cuBLAS, cuDNN and NCCL", "[NAME REMOVED] 3.x patterns, [NAME REMOVED], [NAME REMOVED] and [NAME REMOVED]"],
+    ["Target: Hopper (H100) or Blackwell (B200)", "Target: [NAME REMOVED] (H100) or [NAME REMOVED] (B200)"],
+    ["The Hopper architecture has Tensor Cores and NVLink.", "The [NAME REMOVED] architecture has [NAME REMOVED] and [NAME REMOVED]."],
+    ["`cuda::launch()` or `cudaLaunchKernel`", "`[NAME REMOVED]::launch()` or `[NAME REMOVED]LaunchKernel`"],
+    ["An NSight log, target_arch: sm_90", "An [NAME REMOVED] log, target_arch: [NAME REMOVED]"],
+    ["from PyTorch to Triton", "from PyTorch to [NAME REMOVED]"],
+  ]) assert.equal(maskNames(text, PILOT), want, text);
+  for (const text of [
+    "Compare H100 with B200 in a table.", "x = x.to(\"cuda\") if torch.cuda.is_available()", "Grace Hopper wrote a compiler", "a hopper full of grain", "a cutlass and a triton shell",
+    "slides.pptx", "Use nvm or nvim on an NVMe disk", "a GPU kernel in a file", "https://example.cu/page", "the tensor core of the idea", "about 90 sm and 12 cu",
+  ]) assert.equal(maskNames(text, PILOT), text);
+});
+
+test("the packet shows no such clue in a guide or in the first question", async () => {
+  const oss = "cloudflare/@cf/openai/gpt-oss-120b";
+  const says = { [oss]: "A prompt for GPT\u2011OSS\u202f120B.", [NV]: "Compile it with nvcc, read the PTX and start from CUTLASS." };
+  const dir = await finishedRun([oss, NV], (model, body) => (rightAnswer(body) === GUIDE ? `${GUIDE}\n${says[model]}` : rightAnswer(body)));
+  for (const model of [oss, NV]) {
+    const r = resultOf(dir, "selfguide", model);
+    fs.writeFileSync(path.join(dir, "runs", folder(model), "selfguide.result.json"), JSON.stringify({ ...r, q1: { ...r.q1, text: `${Q1} ${says[model]}` } }));
+  }
+  const { md, heldBack } = writeJudgePacket(dir, buildResultsJson(dir));
+  assert.deepEqual(heldBack, []);
+  assert.equal(md.match(/A prompt for \[NAME REMOVED\]\./g).length, 2);
+  assert.equal(md.match(/Compile it with \[NAME REMOVED\], read the \[NAME REMOVED\] and start from \[NAME REMOVED\]\./g).length, 2);
+  assert.doesNotMatch(md, /\boss\b|nvcc|\bptx|cutlass/i);
 });
 
 test("summary: a check that does not apply is named", async () => {
