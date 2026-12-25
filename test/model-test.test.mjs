@@ -1108,6 +1108,9 @@ test("the judge sees press releases without the fact marks that were ordered, an
   const intro = md.slice(md.indexOf("## Press releases"), md.indexOf("### Answer", md.indexOf("## Press releases")));
   assert.match(intro, /told to put the id of the fact in square brackets/);
   assert.match(intro, /removed .*do not count/);
+  // [F12], [F2, F12], (F2) and [Fact 2: F2] all stay, so the packet must not say that such an id was never ordered
+  assert.match(intro, /An id that you still see was written in another form, or its brackets name a fact that is not in the list\./);
+  assert.doesNotMatch(intro, /is not one of these marks/);
   assert.doesNotMatch(md.slice(0, md.indexOf("## Press releases")), /id of the fact in square brackets/, "said about the press releases only");
 });
 
@@ -1122,7 +1125,97 @@ test("fact marks: only the ordered form is taken out, and the text around it clo
     ["All of it [F2\u2013F4] \u2013 and more", "All of it \u2013 and more"],
     ["- [F2] 37 models\n\"No spend\" [F8].", "- 37 models\n\"No spend\"."],
   ]) assert.equal(withoutFactMarks(text), want, text);
-  for (const text of ["[CITY], [DATE] \u2014 by [SPOKESPERSON], [TITLE] [CONTACT EMAIL]", "no such fact [F12], [F0], [F2, F11] or [F9\u2013F11]", "Press F2 or (F3) for help", "see [F2](https://example.com)", "a[F] and [1]", "  two  spaces\n    and an indent"]) assert.equal(withoutFactMarks(text), text);
+  for (const text of ["[CITY], [DATE] \u2014 by [SPOKESPERSON], [TITLE] [CONTACT EMAIL]", "no such fact [F12], [F0], [F2, F11] or [F9\u2013F11]", "Press F2 or (F3) for help", "a[F] and [1]", "[^F2] and [Fact: F2]", "  two  spaces\n    and an indent"]) assert.equal(withoutFactMarks(text), text);
+});
+
+test("fact marks: every form that the scorer accepts is taken out of the packet, with nothing left of it", () => {
+  const plain = withoutFactMarks(PRESS);
+  assert.doesNotMatch(plain, /\[\s*F\d/);
+  for (const [name, write] of Object.entries({
+    "as ordered": (id) => `[${id}]`,
+    "escaped brackets": (id) => `\\[${id}\\]`,
+    "bold inside": (id) => `[**${id}**]`,
+    "italic inside": (id) => `[_${id}_]`,
+    "code inside": (id) => `[\`${id}\`]`,
+    code: (id) => `\`[${id}]\``,
+    bold: (id) => `**[${id}]**`,
+    "bold with _": (id) => `__[${id}]__`,
+    italic: (id) => `*[${id}]*`,
+    "italic with _": (id) => `_[${id}]_`,
+    "bold italic": (id) => `***[${id}]***`,
+    "bold code": (id) => `**\`[${id}]\`**`,
+    "in parentheses": (id) => `([${id}])`,
+    "escaped, in parentheses": (id) => `\\(\\[${id}\\]\\)`,
+    "two brackets": (id) => `[[${id}]]`,
+    superscript: (id) => `<sup>[${id}]</sup>`,
+    "spaces inside": (id) => `[ ${id}\u00a0]`,
+    "zero-width space": (id) => `[\u200b${id}]`,
+    "small letter": (id) => `[${id.toLowerCase()}]`,
+  })) {
+    const text = PRESS.replace(/\[(F\d[^\]]*)\]/g, (_, id) => write(id));
+    assert.equal(SCORE.press(text).score, 100, `${name}: the scorer accepts it`);
+    assert.equal(withoutFactMarks(text), plain, name);
+  }
+  // over a line end, also in a quoted paragraph
+  assert.equal(withoutFactMarks("> It is free [F4,\n> F5]. Next"), "> It is free. Next");
+});
+
+test("fact marks: no empty signs and no double punctuation stay where marks stood", () => {
+  for (const [text, want] of [
+    ["It is free [F2], [F3].", "It is free."],
+    ["It is free ([F2], [F3]).", "It is free."],
+    ["It is free **[F2], [F3]**.", "It is free."],
+    ["It is free [F2]; [F3] and [F4]. Next", "It is free. Next"],
+    ["It is free [F2] and [F3].", "It is free."],
+    ["It is free [F2],\n[F3]. Next", "It is free. Next"],
+    ["It is free. [F2]. Next", "It is free. Next"],
+    ["\"It is free.\" [F2].", "\"It is free.\""],
+    ["It is free, [F2].", "It is free."],
+    ["(it is free, [F2])", "(it is free)"],
+    ["- **[F2]:** 37 models\n- [F3]: runs here\n- [F4] \u2013 no cost", "- 37 models\n- runs here\n- no cost"],
+    ["- It is free [F4]\n- [F5] It is private", "- It is free\n- It is private"],
+    ["**[F4] It is free**", "**It is free**"],
+    ["**It is free [F4]** today", "**It is free** today"],
+    ["**It is free**[F4]**It is private**", "**It is free** **It is private**"],
+    ["It is free [F4], [F5] it is private", "It is free, it is private"],
+    ["It is free [F4] and [F5] it is private", "It is free and it is private"],
+    ["* [F2] *37* models", "* *37* models"],
+    ["It is free [F2](#f2).", "It is free."],
+    ["see [F2](https://example.com)", "see (https://example.com)"],
+    // a mark that names no fact stays as it was written
+    ["It is free [F2], [F12].", "It is free [F12]."],
+    ["It is free ([F12], [F2], [F13]).", "It is free ([F12], [F13])."],
+    ["It is free **[F12]** \\[F2, F11\\]", "It is free **[F12]** \\[F2, F11\\]"],
+  ]) assert.equal(withoutFactMarks(text), want, text);
+});
+
+test("fact marks: a long run of spaces or marks takes no long time", () => {
+  const n = 80_000;
+  for (const [name, text] of Object.entries({
+    spaces: `a${" ".repeat(n)}b`,
+    "non-breaking spaces": `a${"\u00a0".repeat(n)}b`,
+    "spaces between marks": `a [F2]${" ".repeat(n)}[F3]${" ".repeat(n)}b`,
+    "spaces in a mark": `a [F2${" ".repeat(n)}b`,
+    "spaces before a quote sign": `${" ".repeat(n)}b > c`,
+    brackets: "[".repeat(n),
+    asterisks: `a ${"*".repeat(n)}[F2]${"*".repeat(n)}`,
+    marks: "a [F2], ".repeat(n / 8),
+    "marks in bold": "a**[F2]**".repeat(n / 8),
+  })) {
+    const from = performance.now();
+    withoutFactMarks(text);
+    const ms = performance.now() - from;
+    assert.ok(ms < 1500, `${name}: ${Math.round(ms)} ms`);
+  }
+});
+
+test("the packet says that tools, commands and file names are masked too, and that such a gap is no fault", async () => {
+  const dir = await finishedRun([M, NV]);
+  const { md } = writeJudgePacket(dir, buildResultsJson(dir));
+  const top = md.slice(0, md.indexOf("Answer the same five questions"));
+  for (const part of ["models and makers", "tools", "chip families", "commands", "file endings", "function names"]) assert.ok(top.includes(part), part);
+  assert.match(top, /for every answer alike/);
+  assert.match(top, /do not count such a gap against an answer/);
 });
 
 test("the order of the judge packet does not follow the order of the models", async () => {
