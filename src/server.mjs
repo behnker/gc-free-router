@@ -857,7 +857,10 @@ export function createRouterServer(options = {}) {
   });
 
   // Not before the port is ours: a second start beside a running router must not touch its ledger.
-  server.once("listening", () => ledger.bookLeftoverNeurons());
+  server.once("listening", () => {
+    ledger.bookLeftoverNeurons();
+    ledger.bookLeftoverPaidUsd();
+  });
 
   return {
     server,

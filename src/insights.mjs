@@ -232,7 +232,8 @@ export function windowCoverage({ sinceMs, oldestMs, wholeLog, startKnown = true 
 }
 
 export function summarizeWindow(records, { id, label, sinceMs, coverage, providerNames = {} }) {
-  const inWindow = records.filter((r) => recordMs(r) >= sinceMs);
+  const lines = records.filter((r) => recordMs(r) >= sinceMs);
+  const inWindow = lines.filter((r) => !r.attemptOnly); // one line for each request
   const answered = inWindow.filter((r) => r.status === "ok");
   const statusCount = (s) => inWindow.filter((r) => r.status === s).length;
 
@@ -274,7 +275,7 @@ export function summarizeWindow(records, { id, label, sinceMs, coverage, provide
   });
 
   const unanswered = inWindow.filter((r) => r.status !== "ok");
-  const spent = inWindow.reduce((sum, r) => sum + (Number(r.costUsd) || 0), 0);
+  const spent = lines.reduce((sum, r) => sum + (Number(r.costUsd) || 0), 0);
   return {
     id,
     label,

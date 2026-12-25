@@ -22,6 +22,13 @@ export const VALID_PROJECT_MODES = [
   "subscription-only",
 ];
 
+// The name under which a project is stored: the same one, or else the same in any case. Undefined when there is none.
+function storedName(projects, name) {
+  if (Object.hasOwn(projects, name)) return name;
+  const lower = name.toLowerCase();
+  return Object.keys(projects).find((k) => k.toLowerCase() === lower);
+}
+
 export class ProjectPolicyStore {
   constructor(filePath = DEFAULT_POLICIES_FILE) {
     this.filePath = filePath;
@@ -57,14 +64,8 @@ export class ProjectPolicyStore {
   getPolicy(projectName) {
     const key = String(projectName || "unassigned").trim();
     const data = this._load();
-    if (data.projects[key]) {
-      return data.projects[key];
-    }
-    // Case-insensitive match fallback
-    const lower = key.toLowerCase();
-    for (const [k, v] of Object.entries(data.projects)) {
-      if (k.toLowerCase() === lower) return v;
-    }
+    const stored = storedName(data.projects, key);
+    if (stored !== undefined && data.projects[stored]) return data.projects[stored];
     return {
       project: key,
       mode: "optimum-mix",
@@ -83,9 +84,7 @@ export class ProjectPolicyStore {
     }
     const data = this._load();
     // getPolicy() finds a project in any case, so a second entry in other case would hide the first one's rules.
-    const key = Object.hasOwn(data.projects, asked)
-      ? asked
-      : Object.keys(data.projects).find((k) => k.toLowerCase() === asked.toLowerCase()) || asked;
+    const key = storedName(data.projects, asked) ?? asked;
     const existing = data.projects[key] || {};
     const mode = patch.mode || existing.mode || "optimum-mix";
     if (!VALID_PROJECT_MODES.includes(mode)) {
@@ -122,12 +121,12 @@ export class ProjectPolicyStore {
   }
 
   removePolicy(projectName) {
-    const key = String(projectName || "").trim();
     const data = this._load();
-    const existed = Boolean(data.projects[key]);
+    const key = storedName(data.projects, String(projectName || "").trim());
+    if (key === undefined) return false;
     delete data.projects[key];
     this._save(data);
-    return existed;
+    return true;
   }
 
   buildCityTomlSnippet(projectName) {

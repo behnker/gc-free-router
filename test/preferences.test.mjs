@@ -281,7 +281,90 @@ test("when the rules leave no model, the answer says that the preferences did it
   assert.deepEqual(r.asked, []);
 });
 
+test("a preferred model whose provider was silent a moment ago waits behind the others, except with strict", async (t) => {
+  const r = await router(t, { policy: { preferences: { prefer: [KIMI, ULTRA] } } });
+  const step = (id) => `${id}:postponed(silent-a-moment-ago)`;
+  r.spreadState.noteSilent("nvidia");
+  const x = await r.ask();
+  assert.equal(x.status, 200);
+  assert.ok(r.asked.length === 1 && !x.by.startsWith("nvidia/"), r.asked.join());
+  assert.match(x.header("x-gc-why"), /because kimi-k3\.1-pro gave no answer in time a moment ago and nemotron-3-ultra-550b-a55b gave no answer in time a moment ago\.$/);
+  const [entry] = r.audit();
+  assert.ok(entry.failoverTrail.includes(step(KIMI)) && entry.failoverTrail.includes(step(ULTRA)), entry.failoverTrail.join());
+
+  // A preferred model of another provider still goes first.
+  assert.equal((await r.ask({ headers: { "x-gc-prefer": `${KIMI},${GROQ}` } })).by, GROQ);
+
+  // Strict has nobody else to ask, and says nothing about waiting.
+  const strict = await r.ask({ headers: { "x-gc-strict": "true" } });
+  assert.equal(strict.by, KIMI);
+  assert.ok(!r.audit()[0].failoverTrail.some((s) => /postponed/.test(s)));
+
+  // Nobody else can answer: it is asked at once, in the order given.
+  const alone = await router(t, { env: { GROQ_API_KEY: "", GEMINI_API_KEY: "", OPENROUTER_API_KEY: "" }, policy: { preferences: { prefer: [KIMI, ULTRA] } } });
+  for (const m of PROVIDERS.ovhcloud.models) alone.rest(`ovhcloud/${m.id}`);
+  alone.spreadState.noteSilent("nvidia");
+  assert.equal((await alone.ask()).by, KIMI);
+  assert.deepEqual(alone.asked, [KIMI]);
+
+  // The others fail after all: the silent provider still gets its turn.
+  const last = await router(t, { env: { GEMINI_API_KEY: "", OPENROUTER_API_KEY: "" }, policy: { preferences: { prefer: [KIMI] } } });
+  for (const m of PROVIDERS.groq.models) last.status[`groq/${m.id}`] = 500;
+  last.spreadState.noteSilent("nvidia");
+  assert.match((await last.ask()).by, /^nvidia\//);
+  assert.match(last.asked[0], /^groq\//);
+});
+
+test("strict on a paid request refuses the fields with which OpenRouter may answer with another model", async (t) => {
+  const r = await router(t, { env: { GC_PAID_DAILY_CAP_USD: "5" }, policy: { mode: "paid-api-only", preferences: { prefer: [PAID], strict: true } } });
+  assert.equal((await r.ask()).by, PAID);
+  r.asked.length = 0;
+  for (const field of [{ models: ["openai/o1-pro"] }, { preset: "mine" }]) {
+    const x = await r.ask(field);
+    assert.deepEqual([x.status, x.code], [403, "MODEL_AGAINST_PREFERENCES"], JSON.stringify(field));
+    assert.match(x.json.error.message, new RegExp(`'${Object.keys(field)[0]}'.*strict`));
+  }
+  assert.deepEqual(r.asked, []);
+  // Without strict and without rules the field goes through, as before.
+  assert.equal((await r.ask({ models: ["openai/o1-pro"], headers: { "x-gc-strict": "false" } })).status, 200);
+});
+
+test("a paid model that is not in the catalogue has no known level, so a minimum level refuses it", async (t) => {
+  const TINY = "openrouter/meta-llama/llama-3.2-1b-instruct";
+  const r = await router(t, { env: { GC_PAID_DAILY_CAP_USD: "5" } });
+  for (const minTier of ["standard", "frontier"]) {
+    for (const model of [TINY, "openrouter/example/huge-70b-instruct"]) {
+      const x = await r.ask({ model, headers: { "x-gc-min-tier": minTier } });
+      assert.deepEqual([x.status, x.code], [403, "MODEL_AGAINST_PREFERENCES"], `${model} ${minTier}`);
+      assert.match(x.json.error.message, /not in the router's catalogue, so it is not known whether it reaches the minimum level/);
+    }
+  }
+  assert.deepEqual(r.asked, []);
+  // "fast" means any level; without a minimum level nothing changes; a model of the catalogue has its level.
+  for (const [model, headers] of [[TINY, { "x-gc-min-tier": "fast" }], [TINY, {}], ["openrouter/openai/gpt-4.1-mini", { "x-gc-min-tier": "standard" }], [PAID, { "x-gc-min-tier": "frontier" }]]) {
+    assert.equal((await r.ask({ model, headers })).by, model);
+  }
+});
+
 // ---------------------------------------------------------------- the stored policy and the command
+
+test("a policy is removed under the same name in any case, as it is found and changed", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-pref-remove-"));
+  const store = new ProjectPolicyStore(path.join(dir, "p.json"));
+  store.setPolicy("Shop", { mode: "free-only" });
+  store.setPolicy("shop", { requireNoDataTraining: true });
+  assert.equal(store.removePolicy("other"), false);
+  assert.equal(store.removePolicy(" shop "), true);
+  assert.deepEqual([store.listAll(), store.getPolicy("Shop").isDefault], [[], true]);
+  assert.equal(store.removePolicy("shop"), false);
+  // Two entries from an older version: the exact name goes first.
+  const project = (name) => ({ project: name, mode: "free-only" });
+  fs.writeFileSync(path.join(dir, "p.json"), JSON.stringify({ schema: 1, projects: { Shop: project("Shop"), shop: project("shop") } }));
+  assert.equal(store.removePolicy("shop"), true);
+  assert.deepEqual(store.listAll().map((p) => p.project), ["Shop"]);
+  assert.equal(store.removePolicy("constructor"), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test("a policy change touches only what it names, in any case of the project's name", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gfr-pref-store-"));

@@ -4646,7 +4646,7 @@ test("170. A paid JSON request that nobody waits for is booked in full; one that
   for (const [name, behaviour] of [["before the answer", { silent: true }], ["during the body", { stall: true }]]) {
     const cost = await run(behaviour, leave({ max_tokens: 8000 }));
     assert.ok(cost >= full && cost < full * 1.05, `${name}: ${cost} booked, ${full} in full`);
-    assert.match(rig.audit().at(-1).rationale, /bills it in full/);
+    assert.match(rig.audit().at(-1).rationale, /estimated at 4 bytes a token: the provider bills it in full/);
   }
   const cut = await run({ cut: true }, () => rig.ask("gc-paid-budget", { tokens: 1000, body: { max_tokens: 8000 } }));
   assert.ok(cut >= full && cut < full * 1.05, `body cut by the provider: ${cut}`);
@@ -7566,7 +7566,8 @@ test("174. R1: a paid request that runs out of time is booked like an abandoned 
     assert.ok(cost >= full && cost < full * 1.05, `${name}: ${cost} booked, ${full} in full`);
     assert.equal(Number(resp.headers.get("x-gc-cost-usd")), Number(cost.toFixed(6)), name);
     assert.deepEqual([lines[0].errorCode, lines[0].tier, lines.length], ["UPSTREAM_UNFINISHED", "paid-api", 2], name);
-    assert.match(lines[0].rationale, /most it may cost/);
+    assert.match(lines[0].rationale, /Booked at its input and its whole output limit, estimated at 4 bytes a token,/);
+    assert.doesNotMatch(lines[0].rationale, /most it may cost/, "dense text can cost more (gfr-4y7)");
     if (name !== "408") assert.match(lines[1].failoverTrail.join(), /:(network-error|http-5\d4)\(unfinished-\$[\d.]+-booked\)/, name);
   }
   const streamed = await run({ silent: true }, { stream: true });
@@ -7783,6 +7784,174 @@ test("180. G5: the audit log is read once, then only what was added; another fil
   assert.equal(jobs(), "j7");
   store.append({ atMs: now, job: "again" });
   assert.equal(jobs(), "j7,again");
+});
+
+// ---- Paid requests and the daily paid cap: the whole output limit, held while the request runs (gfr-4y7) ----
+
+const PAID_CHAT = "openrouter/deepseek/deepseek-chat"; // $0.27 in and $1.10 out per 1M tokens
+const paidRig = (t, cap, behave = () => ({}), more = {}) =>
+  spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: String(cap) }, behave, ...more });
+
+test("181. D2: one paid request is checked against the daily cap with its whole output limit", async (t) => {
+  const rig = await paidRig(t, 0.01, (_p, _m, body) => ({ usage: { prompt_tokens: 10, completion_tokens: body.max_tokens } }));
+  for (const model of ["gc-paid-budget", PAID_CHAT]) {
+    for (const stream of [false, true]) {
+      for (const body of [{ max_tokens: 60000 }, { max_tokens: undefined, max_completion_tokens: 60000 }, { max_tokens: 5000, n: 8 }]) {
+        const r = await rig.ask(model, { body, stream });
+        assert.deepEqual([r.status, r.error.code], [402, "PAID_BUDGET_CAP_REACHED"], JSON.stringify(body));
+        assert.match(r.error.message, /lower max_tokens/);
+      }
+    }
+  }
+  assert.deepEqual([rig.hits, rig.ledger.state.paidCostUsdToday, rig.ledger.reservedPaidUsd], [[], 0, 0]);
+
+  // The same cap serves what fits, and never more than it.
+  let served = 0;
+  while ((await rig.ask(PAID_CHAT, { body: { max_tokens: 3000 } })).status === 200) served += 1;
+  assert.equal(served, 3); // $0.0033 each
+  assert.ok(rig.ledger.state.paidCostUsdToday <= 0.01);
+});
+
+test("182. D2: a paid request without a usable output limit gets one, so that the check holds", async (t) => {
+  const sent = [];
+  const rig = await paidRig(t, 5, (_p, _m, body) => void sent.push([body.max_tokens, body.max_completion_tokens]));
+  for (const body of [{ max_tokens: undefined }, { max_tokens: 0 }, { max_tokens: "many" }, { max_tokens: "700" }, { max_tokens: undefined, max_completion_tokens: 900 }]) {
+    assert.equal((await rig.ask(PAID_CHAT, { body })).status, 200);
+  }
+  assert.deepEqual(sent, [[CF_DEFAULT_MAX_TOKENS, undefined], [CF_DEFAULT_MAX_TOKENS, undefined], [CF_DEFAULT_MAX_TOKENS, undefined], [700, undefined], [undefined, 900]]);
+  const small = await paidRig(t, 0.004); // less than 4,096 tokens cost
+  assert.equal((await small.ask(PAID_CHAT, { body: { max_tokens: undefined } })).status, 402);
+});
+
+test("183. D2: parallel paid requests share the cap, and what they did not use is free again", async (t) => {
+  const hold = gate();
+  const rig = await paidRig(t, 0.01, () => ({ hold: hold.promise, usage: { prompt_tokens: 10, completion_tokens: 10 } }));
+  const all = Promise.all(Array.from({ length: 5 }, () => rig.ask(PAID_CHAT, { body: { max_tokens: 4000 } }))); // $0.0044 each
+  await until(() => rig.hits.length === 2);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(rig.ledger.reservedPaidUsd > 0.0088 && rig.ledger.reservedPaidUsd <= 0.01);
+  hold.open();
+  const answers = await all;
+  assert.deepEqual(countBy(answers.map((r) => r.status)), { 200: 2, 402: 3 });
+  assert.match(answers.find((r) => r.status === 402).error.message, /held for requests that are running/);
+  assert.equal(rig.hits.length, 2);
+  assert.equal(rig.ledger.reservedPaidUsd, 0);
+  assert.equal((await rig.ask(PAID_CHAT, { body: { max_tokens: 8000 } })).status, 200, "the cap has room again");
+
+  // However a paid request ends, nothing stays held; what it may have cost is in the ledger.
+  const ends = await paidRig(t, 5, undefined, { timeoutMs: 150, streamIdleMs: 100 });
+  const cut = (res) => {
+    res.write('{"err');
+    setTimeout(() => res.destroy(), 20);
+  };
+  for (const behaviour of [{ status: 400 }, { status: 401 }, { status: 429 }, { status: 500 }, { status: 504 }, { status: 408, raw: cut }, { silent: true }, { cut: true }, { cutAt: "middle" }, { stall: true }]) {
+    for (const stream of behaviour.stall ? [true] : [false, true]) {
+      ends.behave = () => behaviour;
+      ends.clearCooldowns();
+      await ends.ask(PAID_CHAT, { stream }).catch((e) => e);
+      await until(() => ends.ledger.inflight.size === 0);
+      assert.equal(ends.ledger.reservedPaidUsd, 0, JSON.stringify([behaviour, stream]));
+    }
+  }
+  ends.behave = () => ({ silent: true });
+  ends.clearCooldowns();
+  await askAndLeave(ends, PAID_CHAT);
+  assert.equal(ends.ledger.reservedPaidUsd, 0);
+});
+
+test("184. D2: what a stopped router held for paid requests is booked by the next one, on the same day only", async (t) => {
+  const hold = gate();
+  const rig = await paidRig(t, 5, () => ({ hold: hold.promise }));
+  const pending = rig.ask(PAID_CHAT, { body: { max_tokens: 60000 } });
+  await until(() => rig.hits.length === 1);
+  const held = rig.ledger.reservedPaidUsd;
+  assert.ok(held > 0.066);
+  const onDisk = () => JSON.parse(fs.readFileSync(rig.ledgerFile, "utf8"));
+  assert.deepEqual([onDisk().paidCostUsdToday, onDisk().paidUsdReserved], [0, held], "saved before the request is sent");
+  const next = createRouterServer({ envFilePath: `${rig.ledgerFile}.env`, ledgerFilePath: rig.ledgerFile, accountsCache: null });
+  await startServer(next.server);
+  t.after(() => stopServer(next.server));
+  assert.deepEqual([onDisk().paidCostUsdToday, onDisk().paidUsdReserved], [held, 0]);
+  hold.open();
+  await pending;
+
+  const now = Date.now();
+  const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const file = `${rig.ledgerFile}.other`;
+  for (const [utcDate, saved, booked] of [[day(now), 0.5, 0.7], [day(now - 86400000), 0.5, 0], [day(now), undefined, 0.2], [day(now), -5, 0.2]]) {
+    fs.writeFileSync(file, JSON.stringify({ utcDate, paidCostUsdToday: 0.2, paidUsdReserved: saved }));
+    const restarted = new QuotaLedger(file);
+    restarted.bookLeftoverPaidUsd();
+    assert.deepEqual([restarted.state.paidCostUsdToday, restarted.reservedPaidUsd], [booked, 0], `${utcDate} ${saved}`);
+  }
+  // A running router keeps what it holds over midnight.
+  const running = new QuotaLedger(file);
+  running.reservePaidUsd(1, { GC_PAID_DAILY_CAP_USD: "5" }, now);
+  running.ensureCurrentUtcDay(now + 86400000);
+  assert.deepEqual([running.state.paidCostUsdToday, running.reservedPaidUsd], [0, 1]);
+});
+
+test("185. D8: a try that cost money is no request of its own, and x-gc-cost-usd has its cost when a later model answers", async (t) => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const { summarizeWindow } = await import("../src/insights.mjs");
+  const usage = { prompt_tokens: 1000, completion_tokens: 100, cost: 0.02 };
+  const reportOf = (rig) => new AuditStore(path.join(path.dirname(rig.ledgerFile), "audit.jsonl")).query();
+  const near = (a, b, what) => assert.ok(Math.abs(a - b) < 2e-6, `${what}: ${a}, not ${b}`);
+  for (const stream of [false, true]) {
+    let n = 0;
+    const answer = stream ? { events: [...tokenParts(5), usagePart(1000, 100, { cost: 0.02 }), DONE] } : { usage };
+    const rig = await paidRig(t, 5, () => ((n += 1) === 1 ? { silent: true } : answer), { timeoutMs: 150 });
+    const r = await askRaw(rig, "gc-paid-budget", { stream, max_tokens: 8000 });
+    assert.deepEqual([r.status, rig.hits.length], [200, 2]);
+    const spent = rig.ledger.state.paidCostUsdToday;
+    const [first, last] = rig.audit();
+    assert.deepEqual([first.errorCode, first.attemptOnly, last.status, "attemptOnly" in last], ["UPSTREAM_UNFINISHED", true, "ok", false]);
+    near(first.costUsd + last.costUsd, spent, "the log");
+    // The headers of a stream leave before its answer: they have what was spent until then.
+    near(Number(r.headers.get("x-gc-cost-usd")), stream ? first.costUsd : spent, "x-gc-cost-usd");
+
+    const report = reportOf(rig);
+    assert.deepEqual([report.totalMatched, report.attemptLines, report.entries.length], [1, 1, 2]);
+    const [project] = report.byProject;
+    assert.deepEqual([project.requests, project.okRequests, project.blockedRequests], [1, 1, 0]);
+    near(project.costUsd, spent, "the project");
+    assert.equal(report.byJob[0].requests, 1);
+    const timedOut = report.byModel.find((m) => m.model === first.compositeModel);
+    assert.deepEqual([timedOut.requests, timedOut.avgLatencyMs, timedOut.costUsd], [0, 0, first.costUsd]);
+
+    const nowMs = Date.now();
+    const w = summarizeWindow(rig.audit(), { id: "1h", label: "", sinceMs: nowMs - 3600000, coverage: {} });
+    assert.deepEqual([w.requests, w.answered, w.failed, w.answeredPct, w.unansweredTotal, w.latest.length], [1, 1, 0, 100, 0, 1]);
+    near(w.costUsd, spent, "the window");
+  }
+
+  // The same for a free model that named a cost in an error, when another model then answers.
+  const text = JSON.stringify({ error: { message: "upstream failed", metadata: { usage: { cost: 0.02 } } } });
+  const free = await spreadRig(t, { keys: ["openrouter", "blockrun"], ovh: false, env: { GC_ROUTER_SPREAD: "0" }, behave: (p) => (p === "openrouter" ? { status: 500, text } : {}) });
+  const r = await askRaw(free, "gc-free-coding");
+  assert.equal(r.status, 200);
+  const lines = free.audit();
+  const tries = lines.filter((e) => e.attemptOnly);
+  assert.ok(tries.length > 0 && tries.every((e) => e.errorCode === "FREE_MODEL_CHARGED_MONEY"));
+  near(Number(r.headers.get("x-gc-cost-usd")), 0.02 * tries.length, "x-gc-cost-usd");
+  assert.deepEqual([reportOf(free).totalMatched, reportOf(free).attemptLines], [1, tries.length]);
+});
+
+test("186. D9: one record with a wrong old time at the start of the rotated file does not make a lossy window complete", async (t) => {
+  const { AuditStore } = await import("../src/audit.mjs");
+  const H = 3600 * 1000;
+  const now = Date.now();
+  const inside = (n) => Array.from({ length: n }, (_, i) => auditLine(now - 5 * H + i));
+  const coverage = (rotated, lines = inside(3)) => new AuditStore(auditFile(t, lines, rotated)).scan({ sinceMs: now - 24 * H }).coverage;
+
+  const one = coverage([auditLine(1000), ...inside(5)]);
+  assert.deepEqual([one.complete, one.reason, one.wholeLog], [false, "rotated", false]);
+  assert.match(one.note, /^Partial: /);
+  // A file that really goes back beyond the window has more than one such record.
+  const old = (n) => Array.from({ length: n }, (_, i) => auditLine(now - 48 * H + i));
+  assert.equal(coverage([...old(2), ...inside(5)]).complete, true);
+  // Without a rotated file nothing was lost, whatever the first record says.
+  assert.deepEqual([coverage(null, [auditLine(1000), ...inside(3)]).complete, coverage(null).wholeLog], [true, true]);
 });
 
 test("99. No test tried to reach anything but 127.0.0.1, nor the router in use on port 4010", () => {

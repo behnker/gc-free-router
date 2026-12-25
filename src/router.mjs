@@ -133,7 +133,8 @@ function estimateInputTokens(messages) {
   return Math.max(16, Math.ceil(chars / 4));
 }
 
-// Sent to Cloudflare when the client sets no output limit: without one, no reservation could cover the answer.
+// Sent to Cloudflare, and with every paid request, when the client sets no output limit: without one, no reservation
+// could cover the answer.
 export const CF_DEFAULT_MAX_TOKENS = 4096;
 const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
 const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
@@ -163,8 +164,8 @@ function mostCloudflareTokensIn(model, bytes) {
   return model.neuronsPer1kIn && model.contextWindow ? Math.min(most, model.contextWindow) : most;
 }
 
-// Makes sure that the output limit that was reserved is also the one Cloudflare gets.
-function withCloudflareOutputLimit(payload) {
+// Makes sure that the output limit that was reserved is also the one the provider gets.
+function withOutputLimit(payload) {
   const out = { ...payload };
   for (const f of OUTPUT_LIMIT_FIELDS) {
     if (isOutputLimit(out[f])) out[f] = Number(out[f]);
@@ -618,7 +619,7 @@ export async function handleChatCompletions({
     };
   };
 
-  let audited = false; // the request has its last line; a line about one attempt is not that
+  let audited = false; // the request has its last line; a line about one attempt (attemptOnly) is not that
   const recordAudit = (fields, { last = true } = {}) => {
     if (last) audited = true;
     if (!auditStore) return;
@@ -632,6 +633,7 @@ export async function handleChatCompletions({
       tolerance: effectiveTolerance,
       latencyMs: Date.now() - startedAtMs,
       preference: preferenceNote(fields.status === "ok" ? `${fields.providerId}/${fields.modelId}` : null),
+      attemptOnly: !last,
       ...fields,
     });
   };
@@ -991,6 +993,7 @@ export async function handleChatCompletions({
 
   const eligible = [];
   const skipped = [];
+  let isSilentNow = () => false; // the provider was silent a moment ago, and others can answer
   const isStrictStop = Boolean(prefs?.strict) && resolved.isVirtual; // only preferred models may answer
   if (spreadAllowed && !isStrictStop) {
     for (const c of candidateList) {
@@ -1008,6 +1011,7 @@ export async function handleChatCompletions({
     const isSilent = (c) => spreadState.isSilent(c.provider.id, nowMs);
     const answering = eligible.filter((c) => !isSilent(c));
     const silent = answering.length > 0 ? candidateList.filter(isSilent) : [];
+    if (answering.length > 0) isSilentNow = isSilent;
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
         const estNeurons = cfNeuronsToReserve(model);
@@ -1088,6 +1092,7 @@ export async function handleChatCompletions({
         const s = ledger.state.providers[provider.id] || {};
         return !(s.remainingRequestsHeader === "0" && s.remainingRequestsModel === model.id && s.resetRequestsAtMs > nowMs);
       },
+      isSilent: isSilentNow,
       precheck: precheckCandidate,
     });
     for (const { id, candidate, skip } of skips) {
@@ -1095,7 +1100,7 @@ export async function handleChatCompletions({
       const cooldown = ledger.describeCooldown(id.slice(0, slash), id.slice(slash + 1), nowMs);
       skipWhy.set(id, whyNot(skip, cooldown?.reason));
       if (failoverTrail.includes(`${id}:${skip}`)) continue;
-      if (candidate) noteSkip(candidate, skip);
+      if (candidate && skip.startsWith("skipped")) noteSkip(candidate, skip); // a postponed one may still be tried
       else failoverTrail.push(`${id}:${skip}`);
     }
     candidateList = ordered;
@@ -1165,11 +1170,19 @@ export async function handleChatCompletions({
     }
     const cfg = isProviderConfigured(provider, env);
 
+    // What this attempt may cost with its whole output limit is held until it ends (gfr-4y7).
+    let paidReservation = 0;
+    const releasePaid = () => {
+      ledger.releasePaidUsd(paidReservation);
+      paidReservation = 0;
+    };
     if (isPaid) {
-      const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
-      const paidCheck = ledger.canSpendPaidUsd(estPaidUsd, env, nowMs);
+      const estPaidUsd = estimatePaidCostUsd(model, wholeSize.tokensIn, wholeSize.tokensOut);
+      const paidCheck = ledger.reservePaidUsd(estPaidUsd, env, nowMs);
+      paidReservation = paidCheck.reserved;
       if (!paidCheck.allowed) {
-        const capMsg = `Daily paid USD cap reached ($${paidCheck.used.toFixed(4)} spent / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)}). Free $0 rings remain available.`;
+        const held = paidCheck.held > 0 ? ` + $${paidCheck.held.toFixed(4)} held for requests that are running` : "";
+        const capMsg = `The daily paid USD cap has no room for this request ($${paidCheck.used.toFixed(4)} spent${held} / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)} with its output limit of ${wholeSize.tokensOut} tokens). A lower max_tokens needs less. Free $0 rings remain available.`;
         recordAudit({
           status: "blocked",
           errorCode: "PAID_BUDGET_CAP_REACHED",
@@ -1187,6 +1200,7 @@ export async function handleChatCompletions({
     }
 
     if (!ledger.acquireInflight(provider.id, provider.maxConcurrency)) {
+      releasePaid();
       othersMayAnswer = true;
       failoverTrail.push(
         `${provider.id}/${model.id}:skipped(concurrency-cap-${provider.maxConcurrency})`
@@ -1284,6 +1298,7 @@ export async function handleChatCompletions({
       mayHaveWorked = false; // booked now: a cut body or a client that leaves must not book it again
       errorCostUsd += costUsd;
       ledger.recordPartialUse({ costUsd });
+      releasePaid();
       recordAudit({
         status: "error",
         errorCode: "UPSTREAM_UNFINISHED",
@@ -1297,8 +1312,8 @@ export async function handleChatCompletions({
         costUsd,
         failoverTrail,
         rationale: `${actualComposite} did not answer in time. Booked at ${
-          isStream ? "the price of its input" : "the most it may cost"
-        }, because the provider may bill it all the same.`,
+          isStream ? "its input" : "its input and its whole output limit"
+        }, estimated at 4 bytes a token, because the provider may bill it all the same.`,
       }, { last: false });
       return `(unfinished-$${costUsd}-booked)`;
     };
@@ -1336,7 +1351,7 @@ export async function handleChatCompletions({
         rationale:
           (byClient
             ? `The client disconnected while ${actualComposite} was answering; the upstream request was aborted.${
-                costUsd > 0 && !isStream ? " Booked at the most it may cost: the provider bills it in full." : ""
+                costUsd > 0 && !isStream ? " Booked at its input and its whole output limit, estimated at 4 bytes a token: the provider bills it in full." : ""
               }`
             : errorCode === "UPSTREAM_BODY_CUT"
               ? `${actualComposite} broke off its answer (${reason}); the client got an error.`
@@ -1476,7 +1491,7 @@ export async function handleChatCompletions({
           body.stream_options?.include_usage !== true;
         if (addsUsage) payloadObj.stream_options = { ...body.stream_options, include_usage: true };
         const upstreamBody = JSON.stringify(
-          provider.id === "cloudflare" ? withCloudflareOutputLimit(payloadObj) : payloadObj
+          provider.id === "cloudflare" || isPaid ? withOutputLimit(payloadObj) : payloadObj
         );
 
         const controller = new AbortController();
@@ -1768,7 +1783,7 @@ export async function handleChatCompletions({
           "x-gc-attempts": String(networkAttempts),
           "x-gc-via-cf-gateway": useGateway ? "true" : "false",
           "x-gc-cache-hit": cacheHit ? "true" : "false",
-          "x-gc-cost-usd": "0.000000",
+          "x-gc-cost-usd": errorCostUsd.toFixed(6), // so far: a stream's own cost is known after its headers
         };
         if (dropped.length > 0) {
           commonOutHeaders["x-gc-dropped-fields"] = dropped.join(", ").slice(0, 512);
@@ -1933,7 +1948,7 @@ export async function handleChatCompletions({
           actualCostUsd,
           failoverTrail,
         }) + spreadSuffix + stopIfCharged(actualCostUsd, answeredBy);
-        commonOutHeaders["x-gc-cost-usd"] = actualCostUsd.toFixed(6);
+        commonOutHeaders["x-gc-cost-usd"] = (errorCostUsd + actualCostUsd).toFixed(6);
         commonOutHeaders["x-gc-rationale"] = sanitizeHeaderAscii(finalRationale);
 
         const actualNeurons =
@@ -1985,6 +2000,7 @@ export async function handleChatCompletions({
       // Runs once per attempt, in the same tick as recordSuccess(), which books the real neurons.
       if (cfUseUnknown) ledger.bookCloudflareReservation(cfReservation);
       else ledger.releaseCloudflareNeurons(cfReservation);
+      releasePaid();
       ledger.releaseInflight(provider.id);
       if (!rejected) othersMayAnswer = true;
       // Every 200 counts as use of the provider; only a complete answer pins the agent to it.
