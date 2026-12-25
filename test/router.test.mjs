@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import { createRouterServer } from "../src/server.mjs";
 import { VERSION } from "../src/version.mjs";
 import { buildStatusPayload, CF_DEFAULT_MAX_TOKENS } from "../src/router.mjs";
@@ -37,7 +39,7 @@ import { DEFAULT_DREAM_TEAM_PRESETS } from "../src/dream-team.mjs";
 import { MODEL_ENCYCLOPEDIA } from "../src/model-guide.mjs";
 import { isSpreadEnabled, SpreadState, orderForSpread } from "../src/spread.mjs";
 import { saysModelLimit } from "../src/refusal.mjs";
-import { reportedChargeUsd, StreamMeter } from "../src/stream-usage.mjs";
+import { readWholeAnswer, reportedChargeUsd, StreamMeter } from "../src/stream-usage.mjs";
 
 // No test may leave this machine. OVHcloud works without a key, so it is blocked unless a test mocks it;
 // any other call that is not aimed at 127.0.0.1 is refused here and reported by the last test.
@@ -4365,6 +4367,485 @@ test("136. A paid stream is booked at the price the provider reports, or by its 
   assert.ok(byText >= byTokens && byText <= byTokens * 1.2, `${byText} by text, ${byTokens} by tokens`);
 });
 
+// ---- gfr-grk: an answer that ends properly, but without finish_reason or [DONE] ----
+
+const cutSse = (fields) => `data: ${JSON.stringify({ id: "c1", created: 1766400000, model: "m", ...fields })}\n\n`;
+const said = (delta, finish_reason = null, index = 0) => cutSse({ choices: [{ index, delta, finish_reason }] });
+const HELLO = said({ role: "assistant", content: "Hello" });
+const lengthPart = (...indexes) =>
+  `data: ${JSON.stringify({
+    id: "c1", object: "chat.completion.chunk", created: 1766400000, model: "m",
+    choices: indexes.map((index) => ({ index, delta: {}, finish_reason: "length" })),
+  })}\n\n`;
+const restingNow = (rig) => Object.keys(rig.ledger.state.modelCooldowns).filter((id) => !id.startsWith("ovhcloud/")); // those rest from the start
+const lastLine = async (rig) => {
+  await until(() => rig.ledger.inflight.size === 0);
+  const e = rig.audit().at(-1);
+  return [e.status, e.errorCode, e.providerId];
+};
+
+test("200. A streamed answer without an end marker reaches the caller with finish_reason length, and is not audited as ok", async (t) => {
+  const cases = [
+    ["text", [HELLO], HELLO + lengthPart(0)],
+    ["reasoning only", [said({ reasoning_content: "hm" })], said({ reasoning_content: "hm" }) + lengthPart(0)],
+    ["no blank line at the end", [HELLO.trimEnd()], `${HELLO.trimEnd()}\n\n${lengthPart(0)}`],
+    ["one of two choices is finished", [HELLO, said({ content: "Hi" }, null, 1), said({}, "stop", 0)],
+      HELLO + said({ content: "Hi" }, null, 1) + said({}, "stop", 0) + lengthPart(1)],
+  ];
+  const rig = await spreadRig(t, { keys: ["nvidia", "cloudflare"], ovh: false });
+  for (const model of [NV_ULTRA, CF_LLAMA]) {
+    const providerId = model.split("/")[0];
+    for (const [name, events, wanted] of cases) {
+      rig.hits.length = 0;
+      rig.behave = () => ({ events });
+      assert.equal((await rig.ask(model, { stream: true })).status, 200, name);
+      assert.equal(rig.received, wanted, `${model}: ${name}`);
+      assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_END_MISSING", providerId], name);
+      const entry = rig.audit().at(-1);
+      assert.match(entry.failoverTrail.at(-1), /:incomplete\(no-end-marker\)$/);
+      assert.ok(entry.tokensOut > 0);
+      // A provider that never sends the marker stays usable: no rest, no error counted, no other model asked.
+      assert.equal(rig.ledger.getCooldownRemainingSec(providerId, entry.modelId), 0, name);
+      assert.equal(rig.ledger.state.providers[providerId].errorsToday, 0);
+      assert.equal(rig.hits.length, 1);
+    }
+  }
+  assert.ok(rig.ledger.state.cloudflareNeuronsUsed > 0, "what Cloudflare used is booked");
+  assert.equal(rig.ledger.reservedNeurons, 0);
+
+  // The same through the AI Gateway, and from a ring: such an answer does not pin the agent to the provider.
+  const viaGateway = await spreadRig(t, { keys: ["cloudflare"], ovh: false, gateway: true, behave: () => ({ events: [HELLO] }) });
+  await viaGateway.ask("gc-free-private", { stream: true });
+  assert.equal(viaGateway.received, HELLO + lengthPart(0));
+  assert.match(viaGateway.hits.join(), /^gateway\/[^,]+$/);
+  assert.deepEqual(await lastLine(viaGateway), ["error", "UPSTREAM_END_MISSING", "cloudflare"]);
+  assert.equal(viaGateway.audit().at(-1).viaCfGateway, true);
+  assert.equal(viaGateway.spreadState.pins.size, 0);
+});
+
+test("201. finish_reason or [DONE] alone makes an answer whole, and it is passed on unchanged", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false });
+  const whole = [
+    [HELLO, said({}, "stop")],
+    [HELLO, said({}, "stop"), said({})], // a last part without news does not open the choice again
+    [HELLO, said({}, "stop"), cutSse({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 1 } })],
+    [HELLO, DONE],
+    [HELLO, "data: [DONE]"],
+    [HELLO, "data:[DONE]\n\n"],
+    [said({}, "content_filter")],
+  ];
+  for (const events of whole) {
+    rig.behave = () => ({ events });
+    assert.equal((await rig.ask(NV_ULTRA, { stream: true })).status, 200);
+    assert.equal(rig.received, events.join(""));
+    assert.deepEqual(await lastLine(rig), ["ok", null, "nvidia"], events.join(""));
+  }
+  // JSON that can be read to its last brace arrived whole, whether or not it names a finish_reason.
+  for (const stream of [false, true]) {
+    const text = JSON.stringify({ choices: [{ message: { role: "assistant", content: "Hello" } }] }, null, 2);
+    rig.behave = () => ({ status: 200, raw: (res) => res.end(text) });
+    assert.equal((await rig.ask(NV_ULTRA, { stream })).status, 200);
+    assert.equal(rig.received, text);
+    assert.deepEqual(await lastLine(rig), ["ok", null, "nvidia"]);
+  }
+});
+
+test("202. A stream that ends in the middle of a line, or without any text, is a broken answer", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia", "cloudflare"], ovh: false });
+  const half = '{\n  "choices": [\n    { "message": { "content": "Hel';
+  const cases = [
+    [[HELLO, HELLO.slice(0, 40)], "stream-cut(mid-line)"],
+    [[HELLO.slice(0, 40)], "stream-cut(mid-line)"],
+    [[half], "stream-cut(mid-line)"],
+    [[said({ role: "assistant", content: "" })], "empty-answer"],
+    [[": waiting\n\n"], "empty-answer"],
+  ];
+  for (const [events, reason] of cases) {
+    rig.hits.length = 0;
+    rig.clearCooldowns();
+    rig.behave = () => ({ events });
+    await askBroken(rig, "gc-free-private");
+    const [status, code, providerId] = await lastLine(rig);
+    assert.deepEqual([status, code], ["error", "UPSTREAM_STREAM_CUT"], events.join(""));
+    const entry = rig.audit().at(-1);
+    assert.ok(entry.failoverTrail.at(-1).endsWith(`:${reason}`), entry.failoverTrail.at(-1));
+    assert.ok(rig.ledger.getCooldownRemainingSec(providerId, entry.modelId) > 0);
+    assert.equal(rig.hits.length, 1, "a begun answer is not continued by another provider");
+  }
+  await assertStillServing(rig, "gc-free-private");
+});
+
+test("203. An answer with nothing in it goes to the next model, as long as the caller has nothing yet", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia", "cloudflare"], ovh: false });
+  const empty = [
+    [true, { events: [] }],
+    [false, { status: 200, raw: (res) => res.end() }],
+    [false, { text: "{}" }],
+    [false, { text: JSON.stringify({ choices: [{ message: { role: "assistant", content: "" } }] }) }],
+  ];
+  for (const [stream, behaviour] of empty) {
+    rig.hits.length = 0;
+    rig.clearCooldowns();
+    rig.spreadState.pins.clear();
+    rig.ledger.state.cloudflareNeuronsUsed = 0;
+    let first = null;
+    rig.behave = (provider, model) => ((first ??= `${provider}/${model}`) === `${provider}/${model}` ? behaviour : {});
+    const r = await rig.ask("gc-free-private", { stream });
+    assert.equal(r.status, 200);
+    assert.equal(rig.hits.length, 2);
+    assert.equal(r.served, rig.hits[1], "the headers name the model that answered");
+    assert.equal((await lastLine(rig))[0], "ok");
+    assert.ok(rig.audit().at(-1).failoverTrail.includes(`${first}:empty-answer`));
+    assert.equal(rig.ledger.reservedNeurons, 0);
+
+    // A model asked for by name has no next one.
+    rig.clearCooldowns();
+    rig.behave = () => behaviour;
+    assert.equal((await rig.ask(CF_LLAMA, { stream })).status, 503);
+    assert.equal((await lastLine(rig))[0], "exhausted");
+    assert.ok(rig.ledger.state.cloudflareNeuronsUsed > 0, "Cloudflare may have used what was reserved");
+  }
+  // A finish_reason makes even an empty answer whole.
+  rig.clearCooldowns();
+  rig.behave = () => ({ text: JSON.stringify({ choices: [{ message: { content: "" }, finish_reason: "stop" }] }) });
+  assert.equal((await rig.ask(NV_ULTRA)).status, 200);
+});
+
+test("204. A JSON answer that is cut although its body ends properly is an error, not half a JSON text", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia", "cloudflare"], ovh: false });
+  const whole = JSON.stringify({ choices: [{ message: { role: "assistant", content: "Hello" }, finish_reason: "stop" }] }, null, 2);
+  for (const text of [whole.slice(0, -4), "<html>busy</html>"]) {
+    rig.hits.length = 0;
+    rig.clearCooldowns();
+    rig.behave = () => ({ text });
+    const r = await rig.ask("gc-free-private");
+    assert.deepEqual([r.status, r.error.code], [502, "UPSTREAM_BODY_CUT"]);
+    const [status, code] = await lastLine(rig);
+    assert.deepEqual([status, code], ["error", "UPSTREAM_BODY_CUT"]);
+    assert.equal(rig.hits.length, 1);
+    assert.ok(rig.ledger.state.modelCooldowns[rig.hits[0]], "the model rests, so the caller's next try goes to another one");
+  }
+  rig.clearCooldowns();
+  // A stream although none was asked for gets the same mark as a stream.
+  rig.behave = () => ({ text: HELLO });
+  assert.equal((await rig.ask(NV_ULTRA)).status, 200);
+  assert.equal(rig.received, HELLO + lengthPart(0));
+  assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_END_MISSING", "nvidia"]);
+  rig.behave = () => ({ text: HELLO + DONE });
+  assert.equal((await rig.ask(NV_ULTRA)).status, 200);
+  assert.equal(rig.received, HELLO + DONE);
+  assert.deepEqual(await lastLine(rig), ["ok", null, "nvidia"]);
+});
+
+test("205. A provider's error inside a stream reaches the caller and is audited as an error", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false });
+  const error = 'data: {"error":{"message":"overloaded","code":503}}\n\n';
+  const documented = cutSse({ error: { code: 502, message: "gone" }, choices: [{ index: 0, delta: { content: "" }, finish_reason: "error" }] });
+  const cases = [
+    // events, what the router adds, whether the model rests: only an answer that had begun was broken off
+    [[HELLO, error], lengthPart(0), true],
+    [[HELLO, error, DONE], "", true],
+    [[HELLO, documented], "", true],
+    [[HELLO, documented, DONE], "", true],
+    [[HELLO, said({}, "error")], "", true],
+    [[error, DONE], "", false],
+    [['{"error":{"message":"overloaded"}}'], "", false],
+    [['{"choices":[]}'], "", false],
+  ];
+  for (const [events, added, rests] of cases) {
+    const name = events.join("");
+    rig.clearCooldowns();
+    rig.behave = () => ({ events });
+    const served = rig.ledger.state.providers.nvidia?.requestsToday ?? 0;
+    assert.equal((await rig.ask(NV_ULTRA, { stream: true })).status, 200, name);
+    assert.equal(rig.received, name + added);
+    assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_ERROR_IN_ANSWER", "nvidia"], name);
+    assert.equal(rig.ledger.getCooldownRemainingSec("nvidia", rig.audit().at(-1).modelId) > 0, rests, name);
+    assert.equal(rig.ledger.state.providers.nvidia?.requestsToday ?? 0, served, "an error is no success of the model");
+  }
+  // The same in a request that is not streamed, whether the provider sends JSON or a stream.
+  const failed = JSON.stringify({ choices: [{ message: { content: "Hel" }, finish_reason: "error", error: { message: "gone" } }] });
+  for (const text of [failed, HELLO + error + DONE]) {
+    rig.clearCooldowns();
+    rig.behave = () => ({ text });
+    assert.equal((await rig.ask(NV_ULTRA)).status, 200);
+    assert.equal(rig.received, text);
+    assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_ERROR_IN_ANSWER", "nvidia"], text);
+  }
+});
+
+test("206. A paid answer without an end stays booked, and only an empty one is asked for again", async (t) => {
+  const rig = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  const spent = () => rig.ledger.state.paidCostUsdToday;
+  const fresh = () => {
+    rig.hits.length = 0;
+    rig.clearCooldowns();
+    rig.ledger.state.paidCostUsdToday = 0;
+  };
+  for (const [stream, behaviour, code] of [
+    [true, { events: [HELLO] }, "UPSTREAM_END_MISSING"],
+    [true, { events: [HELLO, "data: {"] }, "UPSTREAM_STREAM_CUT"],
+    [false, { text: '{"choices":[{"message":{"content":"Hel' }, "UPSTREAM_BODY_CUT"],
+  ]) {
+    fresh();
+    rig.behave = () => behaviour;
+    await rig.ask("gc-paid-budget", { stream, tokens: 1000 }).catch(() => {});
+    assert.deepEqual(await lastLine(rig), ["error", code, "openrouter"]);
+    assert.equal(rig.hits.length, 1, code);
+    assert.ok(spent() > 0, code);
+    assert.equal(rig.audit().at(-1).costUsd, spent());
+  }
+  for (const [stream, behaviour] of [[true, { events: [] }], [false, { text: "{}" }]]) {
+    fresh();
+    const lines = rig.audit().length;
+    rig.behave = () => (rig.hits.length === 1 ? behaviour : {});
+    assert.equal((await rig.ask("gc-paid-budget", { stream, tokens: 1000 })).status, 200);
+    await until(() => rig.ledger.inflight.size === 0);
+    const [lost, answered, ...more] = rig.audit().slice(lines);
+    assert.deepEqual([lost.status, lost.errorCode, answered.status, more.length], ["error", "UPSTREAM_EMPTY_ANSWER", "ok", 0]);
+    assert.notEqual(rig.hits[0], rig.hits[1], "the same paid model is not asked twice");
+    assert.ok(lost.costUsd > 0);
+    assert.ok(Math.abs(spent() - lost.costUsd - answered.costUsd) < 1e-6, "both are booked, each once");
+  }
+});
+
+test("207. A body without a length that the provider's connection cuts is not a whole answer", async (t) => {
+  let text = "";
+  const upstream = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.once("data", () => sock.end(Buffer.isBuffer(text) ? text : `HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n${text}`));
+  });
+  const upstreamPort = await startServer(upstream);
+  t.after(() => stopServer(upstream));
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, env: { GC_MOCK_NVIDIA_BASE_URL: `http://127.0.0.1:${upstreamPort}` } });
+  text = HELLO;
+  await rig.ask(NV_ULTRA, { stream: true });
+  assert.equal(rig.received, HELLO + lengthPart(0));
+  assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_END_MISSING", "nvidia"]);
+  text = '{"choices":[{"message":{"content":"Hel';
+  assert.equal((await rig.ask(NV_ULTRA)).status, 502);
+  assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_BODY_CUT", "nvidia"]);
+
+  // A compressed body that lost its end, with a length that fits what is left.
+  rig.clearCooldowns();
+  const parts = Array.from({ length: 5000 }, (_, i) => said({ content: ` ${i * 7919}` })).join("") + DONE;
+  const packed = gzipSync(parts).subarray(0, -2000);
+  text = Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-encoding: gzip\r\ncontent-length: ${packed.length}\r\n\r\n`), packed]);
+  await rig.ask(NV_ULTRA, { stream: true }).catch(() => {});
+  assert.ok(rig.received.length > 1000 && !rig.received.includes(DONE));
+  assert.equal((await lastLine(rig))[0], "error");
+});
+
+// An HTTP/1.0 caller, as some proxies are: it has no chunk marks, so only a reset tells a cut from the end.
+const askHttp10 = (port, model) =>
+  new Promise((resolve) => {
+    const body = JSON.stringify({ model, stream: true, max_tokens: 50, messages: [{ role: "user", content: "hi" }] });
+    let text = "";
+    const sock = net.connect(port, "127.0.0.1", () =>
+      sock.write(`POST /v1/chat/completions HTTP/1.0\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`));
+    sock.on("data", (d) => (text += d));
+    sock.on("error", (e) => resolve({ text, end: e.code }));
+    sock.on("end", () => resolve({ text, end: "normal" }));
+  });
+
+test("208. An HTTP/1.0 caller sees a cut or stalled stream as a broken connection", async (t) => {
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, localRing: true, streamIdleMs: 100 });
+  for (const model of [NV_ULTRA, "gc-local"]) {
+    for (const behaviour of [{ cutAt: "middle" }, { events: [HELLO, "data: {"] }, ...(model === NV_ULTRA ? [{ stall: true }] : [])]) {
+      rig.clearCooldowns();
+      rig.behave = () => behaviour;
+      assert.equal((await askHttp10(rig.port, model)).end, "ECONNRESET", `${model} ${JSON.stringify(behaviour)}`);
+    }
+    rig.clearCooldowns();
+    rig.behave = () => ({ events: [HELLO, DONE] });
+    const whole = await askHttp10(rig.port, model);
+    assert.equal(whole.end, "normal");
+    assert.ok(whole.text.endsWith(HELLO + DONE));
+  }
+});
+
+test("209. The local AI ring marks an answer without an end, and breaks off a cut or empty one", async (t) => {
+  const rig = await spreadRig(t, { localRing: true });
+  rig.behave = () => ({ events: [HELLO] });
+  assert.equal((await rig.ask("gc-local", { stream: true })).status, 200);
+  assert.equal(rig.received, HELLO + lengthPart(0));
+  for (const events of [[], [HELLO, "data: {"], [said({ role: "assistant", content: "" })]]) {
+    rig.behave = () => ({ events });
+    await askBroken(rig, "gc-local");
+  }
+  for (const text of ['{"choices":[{"message":{"content":"Hel', "{}"]) {
+    rig.behave = () => ({ text });
+    await askBroken(rig, "gc-local", { stream: false });
+  }
+  // Whole answers and refusals are passed on as they are.
+  rig.behave = () => ({ events: [HELLO, said({}, "stop")] });
+  await rig.ask("gc-local", { stream: true });
+  assert.equal(rig.received, HELLO + said({}, "stop"));
+  rig.behave = () => ({});
+  assert.equal((await rig.ask("gc-local")).status, 200);
+  rig.behave = () => ({ status: 400 });
+  assert.equal((await rig.ask("gc-local")).error.message, "mock failure");
+});
+
+test("210. An HTTP 200 with only an error or no choice is the provider's answer: one try, no rest, its message passed on", async (t) => {
+  const usage = { prompt_tokens: 10, completion_tokens: 0, cost: 0.02 };
+  const blocked = [{ error: { message: "blocked", code: 502 } }, [{ error: { message: "blocked" } }], { choices: [] }];
+  const free = await spreadRig(t, { keys: ["nvidia", "cloudflare"], ovh: false });
+  for (const model of ["gc-free-private", NV_ULTRA, CF_LLAMA]) {
+    for (const answer of blocked) {
+      const text = JSON.stringify(answer);
+      free.hits.length = 0;
+      free.behave = () => ({ text });
+      assert.equal((await free.ask(model)).status, 200);
+      assert.equal(free.received, text, "the caller reads the provider's own message");
+      assert.equal(free.hits.length, 1, "no other model is asked");
+      assert.deepEqual((await lastLine(free)).slice(0, 2), ["error", "UPSTREAM_ERROR_IN_ANSWER"]);
+      assert.deepEqual(restingNow(free), [], "a fault of one request rests no model");
+      assert.equal(free.spreadState.pins.size, 0);
+      assert.equal(free.ledger.reservedNeurons, 0);
+    }
+  }
+  // The router asks Cloudflare for a usage part and keeps it back. This answer is not that part.
+  const withUsage = '{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0}}\n';
+  free.behave = () => ({ events: [withUsage] });
+  assert.equal((await free.ask(CF_LLAMA, { stream: true })).served, CF_LLAMA);
+  assert.equal(free.received, withUsage);
+  free.behave = () => ({});
+  assert.equal((await free.ask("gc-free-private", { agent: "another" })).status, 200);
+
+  const paid = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  for (const stream of [false, true]) {
+    for (const answer of [{ ...blocked[0], usage }, { choices: [], usage }]) {
+      const text = JSON.stringify(answer);
+      paid.hits.length = 0;
+      paid.ledger.state.paidCostUsdToday = 0;
+      paid.behave = () => ({ status: 200, raw: (res) => res.end(text) });
+      assert.equal((await paid.ask("gc-paid-budget", { stream })).status, 200);
+      assert.equal(paid.received, text);
+      assert.deepEqual(await lastLine(paid), ["error", "UPSTREAM_ERROR_IN_ANSWER", "openrouter"]);
+      assert.equal(paid.hits.length, 1);
+      assert.equal(paid.ledger.state.paidCostUsdToday, 0.02);
+      assert.equal(paid.audit().at(-1).costUsd, 0.02);
+    }
+  }
+  // An error that names no cost stays booked too.
+  paid.ledger.state.paidCostUsdToday = 0;
+  paid.behave = () => ({ text: JSON.stringify(blocked[0]) });
+  await paid.ask("gc-paid-budget");
+  await lastLine(paid);
+  assert.ok(paid.ledger.state.paidCostUsdToday > 0);
+});
+
+test("211. A cost that the provider names is booked, also when it names no output tokens", async (t) => {
+  const rig = await spreadRig(t, { keys: ["openrouter"], env: { GC_PAID_DAILY_CAP_USD: "5.00" } });
+  const named = (cost) => ({ prompt_tokens: 1000, completion_tokens: 0, cost });
+  const nothing = (cost) => ({ choices: [{ message: { role: "assistant", content: "" } }], usage: named(cost) });
+  const role = said({ role: "assistant", content: "" });
+  const cost = async (stream, behaviour) => {
+    rig.hits.length = 0;
+    rig.clearCooldowns();
+    rig.ledger.state.paidCostUsdToday = 0;
+    rig.behave = () => behaviour;
+    await rig.ask("gc-paid-budget", { stream, tokens: 1000 }).catch(() => {});
+    await until(() => rig.ledger.inflight.size === 0);
+    return rig.ledger.state.paidCostUsdToday / rig.hits.length;
+  };
+  const near = (a, b, name) => assert.ok(Math.abs(a - b) < 1e-9, `${name}: ${a} booked, not ${b}`);
+  near(await cost(false, { text: JSON.stringify(nothing(0.02)) }), 0.02, "empty JSON");
+  assert.ok(rig.hits.length > 1);
+  near(await cost(false, { text: JSON.stringify(nothing(0)) }), 0, "empty JSON that was free");
+  near(await cost(true, { events: [role, cutSse({ choices: [], usage: named(0.02) })] }), 0.02, "a stream without text");
+  near(await cost(true, { events: [role, cutSse({ choices: [], usage: named(0.02) }), DONE] }), 0.02, "the same with [DONE]");
+  near(await cost(true, { events: [HELLO, cutSse({ choices: [], usage: named(0.02) }), DONE] }), 0.02, "text, and figures without tokens");
+  near(await cost(false, { text: HELLO + cutSse({ choices: [], usage: named(0.02) }) + DONE }), 0.02, "a stream nobody asked for");
+  near(await cost(true, { events: [usagePart(1000, 5, { cost: 0.01 }), cutSse({ choices: [], usage: named(0.02) }), DONE] }), 0.02, "a later figure");
+  // A cost named before the text came does not cover the text.
+  const early = await cost(true, { events: [cutSse({ choices: [], usage: named(0) }), ...tokenParts(600), DONE] });
+  near(early, await cost(true, { events: [...tokenParts(600), DONE] }), "an early figure");
+  assert.ok(early > 0);
+});
+
+test("212. A cut tool call without an end marker ends with an error part, so that no client runs it", async (t) => {
+  const tool = (args, { index = 0, id = "call_1", name = "remove" } = {}) => ({ index, id, type: "function", function: { name, arguments: args } });
+  const calls = (...list) => said({ tool_calls: list });
+  const more = (args, index = 0) => said({ tool_calls: [{ index, function: { arguments: args } }] });
+  const errorPart = /^data: \{"error":\{"message":"[^"]+","type":"upstream_error","code":"UPSTREAM_END_MISSING"\}\}\n\n$/;
+  const cut = [
+    [calls(tool('{"path":"/home/x'))],
+    [calls(tool("")), more('{"path":'), more('"/tmp"')],
+    [calls(tool(""))], // a client would run it without arguments
+    [calls(tool("1"))], // may be the start of 12
+    [calls(tool("{}"), tool('{"a"', { index: 1, id: "call_2" }))],
+    [calls(tool("{}")), calls(tool('{"a"', { id: "call_2" }))],
+    [said({ function_call: { name: "remove", arguments: '{"path"' } })],
+    [HELLO, said({ tool_calls: [tool('{"a')] }, null, 1), said({}, "stop", 0)],
+  ];
+  const whole = [
+    [calls(tool('{"path":"/tmp/x"}'))],
+    [calls(tool("")), more('{"path":'), more('"/tmp"}')],
+    [calls(tool("{}")), calls(tool('{"a":1}', { id: "call_2" }))], // two calls under one index
+    [calls(tool('{"a":')), calls(tool("1}"))], // the id comes with every part
+    [calls({ ...tool({ a: 1 }) })],
+    [calls({ ...tool("{}"), index: undefined }, { ...tool('{"b":2}', { id: "call_2" }), index: undefined })],
+    [said({ function_call: { name: "remove", arguments: '{"path":' } }), said({ function_call: { arguments: "1}" } })],
+    [said({ tool_calls: [tool('{"a')] }, "length", 1), HELLO], // that call has its own end mark
+  ];
+  const rig = await spreadRig(t, { keys: ["nvidia"], ovh: false, localRing: true });
+  for (const model of [NV_ULTRA, "gc-local"]) {
+    for (const [list, isCut] of [[cut, true], [whole, false]]) {
+      for (const events of list) {
+        const sent = events.join("");
+        rig.behave = () => ({ events });
+        assert.equal((await rig.ask(model, { stream: true })).status, 200);
+        assert.ok(rig.received.startsWith(sent));
+        const added = rig.received.slice(sent.length);
+        if (isCut) assert.match(added, errorPart, sent);
+        else assert.equal(added, lengthPart(0), sent);
+        if (model === "gc-local") continue;
+        assert.deepEqual(await lastLine(rig), ["error", "UPSTREAM_END_MISSING", "nvidia"]);
+        assert.match(rig.audit().at(-1).failoverTrail.at(-1), isCut ? /:incomplete\(cut-tool-call\)$/ : /:incomplete\(no-end-marker\)$/);
+        assert.deepEqual(restingNow(rig), [], "the provider stays usable");
+      }
+    }
+  }
+  // Also when a stream comes although none was asked for.
+  rig.behave = () => ({ text: cut[0].join("") });
+  assert.equal((await rig.ask(NV_ULTRA)).status, 200);
+  assert.match(rig.received.slice(cut[0].join("").length), errorPart);
+  // Arguments too long to be checked count as cut.
+  const meter = new StreamMeter({ maxHeldBytes: 2000 });
+  for (const text of ["", '{"a":"', "x".repeat(1200), "x".repeat(1200), '"}']) meter.push(Buffer.from(text ? more(text) : calls(tool(""))));
+  meter.end();
+  assert.equal(meter.ending(), "unmarked");
+  assert.match(meter.endPart(), errorPart);
+});
+
+test("213. The local AI ring passes an error and an answer without a choice on as they are", async (t) => {
+  const rig = await spreadRig(t, { localRing: true });
+  const error = 'data: {"error":{"message":"overloaded"}}\n\n';
+  for (const [stream, text] of [[false, '{"error":{"message":"too long"}}'], [false, '{"choices":[]}'], [true, HELLO + error + DONE]]) {
+    rig.behave = () => ({ status: 200, raw: (res) => res.end(text) });
+    assert.equal((await rig.ask("gc-local", { stream })).status, 200);
+    assert.equal(rig.received, text);
+  }
+  rig.behave = () => ({ events: [HELLO, error] });
+  await rig.ask("gc-local", { stream: true });
+  assert.equal(rig.received, HELLO + error + lengthPart(0));
+});
+
+test("214. A long JSON answer is not counted by its text unless somebody asks", () => {
+  const text = JSON.stringify({ choices: [{ message: { content: "A line of code { a: 1 };\n".repeat(80000) }, finish_reason: "stop" }] });
+  const best = (work) => Math.min(...Array.from({ length: 3 }, () => {
+    const start = performance.now();
+    work();
+    return performance.now() - start;
+  }));
+  const reading = best(() => assert.equal(readWholeAnswer(text).ending(), "whole"));
+  const counting = best(() => assert.ok(readWholeAnswer(text).tokensOut > 500000));
+  // Both on the same machine, one after the other, so that a slow one does not matter.
+  assert.ok(reading * 4 < counting, `${reading.toFixed(1)} ms to read, ${counting.toFixed(1)} ms with its tokens`);
+});
+
 // ---- gfr-rv0: slow streams and slow readers, a provider that never answers, abandoned paid requests, audit lines ----
 
 const NV_FIRST = { keys: ["nvidia", "google"], ovh: false }; // open coding work: NVIDIA's models first, Google last
@@ -4531,6 +5012,7 @@ const MIB = 1024 * 1024;
 // Streams this many MiB as fast as the router takes them. sent() says how much it took.
 function bigStream(mib) {
   const part = `: ${"x".repeat(65533)}\n`;
+  const lastPart = `: ${"x".repeat(65533 - DONE.length)}\n${DONE}`; // as long as the others
   const state = { sent: 0, closed: false };
   const raw = async (res) => {
     let goOn = () => {};
@@ -4540,7 +5022,7 @@ function bigStream(mib) {
     });
     while (state.sent < mib * MIB && !state.closed) {
       state.sent += part.length;
-      if (res.write(part)) continue;
+      if (res.write(state.sent < mib * MIB ? part : lastPart)) continue;
       await new Promise((r) => {
         goOn = r;
         res.once("drain", r);
