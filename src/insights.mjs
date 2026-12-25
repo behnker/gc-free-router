@@ -267,6 +267,10 @@ function* blocksOf(records) {
   }
 }
 
+// Sums are kept only while everyone sums up the same records: those of requests, without the lines about one try of a
+// request that gfr-4y7 adds.
+const requestsOf = (records) => records.filter((r) => !r.attemptOnly);
+
 function sumUp(records) {
   const sums = new Sums();
   for (const block of blocksOf(records)) sums.add(block.sums);
@@ -359,7 +363,7 @@ export class AuditWindowReader {
     if (typeof this.auditStore.readAhead !== "function") return;
     const steps = new ShortSteps();
     await this.auditStore.readAhead({ sinceMs: nowMs - WINDOWS.at(-1).ms, steps });
-    for (const _ of blocksOf(this.read(nowMs).records)) if (steps.isOver()) await steps.next();
+    for (const _ of blocksOf(requestsOf(this.read(nowMs).records))) if (steps.isOver()) await steps.next();
   }
 
   read(nowMs = Date.now()) {
@@ -652,7 +656,7 @@ const stageRows = (tested) =>
 // Which model really answered the role's requests since the operator chose one.
 function choiceUse(records, roleId, choice) {
   const sinceMs = Date.parse(choice.setAt || "");
-  const role = sumUp(Number.isFinite(sinceMs) ? recordsSince(records, sinceMs) : records).roles.get(roleId);
+  const role = sumUp(requestsOf(Number.isFinite(sinceMs) ? recordsSince(records, sinceMs) : records)).roles.get(roleId);
   const counts = new Map([...(role ? role.models : [])].map(([model, latencies]) => [model, latencies.length]));
   const top = [...counts].sort((a, b) => b[1] - a[1])[0] || null;
   return { answered: [...counts.values()].reduce((n, c) => n + c, 0), byChoice: counts.get(choice.model) || 0, mostUsed: top ? top[0] : null };
