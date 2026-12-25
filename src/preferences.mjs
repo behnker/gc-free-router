@@ -83,7 +83,9 @@ export function ruleAgainst(prefs, { provider, model }) {
   if (!prefs) return null;
   const key = avoidKey(`${provider.id}/${model.id}`);
   if (prefs.avoid.some((id) => avoidKey(id) === key)) return "preference-avoid";
-  if (prefs.minTier && levelOf(model) < TIER_RANK[prefs.minTier]) return `preference-min-level-${prefs.minTier}`;
+  // Nobody checked the level of a paid model from outside the catalogue; only "fast", which is any level, takes it.
+  const level = model.levelUnknown ? TIER_RANK.fast : levelOf(model);
+  if (prefs.minTier && level < TIER_RANK[prefs.minTier]) return `preference-min-level-${prefs.minTier}`;
   return null;
 }
 
@@ -161,17 +163,22 @@ export function preferencesForRequest(stored, headers, { isPrivate, allowPaid, i
 export function refuseNamedModel(prefs, candidate, project) {
   const rule = ruleAgainst(prefs, candidate);
   if (!rule) return;
-  const why = rule === "preference-avoid" ? "is on the list of models that must never be used" : `is below the minimum level '${prefs.minTier}'`;
+  const why =
+    rule === "preference-avoid"
+      ? "is on the list of models that must never be used"
+      : candidate.model.levelUnknown
+        ? `is not in the router's catalogue, so it is not known whether it reaches the minimum level '${prefs.minTier}'`
+        : `is below the minimum level '${prefs.minTier}'`;
   throw new PolicyError(`'${idOf(candidate)}' ${why} for project '${project}'. Ask for another model or a gc-free-* ring.`, "MODEL_AGAINST_PREFERENCES", 403);
 }
 
 // A paid request goes to OpenRouter as it is, and there these let OpenRouter answer with a model nobody checked.
 export function refuseOpenModelChoice(prefs, modelId, body) {
-  if (prefs.avoid.length === 0 && !prefs.minTier) return;
+  if (prefs.avoid.length === 0 && !prefs.minTier && !prefs.strict) return;
   const field = ["models", "preset"].find((f) => body[f] !== undefined);
   if (!field && !modelId.startsWith("openrouter/") && !isCompoundModelId(modelId)) return;
   throw new PolicyError(
-    `${field ? `The field '${field}'` : `'openrouter/${modelId}'`} lets OpenRouter choose the model, so the project's Avoid list and minimum level could not be kept. Name one model.`,
+    `${field ? `The field '${field}'` : `'openrouter/${modelId}'`} lets OpenRouter choose the model, so the model preferences (never use, minimum level, strict) could not be kept. ${field ? "Leave it out" : "Name one model"}.`,
     "MODEL_AGAINST_PREFERENCES",
     403
   );
@@ -179,7 +186,9 @@ export function refuseOpenModelChoice(prefs, modelId, body) {
 
 // Puts the preferred models that can answer now in front, in the order given. `skips` says why the others wait.
 // With strict, only those are left in the list. `wholeCatalogue`: also preferred models from outside the ring count.
-export function orderByPreference({ prefs, candidateList, wholeCatalogue, isPrivate, isStrongEnough, fitsContext, hasAllowance, precheck }) {
+// `isSilent`: the provider let requests run out of time a moment ago, and others can answer. Its models keep their
+// place behind the others, so that not every request waits for them again (gfr-4y7).
+export function orderByPreference({ prefs, candidateList, wholeCatalogue, isPrivate, isStrongEnough, fitsContext, hasAllowance, isSilent, precheck }) {
   const first = [];
   const skips = [];
   for (const id of prefs.prefer) {
@@ -200,7 +209,8 @@ export function orderByPreference({ prefs, candidateList, wholeCatalogue, isPriv
       precheck(candidate) ||
       (!isStrongEnough(candidate) ? `skipped(downtier-${candidate.model.tierClass || "standard"})` : null) ||
       (!fitsContext(candidate) ? "skipped(over-context-limit)" : null) ||
-      (!hasAllowance(candidate) ? "skipped(headroom)" : null);
+      (!hasAllowance(candidate) ? "skipped(headroom)" : null) ||
+      (isSilent(candidate) ? "postponed(silent-a-moment-ago)" : null);
     if (skip) {
       skips.push({ id, candidate, skip });
     } else {
@@ -240,6 +250,7 @@ export function whyNot(reason, cooldownReason = "") {
     const cause = classifyStep(cooldownReason).group;
     return ["limited", "out-of-service"].includes(cause) ? FAILED_BECAUSE[cause] : "was resting after an error";
   }
+  if (/^postponed\(silent/.test(reason)) return "gave no answer in time a moment ago";
   if (/avoid/.test(reason)) return "must not be used";
   if (/min-level/.test(reason)) return "is below the minimum level";
   if (/not-in-ring/.test(reason)) return "does not belong to the pool that was asked for";

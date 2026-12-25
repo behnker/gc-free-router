@@ -1160,6 +1160,7 @@ export function resolveCandidates(requestedModel, options = {}) {
           id: modId,
           label: `${modId} (OpenRouter Paid Budgeted)`,
           tierClass: inferCriticalEligibility(modId) ? "frontier" : "standard",
+          levelUnknown: true, // the line above is a guess from the name: no minimum level may rely on it
           criticalEligible: inferCriticalEligibility(modId),
           contextWindow: 128000,
           inputCostPer1MUsd: 2.0,

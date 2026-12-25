@@ -14,10 +14,10 @@ What the project may use:
   --allow-train    undoes --no-train
 
 Which models (each written as provider/model, as `gc freerouter models` lists them; commas between several):
-  --prefer <models>    try these first, in this order. A model that is out of allowance, resting after an error or too small for the request is passed over.
+  --prefer <models>    try these first, in this order. A model that is out of allowance, resting after an error or too small for the request is passed over; so is one whose provider gave no answer in time in the last 5 minutes, while others can answer.
   --avoid <models>     never use these for this project
-  --min-tier <level>   smallest level allowed: fast (any), standard (no small models), frontier (top models only)
-  --strict             stop with an error when none of the preferred models can answer
+  --min-tier <level>   smallest level allowed: fast (any), standard (no small models), frontier (top models only). A paid model that is not in the catalogue has no known level: standard and frontier refuse it.
+  --strict             stop with an error when none of the preferred models can answer. A paid request may then not have the fields models or preset, with which OpenRouter could answer with another model.
   --fallback           undoes --strict: use the best other model that --avoid and --min-tier allow (this is the default)
 
 `none` clears --prefer, --avoid or --min-tier.

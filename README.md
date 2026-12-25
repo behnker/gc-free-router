@@ -100,8 +100,8 @@ gc freerouter project-policy set my-shop \
   --min-tier standard
 ```
 
-- **Try first (`--prefer`):** in the order given. A model is passed over while it is out of allowance, resting after an error or too small for the request.
-- **Never use (`--avoid`)** and **minimum level (`--min-tier fast|standard|frontier`):** always kept, also for a model picked for a crew role and for one a request asks for by name.
+- **Try first (`--prefer`):** in the order given. A model is passed over while it is out of allowance, resting after an error or too small for the request, and for 5 minutes after its provider let requests run out of time, if others can answer.
+- **Never use (`--avoid`)** and **minimum level (`--min-tier fast|standard|frontier`):** always kept, also for a model picked for a crew role and for one a request asks for by name. A paid model that is not in the catalogue has no known level, so `standard` and `frontier` refuse it.
 - **Otherwise the best other model** that these rules allow answers, spread as usual. With `--strict` the router stops with `503 PREFERRED_MODEL_UNAVAILABLE` instead.
 - **You see what happened:** the audit entry, the headers `x-gc-asked-for` and `x-gc-why`, and the Traffic page say for example "Asked for gpt-oss-120b, served by glm-5.3:free, because gpt-oss-120b was out of allowance."
 - **One request can differ** with the headers `x-gc-prefer`, `x-gc-avoid`, `x-gc-min-tier` and `x-gc-strict`. They can make Avoid and the minimum level stricter, never looser.

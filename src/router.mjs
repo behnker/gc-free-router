@@ -992,6 +992,7 @@ export async function handleChatCompletions({
 
   const eligible = [];
   const skipped = [];
+  let isSilentNow = () => false; // the provider was silent a moment ago, and others can answer
   const isStrictStop = Boolean(prefs?.strict) && resolved.isVirtual; // only preferred models may answer
   if (spreadAllowed && !isStrictStop) {
     for (const c of candidateList) {
@@ -1009,6 +1010,7 @@ export async function handleChatCompletions({
     const isSilent = (c) => spreadState.isSilent(c.provider.id, nowMs);
     const answering = eligible.filter((c) => !isSilent(c));
     const silent = answering.length > 0 ? candidateList.filter(isSilent) : [];
+    if (answering.length > 0) isSilentNow = isSilent;
     const headroomOk = ({ provider, model }) => {
       if (provider.id === "cloudflare") {
         const estNeurons = cfNeuronsToReserve(model);
@@ -1089,6 +1091,7 @@ export async function handleChatCompletions({
         const s = ledger.state.providers[provider.id] || {};
         return !(s.remainingRequestsHeader === "0" && s.remainingRequestsModel === model.id && s.resetRequestsAtMs > nowMs);
       },
+      isSilent: isSilentNow,
       precheck: precheckCandidate,
     });
     for (const { id, candidate, skip } of skips) {
@@ -1096,7 +1099,7 @@ export async function handleChatCompletions({
       const cooldown = ledger.describeCooldown(id.slice(0, slash), id.slice(slash + 1), nowMs);
       skipWhy.set(id, whyNot(skip, cooldown?.reason));
       if (failoverTrail.includes(`${id}:${skip}`)) continue;
-      if (candidate) noteSkip(candidate, skip);
+      if (candidate && skip.startsWith("skipped")) noteSkip(candidate, skip); // a postponed one may still be tried
       else failoverTrail.push(`${id}:${skip}`);
     }
     candidateList = ordered;
