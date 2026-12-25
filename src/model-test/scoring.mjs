@@ -183,6 +183,7 @@ export function scoreDecide(answer, fixture) {
 
 // ---------- press ----------
 
+// A fact id as the press prompt orders it: [F2], also [F2, F3] and [F2-F4].
 const CITATION = /\[\s*F\d+(?:\s*(?:,|;|\/|&|\+|-|\band\b|\bto\b)\s*(?:and\s*)?F?\d+)*\s*\]/gi;
 
 function citedIds(citation) {
@@ -193,6 +194,35 @@ function citedIds(citation) {
     out.push(n);
   }
   return out;
+}
+
+// What does not count when a mark is read: signs of Markdown and their escapes, characters
+// without a width, and the signs of a quoted paragraph at the start of a line.
+const NOT_READ = /\\(?=[[\]*_#.()-])|[*_#`\u00AD\u200B-\u200D\u2060\uFEFF]|\r(?=\n)|(?<![^\r\n])[^\S\r\n]*(?:>[^\S\r\n]*)+/g;
+
+// The one rule for what is a mark, for the score and for the judge packet: \[F2\], [**F2**]
+// and `[F2]` are marks like [F2]. Gives the text as it was read, and of every mark its ids, its
+// place in that text (index, end) and its place in the text as it was written (from, to).
+export function readCitations(text) {
+  const s = String(text ?? "");
+  let plain = "";
+  const at = [];
+  let done = 0;
+  const read = (to) => {
+    plain += normChars(s.slice(done, to)); // one character for one here
+    for (let i = done; i < to; i += 1) at.push(i);
+  };
+  for (const m of s.matchAll(NOT_READ)) {
+    read(m.index);
+    done = m.index + m[0].length;
+  }
+  read(s.length);
+  const marks = [...plain.matchAll(CITATION)].map((m) => {
+    const end = m.index + m[0].length;
+    const from = at[m.index];
+    return { ids: citedIds(m[0]), index: m.index, end, from: s[from - 1] === "\\" ? from - 1 : from, to: at[end - 1] + 1 };
+  });
+  return { plain, marks };
 }
 
 const SMALL = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90, zero: 0 };
@@ -336,14 +366,14 @@ export function scorePress(text, fixture) {
   const cited = [];
   const supported = new Set();
   let from = 0;
-  const marked = lines.map(plainLine).join("\n");
-  const groups = [...marked.matchAll(new RegExp(`${CITATION.source}(?:\\s*${CITATION.source})*`, "gi"))];
-  for (const g of groups) {
-    const here = [...g[0].matchAll(CITATION)].flatMap((m) => citedIds(m[0]));
-    const said = factsIn(marked.slice(from, g.index), 1);
-    cited.push(...here);
-    for (const id of here) if (said.includes(id)) supported.add(id);
-    from = g.index + g[0].length;
+  let said = [];
+  const { plain, marks } = readCitations(release);
+  for (const m of marks) {
+    const before = plain.slice(from, m.index);
+    if (before.trim()) said = factsIn(before, 1); // marks side by side belong to the same text
+    cited.push(...m.ids);
+    for (const id of m.ids) if (said.includes(id)) supported.add(id);
+    from = m.end;
   }
   const stated = new Set([...supported, ...sentencesOf(body).flatMap((s) => factsIn(s, 2))]);
   if (!/gc free router/i.test(body) || stated.size < 3) {
