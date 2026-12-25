@@ -133,7 +133,8 @@ function estimateInputTokens(messages) {
   return Math.max(16, Math.ceil(chars / 4));
 }
 
-// Sent to Cloudflare when the client sets no output limit: without one, no reservation could cover the answer.
+// Sent to Cloudflare, and with every paid request, when the client sets no output limit: without one, no reservation
+// could cover the answer.
 export const CF_DEFAULT_MAX_TOKENS = 4096;
 const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
 const isOutputLimit = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
@@ -163,8 +164,8 @@ function mostCloudflareTokensIn(model, bytes) {
   return model.neuronsPer1kIn && model.contextWindow ? Math.min(most, model.contextWindow) : most;
 }
 
-// Makes sure that the output limit that was reserved is also the one Cloudflare gets.
-function withCloudflareOutputLimit(payload) {
+// Makes sure that the output limit that was reserved is also the one the provider gets.
+function withOutputLimit(payload) {
   const out = { ...payload };
   for (const f of OUTPUT_LIMIT_FIELDS) {
     if (isOutputLimit(out[f])) out[f] = Number(out[f]);
@@ -1165,11 +1166,19 @@ export async function handleChatCompletions({
     }
     const cfg = isProviderConfigured(provider, env);
 
+    // What this attempt may cost with its whole output limit is held until it ends (gfr-4y7).
+    let paidReservation = 0;
+    const releasePaid = () => {
+      ledger.releasePaidUsd(paidReservation);
+      paidReservation = 0;
+    };
     if (isPaid) {
-      const estPaidUsd = estimatePaidCostUsd(model, estInTokens, estOutTokens);
-      const paidCheck = ledger.canSpendPaidUsd(estPaidUsd, env, nowMs);
+      const estPaidUsd = estimatePaidCostUsd(model, wholeSize.tokensIn, wholeSize.tokensOut);
+      const paidCheck = ledger.reservePaidUsd(estPaidUsd, env, nowMs);
+      paidReservation = paidCheck.reserved;
       if (!paidCheck.allowed) {
-        const capMsg = `Daily paid USD cap reached ($${paidCheck.used.toFixed(4)} spent / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)}). Free $0 rings remain available.`;
+        const held = paidCheck.held > 0 ? ` + $${paidCheck.held.toFixed(4)} held for requests that are running` : "";
+        const capMsg = `The daily paid USD cap has no room for this request ($${paidCheck.used.toFixed(4)} spent${held} / $${paidCheck.cap.toFixed(2)} cap; projected $${paidCheck.projected.toFixed(4)} with its output limit of ${wholeSize.tokensOut} tokens). A lower max_tokens needs less. Free $0 rings remain available.`;
         recordAudit({
           status: "blocked",
           errorCode: "PAID_BUDGET_CAP_REACHED",
@@ -1187,6 +1196,7 @@ export async function handleChatCompletions({
     }
 
     if (!ledger.acquireInflight(provider.id, provider.maxConcurrency)) {
+      releasePaid();
       othersMayAnswer = true;
       failoverTrail.push(
         `${provider.id}/${model.id}:skipped(concurrency-cap-${provider.maxConcurrency})`
@@ -1284,6 +1294,7 @@ export async function handleChatCompletions({
       mayHaveWorked = false; // booked now: a cut body or a client that leaves must not book it again
       errorCostUsd += costUsd;
       ledger.recordPartialUse({ costUsd });
+      releasePaid();
       recordAudit({
         status: "error",
         errorCode: "UPSTREAM_UNFINISHED",
@@ -1476,7 +1487,7 @@ export async function handleChatCompletions({
           body.stream_options?.include_usage !== true;
         if (addsUsage) payloadObj.stream_options = { ...body.stream_options, include_usage: true };
         const upstreamBody = JSON.stringify(
-          provider.id === "cloudflare" ? withCloudflareOutputLimit(payloadObj) : payloadObj
+          provider.id === "cloudflare" || isPaid ? withOutputLimit(payloadObj) : payloadObj
         );
 
         const controller = new AbortController();
@@ -1985,6 +1996,7 @@ export async function handleChatCompletions({
       // Runs once per attempt, in the same tick as recordSuccess(), which books the real neurons.
       if (cfUseUnknown) ledger.bookCloudflareReservation(cfReservation);
       else ledger.releaseCloudflareNeurons(cfReservation);
+      releasePaid();
       ledger.releaseInflight(provider.id);
       if (!rejected) othersMayAnswer = true;
       // Every 200 counts as use of the provider; only a complete answer pins the agent to it.

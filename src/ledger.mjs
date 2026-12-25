@@ -153,6 +153,11 @@ export class QuotaLedger {
     return this.state.cloudflareNeuronsReserved;
   }
 
+  // US dollars held for paid requests still in flight, kept in the file for the same reason: see bookLeftoverPaidUsd().
+  get reservedPaidUsd() {
+    return this.state.paidUsdReserved;
+  }
+
   _emptyState(nowMs = Date.now()) {
     const providers = {};
     for (const id of Object.keys(PROVIDERS)) {
@@ -185,6 +190,7 @@ export class QuotaLedger {
       totalCacheHitsToday: 0,
       guaranteedCostUsdToday: 0,
       paidCostUsdToday: 0,
+      paidUsdReserved: 0,
       cloudflareNeuronsUsed: 0,
       cloudflareNeuronsReserved: 0,
       providers,
@@ -205,6 +211,7 @@ export class QuotaLedger {
           ...base,
           ...parsed,
           cloudflareNeuronsReserved: Math.max(0, Number(parsed.cloudflareNeuronsReserved) || 0),
+          paidUsdReserved: Math.max(0, Number(parsed.paidUsdReserved) || 0),
           providers: { ...base.providers, ...(parsed.providers || {}) },
           modelCooldowns: parsed.modelCooldowns || {},
           refusals: keepRecentRefusals(parsed.refusals, nowMs),
@@ -227,10 +234,12 @@ export class QuotaLedger {
       const refusals = keepRecentRefusals(this.state.refusals, nowMs);
       const { chargedModels } = this.state;
       const stillInFlight = this.reservedNeurons;
+      const paidInFlight = this.reservedPaidUsd;
       this.state = this._emptyState(nowMs);
       this.state.refusals = refusals;
       this.state.chargedModels = chargedModels || {};
       this.state.cloudflareNeuronsReserved = stillInFlight;
+      this.state.paidUsdReserved = paidInFlight;
       this.save();
     }
   }
@@ -274,10 +283,12 @@ export class QuotaLedger {
     this.ensureCurrentUtcDay(nowMs);
     const cap = this.getDailyPaidCapUsd(env);
     const used = Number((this.state.paidCostUsdToday || 0).toFixed(6));
-    const projected = Number((used + Math.max(0, estimatedCostUsd || 0)).toFixed(6));
+    const held = this.reservedPaidUsd;
+    const projected = Number((used + held + Math.max(0, estimatedCostUsd || 0)).toFixed(6));
     return {
       allowed: cap > 0 && projected <= cap,
       used,
+      held,
       projected,
       cap,
     };
@@ -508,6 +519,30 @@ export class QuotaLedger {
   // Only the router may call this, once it listens: the command line reads the same file while a router is running.
   bookLeftoverNeurons(nowMs = Date.now()) {
     this.bookCloudflareReservation(this.reservedNeurons, nowMs);
+  }
+
+  // Holds what a paid request may cost while it runs, so that parallel ones cannot pass the daily cap together
+  // (gfr-4y7). When it ends, call releasePaidUsd(); what it did cost is booked elsewhere.
+  reservePaidUsd(estimatedCostUsd, env = {}, nowMs = Date.now()) {
+    const budget = this.canSpendPaidUsd(estimatedCostUsd, env, nowMs);
+    if (!budget.allowed) return { ...budget, reserved: 0 };
+    this.state.paidUsdReserved = Number((this.reservedPaidUsd + estimatedCostUsd).toFixed(6));
+    this.save();
+    return { ...budget, reserved: estimatedCostUsd };
+  }
+
+  releasePaidUsd(reserved) {
+    if (!(reserved > 0)) return;
+    this.state.paidUsdReserved = Number(Math.max(0, this.reservedPaidUsd - reserved).toFixed(6));
+    this.save();
+  }
+
+  // As bookLeftoverNeurons(): the provider may have finished, and billed, what a stopped router was waiting for.
+  bookLeftoverPaidUsd(nowMs = Date.now()) {
+    const left = this.reservedPaidUsd;
+    if (!(left > 0)) return;
+    this.recordPartialUse({ costUsd: left }, nowMs);
+    this.releasePaidUsd(left);
   }
 
   // Books what an answer that broke off has already used, so that neither daily cap is undercounted.
